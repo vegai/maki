@@ -14,7 +14,9 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Widget};
 
-use super::{App, KeyboardOwner, Mode};
+use super::{App, KeyboardOwner};
+
+const PICKING_ARROW: &str = " → ";
 
 /// A tab without an input box, a finished task's or a moved call's, has
 /// only this hint to say how to get out and where to stop it.
@@ -53,7 +55,9 @@ impl App {
         match owner {
             KeyboardOwner::Chat => input,
             KeyboardOwner::Permission => prompt,
-            KeyboardOwner::FocusedWindow => self.float_mgr.focused_caret(),
+            KeyboardOwner::FocusedFloat | KeyboardOwner::FocusedSplit => {
+                self.float_mgr.focused_caret()
+            }
             KeyboardOwner::Search
             | KeyboardOwner::FilePicker
             | KeyboardOwner::RewindPicker
@@ -214,8 +218,7 @@ impl App {
     }
 
     fn render_background(&self, frame: &mut Frame) {
-        let bg =
-            Block::default().style(ratatui::style::Style::new().bg(theme::current().background));
+        let bg = Block::new().style(ratatui::style::Style::new().bg(theme::current().background));
         bg.render(frame.area(), frame.buffer_mut());
     }
 
@@ -267,7 +270,7 @@ impl App {
                 layout.bottom_area
             };
             let hint = Line::from(Span::styled(NO_INPUT_TAB_HINT, theme::current().tool_dim));
-            let sep = Block::default()
+            let sep = Block::new()
                 .borders(Borders::TOP)
                 .border_style(self.separator_style())
                 .title_top(hint.right_aligned());
@@ -282,7 +285,8 @@ impl App {
                 self.float_mgr.view_panel(frame, idx, rect);
             }
             let placeholder = self.input_placeholder();
-            let panel_hint = (self.state.mode == Mode::Plan)
+            let panel_hint = self
+                .plan_toggle_ready()
                 .then(|| self.plan_form.hint_line())
                 .flatten()
                 .or_else(|| self.lua_hint_line());
@@ -392,7 +396,7 @@ impl App {
                 total: &self.state.token_usage,
                 total_cost: self.state.cost,
                 total_list_cost: self.state.subsidised_list_cost,
-                by_model: self.state.session.usage_by_model(),
+                by_model: self.state.session.usage_by_spec(),
                 model: &self.state.model,
                 fast: self.state.fast,
                 clock_format: self.ui_config.clock_format,
@@ -423,14 +427,19 @@ impl App {
             fast: self.state.fast,
         });
         let (mode_label, mode_style) = self.mode_label();
+        let picking = self
+            .picking
+            .as_ref()
+            .filter(|_| chat.model_id.is_none())
+            .map(|picked| format!("{}{PICKING_ARROW}{picked}", self.state.session.model));
         let ctx = StatusBarContext {
             status: &self.status,
             motion: self.status_motion(),
             mode_label,
             mode_style,
-            model_id: chat
-                .model_id
+            model_id: picking
                 .as_deref()
+                .or(chat.model_id.as_deref())
                 .unwrap_or(&self.state.session.model),
             stats: UsageStats {
                 global_cost: self.state.cost,
@@ -448,6 +457,11 @@ impl App {
             workflow: self.state.workflow,
             restricted: self.trust.question().is_some(),
             yolo: self.permissions.is_yolo(),
+            plugin_segments: self.hints.get().map_or_else(Vec::new, |snap| {
+                snap.visible_segments(self.state.session.id)
+                    .map(|segment| (segment.text.clone(), segment.style.clone()))
+                    .collect()
+            }),
         };
         self.status_bar.view(frame, status_area, &ctx);
     }

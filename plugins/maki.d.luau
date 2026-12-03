@@ -59,13 +59,15 @@ declare maki: {
   },
   fn: {
     jobstart: @checked (cmd: any, opts: any) -> (number?, string?),
-    jobstop: @checked (job_id: number) -> (),
+    jobstop: @checked (job_id: number, session: string?) -> (),
     jobforget: @checked (job_id: number) -> (),
     jobwait: @checked (job_id: number, timeout_ms: number?) -> (any, string?),
     jobinfo: @checked (job_id: number) -> (any, string?),
     joblist: @checked (session: string?) -> (any),
     jobattach: @checked (job_id: number, opts: any) -> (boolean?, string?),
     jobfind: @checked (name: string) -> (number?, string?),
+    chansend: @checked (job_id: number, data: any) -> (number?, string?),
+    chanclose: @checked (job_id: number, stream: string?) -> (number?, string?),
     executable: @checked (name: string) -> (number),
     winsaveview: @checked () -> (any, string?),
     winrestview: @checked (view: any) -> (boolean?, string?),
@@ -93,7 +95,8 @@ declare maki: {
     rm: @checked (path: string, opts: any) -> (true?, string?),
     mkdir: @checked (path: string, opts: any) -> (true?, string?),
     glob: @checked (pattern: any, opts: any) -> (any, string?),
-    grep: @checked (pattern: string, opts: any) -> (any, string?),
+    grep: @checked (pattern: string, opts: any) -> (any, string?, any),
+    grep_count: @checked (pattern: string, opts: any) -> (any, string?),
     fuzzy_files: @checked (opts: any) -> (any, string?),
   },
   image: {
@@ -142,6 +145,7 @@ declare maki: {
   provider: {
     register: @checked (spec: any) -> (),
     is_selected: @checked (slug: string) -> (boolean),
+    usage: @checked (slug: string) -> (any, string?),
     http_error: @checked (res: any) -> (any),
     auth: {
       get: @checked (slug: string) -> (any, string?),
@@ -164,6 +168,7 @@ declare maki: {
     prompt: @checked (text: string, opts: any) -> (string?, string?),
     notify: @checked (text: string, opts: any) -> (boolean?, string?),
     set_mode: @checked (mode: string, opts: any) -> (boolean?, string?),
+    request_compact: @checked (opts: any) -> (boolean?, string?),
     set_title: @checked (opts: any) -> (boolean?, string?),
     data_dir: @checked (opts: any) -> (string?, string?),
   },
@@ -176,7 +181,8 @@ declare maki: {
     messages: @checked (ctx: any, id: string, opts: any) -> (any, string?),
   },
   text: {
-    html_to_markdown: @checked (html: string) -> (string?, string?),
+    html_to_markdown: @checked (html: string, opts: any) -> (string?, string?),
+    html_to_text: @checked (html: string, opts: any) -> (string?, string?),
     to_utf8: @checked (s: string) -> (string),
     fuzzy: @checked (needle: string, haystack: string, opts: any) -> (number?, any),
     fuzzy_list: @checked (needle: string, haystacks: any, opts: any) -> (any),
@@ -226,11 +232,14 @@ declare maki: {
     input_decorate: @checked (opts: any) -> (any, string?),
     input_edit: @checked (opts: any) -> (any, string?),
     input_submit: @checked (opts: any) -> (boolean?, string?),
+    chat_item: @checked (opts: any) -> (),
+    status_segment: @checked (opts: any) -> (),
   },
   uv: {
     cwd: @checked () -> (string?),
     os_homedir: @checked () -> (string?),
     os_getenv: @checked (name: string) -> (string?),
+    gettimeofday: @checked () -> (number, number),
   },
   version: {
     parse: @checked (version: string, opts: any) -> (any, string?),

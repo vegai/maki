@@ -17,12 +17,13 @@ use reqwest::{Client, ClientBuilder, Proxy, Request, RequestBuilder, Response};
 use serde::Deserialize;
 use serde_json::Value;
 use sse_stream::{Error as SseError, Sse, SseByteStream};
-use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use tracing::{debug, warn};
 
-use maki_storage::StateDir;
-use maki_storage::auth::{OAuthTokens, delete_tokens, load_tokens, lock_tokens, save_tokens};
+use maki_storage::auth::{
+    OAuthTokens, delete_tokens, load_tokens_async, lock_tokens_async, save_tokens,
+};
+use maki_storage::{StateDir, blocking};
 
 use crate::AgentError;
 use crate::headers::{
@@ -47,6 +48,8 @@ pub(crate) mod openai;
 pub(crate) mod openai_compat;
 pub mod opencode;
 pub mod plugin;
+#[cfg(test)]
+pub(crate) mod wire_fixture;
 pub(crate) mod xai;
 pub(crate) mod zai;
 
@@ -73,6 +76,26 @@ pub fn user_agent() -> &'static str {
         "-g",
         env!("GIT_SHORT_HASH")
     )
+}
+
+/// Decode a tool call's JSON arguments. Empty arguments are valid, since a
+/// tool without parameters sends none. `Err` carries why the arguments are
+/// not JSON, which dispatch reports instead of validating an empty object.
+pub(crate) fn parse_tool_input(tool: &str, arguments: &str) -> Result<Value, String> {
+    let arguments = arguments.trim();
+    if arguments.is_empty() {
+        return Ok(Value::Object(Default::default()));
+    }
+    match serde_json::from_str(arguments) {
+        Ok(input) => {
+            debug!(tool = %tool, json = %arguments, "tool input JSON");
+            Ok(input)
+        }
+        Err(e) => {
+            warn!(error = %e, tool = %tool, json = %arguments, "malformed tool JSON");
+            Err(e.to_string())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,13 +151,9 @@ pub(crate) async fn refreshed_tokens(
     refresh: impl AsyncFnOnce(&OAuthTokens) -> Result<OAuthTokens, AgentError>,
 ) -> Result<OAuthTokens, AgentError> {
     // The file lock is held across the refresh request, so two processes never
-    // spend the same refresh token; the blocking pool takes the lock and the
-    // file reads and writes, the request itself is awaited.
-    let (lock, current) = {
-        let (dir, provider) = (dir.clone(), provider.to_owned());
-        spawn_blocking(move || (lock_tokens(&dir, &provider), load_tokens(&dir, &provider))).await?
-    };
-    let current = current.ok_or_else(|| {
+    // spend the same refresh token.
+    let _lock = lock_tokens_async(dir, provider).await;
+    let current = load_tokens_async(dir, provider).await.ok_or_else(|| {
         AgentError::api(
             UNAUTHORIZED_STATUS,
             format!("{provider} OAuth tokens not found on disk"),
@@ -143,11 +162,9 @@ pub(crate) async fn refreshed_tokens(
     if rejected.is_none_or(|stale| current.access != stale) && !current.is_expired() {
         return Ok(current);
     }
-    let fresh = refresh(&current).await;
-    let (dir, provider) = (dir.clone(), provider.to_owned());
-    spawn_blocking(move || {
-        let _lock = lock;
-        let fresh = fresh.inspect_err(|e| {
+    let fresh = match refresh(&current).await {
+        Ok(fresh) => fresh,
+        Err(e) => {
             let cleared = matches!(
                 e,
                 AgentError::Api {
@@ -157,26 +174,33 @@ pub(crate) async fn refreshed_tokens(
             );
             warn!(provider, cleared, error = %e, "OAuth refresh failed");
             if cleared {
-                let _ = delete_tokens(&dir, &provider);
+                let (dir, owned) = (dir.clone(), provider.to_owned());
+                let _ = blocking(move || delete_tokens(&dir, &owned)).await;
             }
-        })?;
-        // Not `?`: every caller reads an error here as "these credentials are
-        // dead" and falls back to other auth, so a full disk would log the user
-        // out over a refresh that actually succeeded. The run keeps the token
-        // it just got and the next start refreshes again.
-        if let Err(e) = save_tokens(&dir, &provider, &fresh) {
-            warn!(provider, error = %e, "could not persist refreshed OAuth tokens");
+            return Err(e);
         }
-        Ok(fresh)
+    };
+    let (dir, owned) = (dir.clone(), provider.to_owned());
+    let (fresh, saved) = blocking(move || {
+        let saved = save_tokens(&dir, &owned, &fresh);
+        (fresh, saved)
     })
-    .await?
+    .await;
+    // Not `?`: every caller reads an error here as "these credentials are
+    // dead" and falls back to other auth, so a full disk would log the user
+    // out over a refresh that actually succeeded. The run keeps the token
+    // it just got and the next start refreshes again.
+    if let Err(e) = saved {
+        warn!(provider, error = %e, "could not persist refreshed OAuth tokens");
+    }
+    Ok(fresh)
 }
 
 /// Whether `held` must give way to the stored tokens: it expired, or a peer
 /// rotated, cleared or logged in. A stored copy older than `held` is a failed
 /// save whose refresh token may be spent, so it waits until `held` expires.
-pub(crate) fn needs_refresh(dir: &StateDir, provider: &str, held: Option<&OAuthTokens>) -> bool {
-    match (load_tokens(dir, provider), held) {
+pub(crate) fn needs_refresh(stored: Option<&OAuthTokens>, held: Option<&OAuthTokens>) -> bool {
+    match (stored, held) {
         (Some(stored), Some(held)) => held.is_expired() || stored.expires > held.expires,
         (None, None) => false,
         _ => true,
@@ -462,18 +486,33 @@ impl Timeouts {
 /// which reqwest only adds to a request that names none, so a user agent anyone
 /// else sets replaces maki's instead of going out beside it.
 pub fn client_builder() -> ClientBuilder {
-    Client::builder()
-        .redirect(Policy::none())
-        .http1_only()
-        .user_agent(user_agent())
-        .proxy(Proxy::custom(|url| proxy_env().proxy_for(url.as_str())))
+    with_system_trust(
+        Client::builder()
+            .redirect(Policy::none())
+            .http1_only()
+            .user_agent(user_agent())
+            .proxy(Proxy::custom(|url| proxy_env().proxy_for(url.as_str()))),
+    )
 }
 
 /// Trust comes from the platform verifier, which on Linux reads
-/// `SSL_CERT_FILE` the way curl did. A store it cannot load (a stale
-/// `SSL_CERT_FILE`, a container without CA roots) must not take maki down at
-/// startup, so the client is built without roots instead and every TLS connect
-/// fails with the reason, as under curl.
+/// `SSL_CERT_FILE` the way curl did. There `crate::tls` also accepts a
+/// self-signed CA certificate from the store as the server's own, as curl did.
+/// A store it cannot load leaves the builder as it is, so the build fails the
+/// same way and says why. Root certificates set on the builder afterwards are
+/// ignored, so a client with its own CA bundle (MCP's `ca_file`) skips this.
+pub fn with_system_trust(builder: ClientBuilder) -> ClientBuilder {
+    #[cfg(webpki_store)]
+    if let Some(config) = crate::tls::store_config() {
+        return builder.tls_backend_preconfigured(config);
+    }
+    builder
+}
+
+/// A store that cannot be loaded (a stale `SSL_CERT_FILE`, a container
+/// without CA roots) must not take maki down at startup, so the client is
+/// built without roots instead and every TLS connect fails with the reason,
+/// as under curl.
 pub(crate) fn http_client(timeouts: Timeouts) -> Client {
     timeouts
         .bound(client_builder())
@@ -766,7 +805,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use maki_storage::auth::save_tokens;
+    use maki_storage::auth::{load_tokens, save_tokens};
     use tempfile::TempDir;
 
     use super::*;
@@ -811,6 +850,19 @@ mod tests {
         body: "",
         path: None,
     }];
+
+    #[test]
+    fn parse_tool_input_treats_empty_arguments_as_no_arguments() {
+        let empty = Value::Object(Default::default());
+        assert_eq!(parse_tool_input("batch", "").unwrap(), empty);
+        assert_eq!(parse_tool_input("batch", "  ").unwrap(), empty);
+    }
+
+    #[test]
+    fn parse_tool_input_returns_the_json_error() {
+        let err = parse_tool_input("bash", "{broken").unwrap_err();
+        assert!(err.contains("line 1"), "err: {err}");
+    }
 
     fn state_with_tokens(access: &str) -> TempDir {
         let dir = TempDir::new().expect("temp dir");
@@ -899,22 +951,15 @@ mod tests {
         held: Option<u64>,
         expected: bool,
     ) {
-        let dir = TempDir::new().expect("temp dir");
-        let state = StateDir::from_path(dir.path().to_path_buf());
         let tokens = |access: &str, expires| OAuthTokens {
             access: access.into(),
             refresh: "refresh".into(),
             expires,
             account_id: None,
         };
-        if let Some(expires) = stored {
-            save_tokens(&state, TEST_PROVIDER, &tokens(ON_DISK, expires)).expect("save tokens");
-        }
+        let stored = stored.map(|expires| tokens(ON_DISK, expires));
         let held = held.map(|expires| tokens(FRESH, expires));
-        assert_eq!(
-            needs_refresh(&state, TEST_PROVIDER, held.as_ref()),
-            expected
-        );
+        assert_eq!(needs_refresh(stored.as_ref(), held.as_ref()), expected);
     }
 
     // Codex only admits the overload in `code`, and anything we cannot place has to stay a plain

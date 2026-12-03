@@ -29,6 +29,7 @@ use tokio::sync::mpsc::unbounded_channel;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
@@ -203,7 +204,7 @@ impl RequestTools {
     /// The one place a run's tool array is built. Host exclusions (a client
     /// that cannot service `question`) go through here and nowhere else, so
     /// the array and the filter always agree on them.
-    pub fn build(
+    pub async fn build(
         registry: &ToolRegistry,
         vars: &crate::template::Vars,
         model: &Model,
@@ -213,13 +214,14 @@ impl RequestTools {
         mcp: bool,
     ) -> Self {
         Self::build_with_background(registry, vars, model, config, excluded, workflow, mcp, true)
+            .await
     }
 
     /// [`Self::build`] for a session whose `background` is known: when it is
     /// off, tools and parameters that only exist to move a call to the
     /// background stay out of the array for the whole session.
     #[allow(clippy::too_many_arguments)]
-    pub fn build_with_background(
+    pub async fn build_with_background(
         registry: &ToolRegistry,
         vars: &crate::template::Vars,
         model: &Model,
@@ -236,13 +238,11 @@ impl RequestTools {
             workflow,
             mcp,
         };
+        let definitions = registry
+            .described_definitions(vars, &ctx, model.supports_tool_examples(), background)
+            .await;
         Self {
-            definitions: registry.definitions_with_background(
-                vars,
-                &ctx,
-                model.supports_tool_examples(),
-                background,
-            ),
+            definitions,
             filter: Arc::new(filter),
         }
     }
@@ -378,6 +378,10 @@ pub struct ToolContext {
     /// otel), so this is what tells their chats apart.
     pub task_id: Option<Arc<str>>,
     pub tool_use_id: Option<String>,
+    /// Tokens the calling agent's context holds at the moment the dispatch
+    /// built this context, taken from that run's own gauge. `0` where no run
+    /// backs the context: the interpreter, CLI one-shots, a background seed.
+    pub context_size: u32,
     pub user_response_rx: Option<Arc<Mutex<UnboundedReceiver<String>>>>,
     /// See [`crate::Agent::with_reauth`]. Carried here so a subagent session
     /// offers a re-login only where its parent does.
@@ -486,13 +490,12 @@ pub fn resolve_search_path(path: Option<&str>) -> Result<String, String> {
     }
 }
 
-static CWD: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok());
 static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(maki_storage::paths::home);
 
 pub(crate) fn relative_path(path: &str) -> String {
     let p = Path::new(path);
-    if let Some(cwd) = CWD.as_deref()
-        && let Ok(rel) = p.strip_prefix(cwd)
+    if let Ok(cwd) = env::current_dir()
+        && let Ok(rel) = p.strip_prefix(&cwd)
     {
         return format_rel("", ".", rel);
     }
@@ -518,12 +521,19 @@ pub fn walk_builder(root: &str, patterns: &[&str]) -> Result<WalkBuilder, String
     walk_builder_opts(root, patterns, true)
 }
 
-/// `.git` is always excluded, even when `gitignore` is false.
+/// `.git` is always excluded, even when `gitignore` is false. A root that
+/// cannot be read is an error here, because the walk itself would drop it and
+/// come back empty.
 pub fn walk_builder_opts(
     root: &str,
     patterns: &[&str],
     gitignore: bool,
 ) -> Result<WalkBuilder, String> {
+    if let Err(error) = fs::read_dir(root)
+        && error.kind() == ErrorKind::PermissionDenied
+    {
+        return Err(format!("cannot read {root}: {error}"));
+    }
     let mut ob = ignore::overrides::OverrideBuilder::new(root);
     ob.add("!.git").expect("!.git is a valid glob");
 
@@ -658,6 +668,7 @@ pub fn interpreter_ctx(
         background_for: BackgroundFor::None,
         task_id: None,
         tool_use_id: None,
+        context_size: 0,
         user_response_rx,
         reauth: false,
         loaded_instructions: LoadedInstructions::new(),
@@ -716,6 +727,8 @@ pub fn cli_tool_ctx() -> ToolContext {
 
 pub mod test_support {
     use std::borrow::Cow;
+    #[cfg(test)]
+    use std::io::Write;
 
     use arc_swap::ArcSwap;
     use maki_providers::Timeouts;
@@ -910,9 +923,20 @@ pub mod test_support {
         ctx
     }
 
-    /// Plays someone else's edit. It pushes the mtime ahead instead of writing
-    /// again, because two writes close together can share one mtime on
-    /// filesystems with coarse timestamps.
+    /// Plays someone else's edit. It pushes the mtime ahead as well, because
+    /// two writes close together can share one mtime on filesystems with
+    /// coarse timestamps.
+    #[cfg(test)]
+    pub(crate) fn foreign_edit(path: &Path) {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(b"foreign"))
+            .unwrap();
+        future_mtime(path);
+    }
+
+    /// Plays a rewrite that leaves the content as it was.
     #[cfg(test)]
     pub(crate) fn future_mtime(path: &Path) {
         fs::File::options()
@@ -1026,7 +1050,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("hello".into());
         params.path = Some(dir_str.clone());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
         assert!(paths.contains(&"a.txt"));
         assert!(paths.contains(&"b.rs"));
@@ -1035,13 +1059,13 @@ mod tests {
         let mut params = grep::GrepParams::new("hello".into());
         params.path = Some(dir_str.clone());
         params.include = Some("*.rs".into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "b.rs");
 
         let mut params = grep::GrepParams::new("zzzznotfound".into());
         params.path = Some(dir_str);
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert!(entries.is_empty());
     }
 
@@ -1053,7 +1077,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("fn main".into());
         params.path = Some(file.to_string_lossy().into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "demo.rs");
     }
@@ -1074,7 +1098,7 @@ mod tests {
 
         let mut params = grep::GrepParams::new("(?s)foo.*\\n}".into());
         params.path = Some(dir.path().to_string_lossy().into());
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert_eq!(entries.len(), 1);
         let lines = &entries[0].groups[0].lines;
         assert!(lines.iter().any(|l| l.text.contains("foo") && l.is_match));
@@ -1093,7 +1117,7 @@ mod tests {
         params.path = Some(dir.path().to_string_lossy().into());
         params.context_before = 1;
         params.context_after = 1;
-        let (_, entries) = grep::grep_search(params).unwrap();
+        let entries = grep::grep_search(params).unwrap().entries;
         assert_eq!(entries[0].groups.len(), 2);
 
         let g0 = &entries[0].groups[0].lines;
@@ -1123,7 +1147,7 @@ mod tests {
             let mut params = grep::GrepParams::new("needle".into());
             params.path = Some(path_str.clone());
             params.limit = 1000;
-            let (_, entries) = grep::grep_search(params).unwrap();
+            let entries = grep::grep_search(params).unwrap().entries;
 
             let flat: Vec<(String, usize, bool)> = entries
                 .iter()
@@ -1142,21 +1166,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn grep_search_limit_truncates_groups_after_sort() {
+    #[test_case(10, 1, 3, Some((7, 7)) ; "drops_whole_files")]
+    #[test_case(1,  5, 3, Some((2, 1)) ; "cuts_inside_a_file")]
+    #[test_case(2,  2, 4, None         ; "exact_fit_omits_nothing")]
+    fn grep_search_limit_reports_what_it_cut(
+        files: u32,
+        hits_per_file: usize,
+        limit: usize,
+        expected: Option<(usize, usize)>,
+    ) {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
-        for i in 0..10u32 {
-            fs::write(root.join(format!("m_{i}.rs")), "hit\n").unwrap();
+        for i in 0..files {
+            fs::write(
+                root.join(format!("m_{i}.rs")),
+                "hit\n".repeat(hits_per_file),
+            )
+            .unwrap();
         }
 
         let mut params = grep::GrepParams::new("hit".into());
         params.path = Some(root.to_string_lossy().into());
-        params.limit = 3;
-        let (_, entries) = grep::grep_search(params).unwrap();
+        params.limit = limit;
+        let results = grep::grep_search(params).unwrap();
 
-        let total_groups: usize = entries.iter().map(|e| e.groups.len()).sum();
-        assert_eq!(total_groups, 3);
+        let total_groups: usize = results.entries.iter().map(|e| e.groups.len()).sum();
+        assert_eq!(total_groups, limit);
+        assert_eq!(
+            results.omitted,
+            expected.map(|(groups, files)| grep::Omitted { groups, files })
+        );
     }
 
     #[test]
@@ -1256,6 +1295,24 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert_eq!(resolve_path("/etc/hosts").unwrap(), "/etc/hosts");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_builder_reports_an_unreadable_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads a directory whatever its mode.
+        if fs::read_dir(tmp.path()).is_ok() {
+            return;
+        }
+        let root = tmp.path().to_string_lossy();
+        let err = walk_builder(&root, &[]).unwrap_err();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(err.contains(root.as_ref()), "got: {err}");
     }
 
     #[test]

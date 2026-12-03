@@ -14,8 +14,11 @@ local function notify(msg)
   Toast.show(msg, { title = "memory" })
 end
 
-local function memories_path_suffix()
+local function memories_path_suffix(): string?
   local cwd = maki.uv.cwd()
+  if not cwd then
+    return nil
+  end
   local root = maki.fs.root(cwd, ".git") or cwd
   return "projects/" .. helpers.project_id(root) .. "/memories"
 end
@@ -24,10 +27,11 @@ end
 -- them here so the agent can edit notes directly.
 local function register_write_rules()
   local state = maki.env.state_dir()
-  if not state then
+  local suffix = memories_path_suffix()
+  if not state or not suffix then
     return
   end
-  local dir = maki.fs.joinpath(state, memories_path_suffix())
+  local dir = maki.fs.joinpath(state, suffix)
   for _, tool in ipairs(WRITE_TOOLS) do
     -- The edit sub-tools are opt-in, and a rule naming an unregistered tool
     -- is dropped with a warning. Ask first, or a default config logs that
@@ -47,6 +51,9 @@ local function resolve_dir(): string?
   local state = maki.env.state_dir()
   if not state then
     return nil, "cannot resolve state dir"
+  end
+  if not suffix then
+    return nil, "cannot resolve project dir"
   end
   return maki.fs.joinpath(state, suffix)
 end
@@ -96,9 +103,9 @@ local function cmd_read(path, dir, ctx)
   if not file_path then
     return nil, err
   end
-  local content, err = maki.fs.read(file_path)
+  local content, read_err = maki.fs.read(file_path)
   if not content then
-    return nil, "read error: " .. err
+    return nil, "read error: " .. read_err
   end
   local formatted =
     helpers.cap_read_output(helpers.format_read_entry(path, #content, content), helpers.CAP_HINT_REWRITE, ctx)
@@ -108,22 +115,30 @@ local function cmd_read(path, dir, ctx)
   }
 end
 
+-- A frontmatter block in `content` is honoured but worth teaching around, so the
+-- result says where the tags went instead of leaving that to guesswork.
 local function cmd_write(path, content, tags, dir, ctx)
   local file_path, err = helpers.safe_resolve(dir, path)
   if not file_path then
     return nil, err
   end
 
-  local size_err = helpers.validate_write_size(content)
+  local inline_tags, body, stripped = helpers.take_frontmatter(content)
+  local size_err = helpers.validate_write_size(body)
   if size_err then
     return nil, size_err
   end
-  local normalized, tag_err, note = helpers.validate_write_tags(tags or {})
+  local explicit = tags and #tags > 0
+  local adopted = not explicit and inline_tags ~= nil
+  local normalized, tag_err, note = helpers.validate_write_tags(explicit and tags or inline_tags or {})
   if tag_err then
     return nil, tag_err
   end
-  local full = helpers.encode_frontmatter(normalized) .. content
-  maki.fs.mkdir(dir, { parents = true })
+  local full = helpers.encode_frontmatter(normalized) .. body
+  local _, mkdir_err = maki.fs.mkdir(dir, { parents = true })
+  if mkdir_err then
+    return nil, "write error: " .. mkdir_err
+  end
   local ok, write_err = maki.fs.write(file_path, full)
   if not ok then
     return nil, "write error: " .. tostring(write_err)
@@ -132,11 +147,22 @@ local function cmd_write(path, content, tags, dir, ctx)
     llm_output = "wrote "
       .. path
       .. " (tags: "
-      .. (#normalized > 0 and table.concat(normalized, ", ") or "none")
+      .. (#normalized > 0 and table.concat(normalized, ", ") or helpers.TAGS_FROM_STEM)
       .. ")"
-      .. (note and ("; " .. note) or ""),
-    body = render_content(content, path, ctx),
+      .. helpers.advisory_suffix(note, stripped, adopted),
+    body = render_content(body, path, ctx),
   }
+end
+
+-- A running note grows by delta, so `append` never asks the model to re-send what
+-- is already on it. The reply view shows the delta, not the whole note.
+local function cmd_append(path, content, tags, dir, ctx)
+  local res, err = helpers.append_note(dir, path, content, tags)
+  if not res then
+    return nil, err
+  end
+  res.body = render_content(res.body, path, ctx)
+  return res
 end
 
 local function cmd_delete(path, dir)
@@ -169,6 +195,7 @@ maki.api.register_tool({
     .. "- Notes are retrieved by tag; reuse the tags from your system prompt when they fit.\n"
     .. "- Save important context before compaction or to build up project knowledge.\n"
     .. "- Keep entries concise and current. Delete outdated information.\n"
+    .. "- `append` adds to a note without reading it back or resending what is on it; `write` condenses or replaces a note.\n"
     .. "- Notes are plain files; `list` and `read` report the dir, so use the edit tool on `<dir>/<name>` for targeted changes.",
 
   schema = {
@@ -176,10 +203,12 @@ maki.api.register_tool({
     properties = {
       command = {
         type = "string",
-        enum = { "list", "read", "write", "delete" },
+        enum = { "list", "read", "write", "append", "delete" },
+        hint = "memory has no search. Use list or read with tags to find an entry, then write it back with the new content.",
         description = "- `list`: tag-grouped index, no bodies; optional `tags`.\n"
           .. "- `read`: one body by `path`, or collated bodies by `tags`.\n"
           .. "- `write`: create/overwrite `path` with `content`; optional `tags`.\n"
+          .. "- `append`: add `content` to the end of `path`, creating it with `tags` when missing. Refused when the note would pass the read cap, condense it with `write`.\n"
           .. "- `delete`: `path`.",
         required = true,
       },
@@ -187,11 +216,14 @@ maki.api.register_tool({
         type = "string",
         description = "Relative path, e.g. 'architecture.md'.",
       },
-      content = { type = "string", description = "Body for write (frontmatter added automatically)." },
+      content = {
+        type = "string",
+        description = "Body for write or append. Tags go in `tags`. Never include frontmatter.",
+      },
       tags = {
         type = "array",
         items = { type = "string" },
-        description = "snake_case tags. Filter for list/read; assigned on write (defaults to filename stem).",
+        description = "snake_case tags. Filter for list/read; assigned on write, or on append when the memory is new (defaults to the filename stem).",
       },
     },
   },
@@ -207,7 +239,7 @@ maki.api.register_tool({
   end,
 
   restore = function(input, output, _is_error, ctx)
-    local content = (input.command == "write" and input.content) or output
+    local content = ((input.command == "write" or input.command == "append") and input.content) or output
     return render_content(content, input.path or "memory.md", ctx)
   end,
 
@@ -236,6 +268,8 @@ maki.api.register_tool({
       end
     elseif cmd == "write" then
       result, err = cmd_write(input.path, input.content, input.tags, dir, ctx)
+    elseif cmd == "append" then
+      result, err = cmd_append(input.path, input.content, input.tags, dir, ctx)
     elseif cmd == "delete" then
       result, err = cmd_delete(input.path, dir)
     end

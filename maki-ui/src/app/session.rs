@@ -13,7 +13,7 @@ use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
 use maki_agent::session::SessionHeader;
-use maki_agent::{SessionMailbox, TaskEnd, Transcript};
+use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage, estimate_message_tokens};
@@ -332,7 +332,7 @@ impl App {
         let restoring = Arc::new(AtomicBool::new(true));
         self.restoring = restoring.clone();
 
-        let (display_msgs, restore_items) = history_to_display(
+        let display_msgs = history_to_display(
             self.state.session.messages(),
             self.state.session.tool_outputs(),
             &self.ui_config.tool_output_lines,
@@ -349,7 +349,7 @@ impl App {
             self.restore_input(&draft, writers);
         }
 
-        self.chats[MAIN_CHAT].request_restores(restore_items);
+        self.chats[MAIN_CHAT].request_restores();
 
         // Read, not taken: the live chats below are the source `sync_subagents`
         // mirrors back, so emptying the session here would only make the next
@@ -366,7 +366,7 @@ impl App {
             if self.chat_of_task(&sa.tool_use_id).is_ok() {
                 continue;
             }
-            let (display, items) = history_to_display(
+            let display = history_to_display(
                 messages,
                 self.state.session.tool_outputs(),
                 &self.ui_config.tool_output_lines,
@@ -398,7 +398,9 @@ impl App {
             // After mark_finished, which would stop a still-running clock at
             // the reload instead of the task's end.
             chat.clock = TaskClock::from_unix(sa.started_at, sa.ended_at);
-            chat.request_restores(items);
+            // A subagent chat is only seen once opened, so its restores wait
+            // for that instead of holding up the spinner.
+            chat.defer_restores();
             self.chats.push(chat);
         }
 
@@ -504,6 +506,15 @@ impl App {
         self.mailbox
             .as_ref()
             .filter(|mailbox| mailbox.session_id() == self.state.session.id)
+    }
+
+    /// Takes a plugin's compaction request, but only at quiescence: a live
+    /// run claims it before its next request, and one taker wins.
+    pub(crate) fn take_requested_compact(&self) -> Option<CompactRequest> {
+        if !self.takes_wake() {
+            return None;
+        }
+        self.live_mailbox()?.take_compact()
     }
 
     /// The one funnel for handing a history over. When the UI installs one the
@@ -655,7 +666,7 @@ impl App {
             }
         };
         // Without this a young session forks into "fork of New session".
-        session.update_title_if_default();
+        session.update_title_if_default(None);
         session.set_title(format!("{FORK_TITLE_PREFIX}{}", session.title));
         vec![Action::OpenFork(Box::new(OpenSession { session, claim }))]
     }
@@ -715,7 +726,7 @@ impl App {
         let measured = self.state.context_size;
         let session = self.state.session_mut();
         let context_size = truncate_to_turn(session, entry.turn_index, measured);
-        session.update_title_if_default();
+        session.update_title_if_default(None);
         self.state.context_size = context_size;
 
         // A tool task still running belongs to a turn that is over.

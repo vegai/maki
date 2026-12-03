@@ -3,6 +3,7 @@ pub(crate) mod agent;
 pub(crate) mod r#async;
 pub(crate) mod autocmd;
 pub(crate) mod base64;
+pub(crate) mod card;
 pub(crate) mod env;
 pub(crate) mod r#fn;
 pub(crate) mod fs;
@@ -113,7 +114,7 @@ pub(crate) fn create_maki_global(
     )?;
     maki.set(
         "provider",
-        provider::create_provider_namespace(lua, permissions, owner, egress)?,
+        provider::create_provider_namespace(lua, permissions, owner, egress, ui_action_tx.clone())?,
     )?;
     maki.set("text", text::create_text_table(lua)?)?;
     maki.set(

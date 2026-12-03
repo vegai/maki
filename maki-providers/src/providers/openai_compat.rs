@@ -1,6 +1,7 @@
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::TryStreamExt;
@@ -13,8 +14,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, warn};
 
 use super::copilot::copilot_usd;
-use super::{ResolvedAuth, SseBody};
-use crate::model::ModelFamily;
+use super::{ResolvedAuth, SseBody, parse_tool_input};
+use crate::model::{Model, ModelFamily};
 use crate::types::rejects_sampling;
 use crate::{
     AgentError, ContentBlock, Message, ProviderEvent, Role, StopReason, StreamResponse,
@@ -44,6 +45,11 @@ static PROCESS_TAG: LazyLock<String> = LazyLock::new(|| {
     let id = MakiId::generate().to_string();
     id[id.len() - PROCESS_TAG_LEN..].to_owned()
 });
+/// Gateways and models that refused the thinking fields maki adds. It lives in
+/// a static because providers get rebuilt, on a model switch for example, and
+/// each new one would pay for the refusal again. Nothing is saved to disk, so a
+/// gateway that learns the fields gets them back after a restart.
+static THINKING_REFUSED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
 #[derive(Clone)]
 pub(crate) struct OpenAiCompatConfig {
@@ -141,7 +147,7 @@ impl OpenAiCompatProvider {
 
     pub fn build_body(
         &self,
-        model: &crate::model::Model,
+        model: &Model,
         messages: &[Message],
         system: &str,
         tools: &Value,
@@ -190,6 +196,63 @@ impl OpenAiCompatProvider {
             .to_owned()
     }
 
+    /// Sends `body`, whose top-level `thinking_keys` are fields maki added on
+    /// its own. There is no way to tell up front which gateways refuse them, so
+    /// they go out and a refusal costs one replay without them.
+    ///
+    /// We only remember the refusal once the replay works. If it fails too,
+    /// with a 503 or with a 400 that just happened to name the field, the
+    /// fields were not the problem and the next request offers them again.
+    pub(crate) async fn stream_with_thinking_retry(
+        &self,
+        model: &Model,
+        headers: &HeaderMap,
+        mut body: Value,
+        thinking_keys: &[impl AsRef<str> + Sync],
+        event_tx: &UnboundedSender<ProviderEvent>,
+        auth: &ResolvedAuth,
+    ) -> Result<StreamResponse, AgentError> {
+        if thinking_keys.is_empty() {
+            return self.do_stream(model, headers, &body, event_tx, auth).await;
+        }
+        let gateway = (self.base_url(auth), model.id.clone());
+        let refused_before = THINKING_REFUSED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&gateway);
+        if !refused_before {
+            match self.do_stream(model, headers, &body, event_tx, auth).await {
+                Err(error)
+                    if thinking_keys
+                        .iter()
+                        .any(|key| error.rejects_param(key.as_ref())) =>
+                {
+                    warn!(
+                        base_url = %gateway.0,
+                        model = %model.id,
+                        %error,
+                        "gateway refused the thinking fields, retrying without them. \
+                         Declare thinking_fields for this model to choose what is sent"
+                    )
+                }
+                result => return result,
+            }
+        }
+        if let Some(object) = body.as_object_mut() {
+            for key in thinking_keys {
+                object.remove(key.as_ref());
+            }
+        }
+        let result = self.do_stream(model, headers, &body, event_tx, auth).await;
+        if result.is_ok() {
+            THINKING_REFUSED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(gateway);
+        }
+        result
+    }
+
     fn build_request(&self, method: Method, path: &str, auth: &ResolvedAuth) -> RequestBuilder {
         let base = self.base_url(auth);
         self.client.request(method, format!("{base}{path}"))
@@ -202,7 +265,7 @@ impl OpenAiCompatProvider {
     /// rotation included.
     pub async fn do_stream(
         &self,
-        model: &crate::model::Model,
+        model: &Model,
         declared_headers: &HeaderMap,
         body: &Value,
         event_tx: &UnboundedSender<ProviderEvent>,
@@ -262,6 +325,7 @@ impl OpenAiCompatProvider {
             .and_then(|v| u32::try_from(v).ok());
         let supports_vision = m["input_modalities"]
             .as_array()
+            .or_else(|| m["architecture"]["input_modalities"].as_array())
             .map(|mods| mods.iter().any(|v| v.as_str() == Some("image")));
         let pricing = m["pricing"].as_object().and_then(|p| {
             Some(crate::model::ModelPricing::per_million(
@@ -409,7 +473,7 @@ pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
 pub(crate) fn tool_parameters(tool: &Value) -> Value {
     match tool.get("input_schema") {
         Some(schema) if schema.is_object() => schema.clone(),
-        _ => json!({ "type": "object", "properties": {} }),
+        _ => json!({"type": "object", "properties": {}, "additionalProperties": true}),
     }
 }
 
@@ -622,19 +686,6 @@ impl StreamedText {
     }
 }
 
-pub(crate) fn parse_tool_input(tool: &str, arguments: &str) -> Value {
-    match serde_json::from_str(arguments) {
-        Ok(input) => {
-            debug!(tool = %tool, json = %arguments, "tool input JSON");
-            input
-        }
-        Err(e) => {
-            warn!(error = %e, tool = %tool, json = %arguments, "malformed tool JSON, falling back to {{}}");
-            Value::Object(Default::default())
-        }
-    }
-}
-
 pub(crate) fn assistant_response(
     content: Vec<ContentBlock>,
     usage: TokenUsage,
@@ -787,14 +838,17 @@ pub async fn parse_sse(
     let mut content_blocks = streamed.into_blocks();
 
     for acc in tool_accumulators {
-        let input = parse_tool_input(&acc.name, &acc.arguments);
         let name = if acc.name.is_empty() {
             warn!(id = %acc.id, raw_args = %acc.arguments, "provider sent empty tool_use name; substituting placeholder");
             "maki_unknown_tool".to_owned()
         } else {
             acc.name
         };
-        content_blocks.push(ContentBlock::tool_use(acc.id, name, input));
+        let block = match parse_tool_input(&name, &acc.arguments) {
+            Ok(input) => ContentBlock::tool_use(acc.id, name, input),
+            Err(error) => ContentBlock::invalid_tool_use(acc.id, name, error),
+        };
+        content_blocks.push(block);
     }
 
     Ok(assistant_response(content_blocks, usage, stop_reason))
@@ -809,7 +863,8 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use crate::headers::parse_headers;
-    use crate::model::{Model, ModelPricing, ModelTier};
+    use crate::model::{FactSources, Model, ModelPricing, ModelTier};
+    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
     use crate::test_support::{Canned, serve, sse_body};
 
     const TEST_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
@@ -862,7 +917,7 @@ data: [DONE]\n\n";
         assert_eq!(function["name"], json!(TOOL_NAME), "{TOOL_MUST_SURVIVE}");
         assert_eq!(
             function["parameters"],
-            json!({"type": "object", "properties": {}})
+            json!({"type": "object", "properties": {}, "additionalProperties": true})
         );
     }
 
@@ -882,6 +937,8 @@ data: [DONE]\n\n";
 
     #[test_case(json!({"id": "m", "input_modalities": ["text", "image"]}), Some(true) ; "image_modality_enables_vision")]
     #[test_case(json!({"id": "m", "input_modalities": ["text"]}), Some(false) ; "text_only_disables_vision")]
+    #[test_case(json!({"id": "m", "architecture": {"input_modalities": ["text"]}}), Some(false) ; "nested_text_only_disables_vision")]
+    #[test_case(json!({"id": "m", "architecture": {"input_modalities": ["text", "image"]}}), Some(true) ; "nested_image_modality_enables_vision")]
     #[test_case(json!({"id": "m"}), None ; "missing_modalities_stays_unknown")]
     fn default_model_parser_vision_flag(m: Value, expected: Option<bool>) {
         let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
@@ -1320,7 +1377,7 @@ data: [DONE]\n\n";
     }
 
     #[tokio::test]
-    async fn parse_sse_malformed_tool_json_yields_empty_object() {
+    async fn parse_sse_malformed_tool_json_keeps_the_error_for_dispatch() {
         let sse = "\
 data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"\"}}]}}]}\n\
 \n\
@@ -1335,10 +1392,15 @@ data: [DONE]\n\n";
             .await
             .unwrap();
 
-        let tools: Vec<_> = resp.message.tool_uses().collect();
+        let tools: Vec<_> = resp.message.tool_uses_with_input_errors().collect();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].1, "bash");
         assert_eq!(*tools[0].2, Value::Object(Default::default()));
+        assert!(
+            tools[0].3.is_some_and(|e| e.contains("line 1")),
+            "input error: {:?}",
+            tools[0].3
+        );
     }
 
     #[tokio::test]
@@ -1545,6 +1607,7 @@ data: [DONE]\n\n";
             discovered_free: false,
             max_output_tokens: Some(8192),
             turn_output_tokens: None,
+            sources: FactSources::default(),
             context_window: 131_072,
             thinking_fields: None,
         }
@@ -1672,6 +1735,22 @@ data: [DONE]\n\n";
             Some(0.8),
         );
         assert_eq!(body.get("top_p") == Some(&json!(0.8)), sent);
+    }
+
+    /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.
+    #[test]
+    fn request_body_wire_format() {
+        let body = test_provider().build_body(
+            &test_model(ModelFamily::Generic),
+            &tool_load_turn(),
+            SYSTEM,
+            &tools(),
+            ThinkingConfig::Off,
+            None,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(body);
+        });
     }
 
     #[test]

@@ -57,7 +57,7 @@ const LOG_BLOATED: &str = "too many stale meta records";
 /// Every append leaves a whole meta record behind and only the last one is ever
 /// read. Past this many, the log is rewritten and they all go away at once.
 const MAX_APPENDS: usize = 512;
-/// Where a shrink rewrite parks the log it is about to drop, as `archive/<id>/`.
+/// Where a rewrite that drops turns parks the log first, as `archive/<id>/`.
 const ARCHIVE_DIR: &str = "archive";
 /// Beside `<seq>.jsonl`, what sealed that window.
 const ARCHIVE_META_EXT: &str = "meta";
@@ -160,10 +160,19 @@ struct ClaimInner {
     /// dir). Refusing to run there would break setups that work today, so the
     /// claim still gates every write but protects nothing.
     lock: Option<Lock>,
+    origin: ClaimOrigin,
     /// Where [`SessionClaim::persist`] appends next. It lives on the claim
     /// because a cursor is only safe while nobody else can write the file. Kept
     /// past its claim, it could append to a file another process replaced.
     cursor: Mutex<Option<SessionLog>>,
+}
+
+/// Every write goes to [`jsonl_path`], so only an id an older maki wrote can
+/// have a legacy-named transcript. A minted id never has one, and its last
+/// claim can skip scanning the sessions dir for it.
+enum ClaimOrigin {
+    Fresh,
+    Existing,
 }
 
 impl fmt::Debug for SessionClaim {
@@ -176,11 +185,12 @@ impl fmt::Debug for SessionClaim {
 }
 
 impl SessionClaim {
-    fn new(id: MakiId, dir: PathBuf, lock: Option<Lock>) -> Self {
+    fn new(id: MakiId, dir: PathBuf, lock: Option<Lock>, origin: ClaimOrigin) -> Self {
         Self(Arc::new(ClaimInner {
             id,
             dir,
             lock,
+            origin,
             cursor: Mutex::default(),
         }))
     }
@@ -195,8 +205,33 @@ impl SessionClaim {
     /// exec still holds a copy of the fd we just closed. A real holder outlasts
     /// the retry, see [`Lock::acquire_retrying`].
     pub fn acquire_in(id: MakiId, dir: &Path) -> Result<Self, SessionError> {
-        match Lock::acquire_retrying(&lock_path(dir, id)) {
-            Ok(lock) => Ok(Self::new(id, dir.to_path_buf(), Some(lock))),
+        Self::from_lock(
+            id,
+            dir,
+            Lock::acquire_retrying(&lock_path(dir, id)),
+            ClaimOrigin::Existing,
+        )
+    }
+
+    /// [`Self::acquire`] with the retry on the tokio timer instead of a
+    /// sleeping thread.
+    pub async fn acquire_async(id: MakiId, dir: &StateDir) -> Result<Self, SessionError> {
+        let sessions_dir = dir.path().join(SESSIONS_DIR);
+        tokio::fs::create_dir_all(&sessions_dir)
+            .await
+            .map_err(StorageError::from)?;
+        let lock = Lock::acquire_retrying_async(lock_path(&sessions_dir, id)).await;
+        Self::from_lock(id, &sessions_dir, lock, ClaimOrigin::Existing)
+    }
+
+    fn from_lock(
+        id: MakiId,
+        dir: &Path,
+        lock: Result<Lock, LockError>,
+        origin: ClaimOrigin,
+    ) -> Result<Self, SessionError> {
+        match lock {
+            Ok(lock) => Ok(Self::new(id, dir.to_path_buf(), Some(lock), origin)),
             Err(LockError::Held { .. }) => Err(SessionError::Busy { id }),
             Err(LockError::Io { path, source }) => {
                 warn!(
@@ -205,7 +240,7 @@ impl SessionClaim {
                     session_id = %id,
                     "cannot lock session; concurrent writes to it are unprotected"
                 );
-                Ok(Self::new(id, dir.to_path_buf(), None))
+                Ok(Self::new(id, dir.to_path_buf(), None, origin))
             }
         }
     }
@@ -215,9 +250,10 @@ impl SessionClaim {
     pub fn fresh(dir: &StateDir) -> Self {
         let id = MakiId::generate();
         let sessions_dir = dir.path().join(SESSIONS_DIR);
-        Self::acquire_in(id, &sessions_dir).unwrap_or_else(|e| {
+        let lock = Lock::acquire(&lock_path(&sessions_dir, id));
+        Self::from_lock(id, &sessions_dir, lock, ClaimOrigin::Fresh).unwrap_or_else(|e| {
             warn!(error = %e, session_id = %id, "fresh session left unprotected");
-            Self::new(id, sessions_dir, None)
+            Self::new(id, sessions_dir, None, ClaimOrigin::Fresh)
         })
     }
 
@@ -237,7 +273,7 @@ impl SessionClaim {
     /// claim keeps still describes the file, a full rewrite otherwise.
     pub fn persist<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError>
     where
-        M: Serialize,
+        M: Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
@@ -286,8 +322,17 @@ impl Drop for ClaimInner {
     /// then locks a file nobody else can find. That is harmless, because only
     /// ids without a transcript get here and there is nothing to clobber.
     fn drop(&mut self) {
-        if self.lock.is_some() && locate_session_file(&self.dir, self.id).is_none() {
+        if self.lock.is_some() && !self.has_transcript() {
             let _ = fs::remove_file(lock_path(&self.dir, self.id));
+        }
+    }
+}
+
+impl ClaimInner {
+    fn has_transcript(&self) -> bool {
+        match self.origin {
+            ClaimOrigin::Fresh => jsonl_path(&self.dir, self.id).exists(),
+            ClaimOrigin::Existing => locate_session_file(&self.dir, self.id).is_some(),
         }
     }
 }
@@ -365,6 +410,8 @@ pub struct SessionMeta {
     pub mode: Option<StoredMode>,
     #[serde(default)]
     pub plan_path: Option<String>,
+    /// The plan was shown for review. Older builds set it on the first write,
+    /// and the name stays so their session files still load.
     #[serde(default)]
     pub plan_written: bool,
     #[serde(default)]
@@ -407,6 +454,11 @@ pub struct HistorySnapshot<M> {
     pub frame: Option<Arc<StoredFrame>>,
     /// In memory only: a resumed process rebuilds it from `frame`.
     pub tools: Option<SessionTools>,
+    /// What the user typed for the first message, when a layer's rewrite of
+    /// it still holds it whole. The default title names the session after
+    /// this instead of the context a layer wrapped around it. In memory only:
+    /// the title it produced is what gets saved.
+    pub title_source: Option<Arc<str>>,
 }
 
 /// The `tools` array the messages went out with, so a reader sending its own
@@ -425,6 +477,7 @@ impl<M> HistorySnapshot<M> {
             messages: Arc::new(messages),
             frame: None,
             tools: None,
+            title_source: None,
         }
     }
 }
@@ -462,8 +515,12 @@ pub struct Session<M, U, T> {
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     subagents: Vec<StoredSubagent>,
+    /// Per-model usage, keyed by the model `provider/id` spec so one id served
+    /// by two providers stays two rows. Sessions written before spec keys kept
+    /// bare ids in the meta record's `usage_by_model`; those rows are re-keyed
+    /// when the session loads, so one key format is all anything ever reads.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    usage_by_model: HashMap<String, StoredTokenUsage>,
+    usage_by_spec: HashMap<String, StoredTokenUsage>,
     #[serde(flatten)]
     pub meta: SessionMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,9 +547,9 @@ pub struct Session<M, U, T> {
     /// erase a locally minted void: cursor validity is the pair.
     #[serde(skip)]
     rewrites: u64,
-    /// Why the next shrink rewrite would park the log. Set by the mutator
-    /// that dropped messages, read when the archive is written, and never
-    /// serialized: a loaded session has no pending shrink.
+    /// Why the next rewrite that drops turns would park the log. Set by the
+    /// mutator that dropped messages, read when the archive is written, and
+    /// never serialized: a loaded session has dropped nothing.
     #[serde(skip)]
     sealed_by: SealedBy,
 }
@@ -739,9 +796,11 @@ pub fn normalize_title(title: &str) -> String {
 }
 
 pub fn generate_title<M: TitleSource>(messages: &[M]) -> String {
-    let first_user_text = messages.iter().find_map(|m| m.first_user_text());
+    title_from(messages.iter().find_map(|m| m.first_user_text()))
+}
 
-    let Some(text) = first_user_text.map(str::trim).filter(|t| !t.is_empty()) else {
+fn title_from(text: Option<&str>) -> String {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
         return DEFAULT_TITLE.into();
     };
     let text = normalize_title(text);
@@ -760,6 +819,9 @@ pub fn generate_title<M: TitleSource>(messages: &[M]) -> String {
 
 // -- JSONL record types --
 
+// `Meta` is the log's full-metadata record; boxing it would fight the
+// `#[serde(flatten)]` on `meta` and buys nothing on a deserialize-only type.
+#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "t")]
 enum LogRecord<M, U, T> {
@@ -788,6 +850,8 @@ enum LogRecord<M, U, T> {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         subagents: Vec<StoredSubagent>,
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        usage_by_spec: HashMap<String, StoredTokenUsage>,
+        #[serde(default, skip_serializing)]
         usage_by_model: HashMap<String, StoredTokenUsage>,
         #[serde(flatten)]
         meta: SessionMeta,
@@ -820,16 +884,18 @@ fn sub_msg_snapshot<M>(map: &HashMap<String, Arc<Vec<M>>>) -> HashMap<String, us
     map.iter().map(|(k, v)| (k.clone(), v.len())).collect()
 }
 
-/// Compaction and rewind hand the log a shorter message list, and writing that
-/// out would take the dropped turns with it, so the old file gets a second name
-/// under `archive/<id>/` first, where it stays until the session is deleted:
-/// the log's own history lives forever, so the turns compaction drops are
-/// history too. Its own path is untouched until the rename, so
-/// [`SessionLog::rewrite`] keeps its crash-safety promise.
-fn archive_if_shrinking<M, U, T>(dir: &Path, session: &Session<M, U, T>) {
+/// Compaction and rewind hand the log a message list without some turns it
+/// holds, and writing that out would lose them. So the old file first gets a
+/// second name under `archive/<id>/`, where it stays until the session is
+/// deleted: the turns compaction drops are history too. Its own path is
+/// untouched until the rename, so [`SessionLog::rewrite`] keeps its
+/// crash-safety promise.
+fn archive_if_dropping<M, U, T>(dir: &Path, session: &Session<M, U, T>)
+where
+    M: Serialize + DeserializeOwned,
+{
     let path = jsonl_path(dir, session.id);
-    let new_count = session.messages.len();
-    if !log_msg_count_exceeds(&path, new_count) {
+    if !log_holds_dropped_messages(&path, &session.messages) {
         return;
     }
 
@@ -844,7 +910,7 @@ fn archive_if_shrinking<M, U, T>(dir: &Path, session: &Session<M, U, T>) {
         warn!(
             error = %e,
             session_id = %session.id,
-            "cannot archive session log before shrink rewrite"
+            "cannot archive session log before dropping rewrite"
         );
         return;
     }
@@ -855,22 +921,40 @@ fn archive_if_shrinking<M, U, T>(dir: &Path, session: &Session<M, U, T>) {
     write_archive_meta(&archive_path, session.sealed_by, session.updated_at);
     info!(
         session_id = %session.id,
-        new_msgs = new_count,
+        new_msgs = session.messages.len(),
         sealed_by = session.sealed_by.as_str(),
         archive = %archive_path.display(),
-        "archived session log before shrink rewrite"
+        "archived session log before dropping rewrite"
     );
 }
 
-/// Whether the log holds more than `limit` messages, which is the whole
-/// question a shrink asks, so the scan stops at the first line past it. A
-/// growing log never trips that, so this still walks to EOF once per rewrite:
-/// it reads bytes into one reused buffer rather than allocating and
-/// UTF-8-validating a `String` per line, which is what made the pass show up
-/// next to the write it rides along with. A missing or unreadable file answers
-/// no and the rewrite goes ahead as before: nobody should lose a save because
-/// the old file would not count.
-fn log_msg_count_exceeds(path: &Path, limit: usize) -> bool {
+/// Whether `next` lacks messages `prev` holds: it is shorter, or its head
+/// changed, which is where compaction puts its summary. The summary plus the
+/// kept tail can be as long as the turns it replaced, so the count alone
+/// misses it. Edits further in, like thinking unbound by a new frame, drop
+/// nothing.
+fn drops_messages<M: PartialEq>(prev: &[M], next: &[M]) -> bool {
+    next.len() < prev.len() || prev.first().is_some_and(|head| next.first() != Some(head))
+}
+
+/// The message half of a [`LogRecord::Msg`] line, so reading one needs no
+/// `U` or `T`.
+#[derive(Deserialize)]
+struct MsgLine<M> {
+    d: M,
+}
+
+/// [`drops_messages`] with the log on disk as `prev`, which matters when
+/// writes were coalesced or the file came from another run. A longer log stops
+/// the scan at the first line past `next`. A growing one still walks to EOF
+/// once per rewrite, so it reads into one reused byte buffer instead of a
+/// `String` per line, which used to show up next to the write itself. A
+/// missing or unreadable file answers no: nobody should lose a save because
+/// the old file would not read.
+fn log_holds_dropped_messages<M>(path: &Path, next: &[M]) -> bool
+where
+    M: Serialize + DeserializeOwned,
+{
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
@@ -883,13 +967,29 @@ fn log_msg_count_exceeds(path: &Path, limit: usize) -> bool {
             Ok(0) | Err(_) => return false,
             Ok(_) => {}
         }
-        if line.starts_with(MSG_PREFIX) {
-            count += 1;
-            if count > limit {
-                return true;
-            }
+        if !line.starts_with(MSG_PREFIX) {
+            continue;
+        }
+        count += 1;
+        if count > next.len() || (count == 1 && head_changed(&line, &next[0])) {
+            return true;
         }
     }
+}
+
+/// Every headless process starts with a rewrite, so a wrong yes here would
+/// copy the whole log into the archive on each run. That is why the old head is read
+/// and written again the way this build writes it: a head an older build
+/// wrote in another shape is still the same head. A head this build cannot
+/// read gives no verdict and leaves it to the count.
+fn head_changed<M>(line: &[u8], next_head: &M) -> bool
+where
+    M: Serialize + DeserializeOwned,
+{
+    let Ok(MsgLine { d: head }) = serde_json::from_slice::<MsgLine<M>>(line) else {
+        return false;
+    };
+    serde_json::to_vec(&head).ok() != serde_json::to_vec(next_head).ok()
 }
 
 /// The archive is a second name for the log's current inode. The rewrite
@@ -1047,7 +1147,7 @@ impl SessionLog {
         session: &Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize,
+        M: Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
@@ -1063,7 +1163,7 @@ impl SessionLog {
         session: &Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize,
+        M: Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
@@ -1081,7 +1181,7 @@ impl SessionLog {
         session: &Session<M, U, T>,
     ) -> Result<Self, SessionError>
     where
-        M: Serialize,
+        M: Serialize + DeserializeOwned,
         U: Serialize,
         T: Serialize,
     {
@@ -1094,7 +1194,7 @@ impl SessionLog {
         tmp_file.sync_data().map_err(StorageError::from)?;
         // Last thing before the rename: only a write that lands may archive
         // the log it replaces.
-        archive_if_shrinking(dir, session);
+        archive_if_dropping(dir, session);
         fs::rename(&tmp, &path).map_err(StorageError::from)?;
         crate::sync_parent_dir(&path);
 
@@ -1305,7 +1405,8 @@ where
             token_usage: &session.token_usage,
             updated_at: session.updated_at,
             subagents: session.subagents.clone(),
-            usage_by_model: session.usage_by_model.clone(),
+            usage_by_spec: session.usage_by_spec.clone(),
+            usage_by_model: HashMap::new(),
             meta: session.meta.clone(),
         },
     )?;
@@ -1397,6 +1498,26 @@ fn check_log_format(v: u32) -> Result<(), SessionError> {
     Ok(())
 }
 
+/// Rows written before spec keys used to sit next to their `provider/id`
+/// twin and split one model's spend across two rows. The old field name is
+/// the format marker - every key in it predates spec keys, even when the
+/// model id itself contains a slash - so each one gains the session's own
+/// provider, the same assumption the per-model cost always made. A spec with
+/// no provider half keeps the rows verbatim rather than misattributing them.
+fn rekey_bare_usage(
+    model: &str,
+    spec_rows: &mut HashMap<String, StoredTokenUsage>,
+    bare_rows: HashMap<String, StoredTokenUsage>,
+) {
+    let Some((provider, _)) = model.split_once('/') else {
+        spec_rows.extend(bare_rows);
+        return;
+    };
+    for (id, usage) in bare_rows {
+        *spec_rows.entry(format!("{provider}/{id}")).or_default() += usage;
+    }
+}
+
 fn load_jsonl<M, U, T>(data: &[u8], display_path: &str) -> Result<Session<M, U, T>, SessionError>
 where
     M: DeserializeOwned,
@@ -1416,6 +1537,7 @@ where
     let mut token_usage = U::default();
     let mut updated_at = 0u64;
     let mut subagents = Vec::new();
+    let mut usage_by_spec = HashMap::new();
     let mut usage_by_model = HashMap::new();
     let mut meta = SessionMeta::default();
     let mut frame = None;
@@ -1476,6 +1598,7 @@ where
                 token_usage: m_usage,
                 updated_at: m_updated,
                 subagents: m_subagents,
+                usage_by_spec: m_usage_by_spec,
                 usage_by_model: m_usage_by_model,
                 meta: m_meta,
             } => {
@@ -1483,6 +1606,7 @@ where
                 token_usage = m_usage;
                 updated_at = m_updated;
                 subagents = m_subagents;
+                usage_by_spec = m_usage_by_spec;
                 usage_by_model = m_usage_by_model;
                 meta = m_meta;
             }
@@ -1495,6 +1619,8 @@ where
     let id = id.ok_or_else(|| SessionError::MissingHeader {
         path: display_path.to_string(),
     })?;
+
+    rekey_bare_usage(&model, &mut usage_by_spec, usage_by_model);
 
     Ok(Session {
         version: SESSION_VERSION,
@@ -1510,7 +1636,7 @@ where
             .map(|(id, msgs)| (id, Arc::new(msgs)))
             .collect(),
         subagents,
-        usage_by_model,
+        usage_by_spec,
         meta,
         frame,
         created_at,
@@ -1620,7 +1746,7 @@ fn remove_legacy_files(dir: &Path, id: MakiId) -> Result<bool, SessionError> {
 /// session another process owns is left for that process to migrate.
 fn migrate_legacy<M, U, T>(dir: &Path, session: &Session<M, U, T>, held: Option<&SessionClaim>)
 where
-    M: Serialize,
+    M: Serialize + DeserializeOwned,
     U: Serialize,
     T: Serialize,
 {
@@ -1876,7 +2002,7 @@ where
             tool_outputs: HashMap::new(),
             subagent_messages: HashMap::new(),
             subagents: Vec::new(),
-            usage_by_model: HashMap::new(),
+            usage_by_spec: HashMap::new(),
             meta: SessionMeta {
                 mode: Some(StoredMode::Build),
                 ..Default::default()
@@ -2002,7 +2128,7 @@ where
         self.id = id;
         self.cwd = cwd.into();
         self.token_usage = U::default();
-        self.usage_by_model.clear();
+        self.usage_by_spec.clear();
         self.created_at = now_epoch();
         self.rewrite_messages();
         Ok(self)
@@ -2013,9 +2139,14 @@ where
         self.touch();
     }
 
-    pub fn replace_messages(&mut self, messages: Vec<M>) {
+    pub fn replace_messages(&mut self, messages: Vec<M>)
+    where
+        M: PartialEq,
+    {
+        if drops_messages(&self.messages, &messages) {
+            self.sealed_by = SealedBy::Compaction;
+        }
         self.messages = Arc::new(messages);
-        self.sealed_by = SealedBy::Compaction;
         self.rewrite_messages();
     }
 
@@ -2030,9 +2161,13 @@ where
 
     /// Adopting a producer's snapshot inherits its run token, so the log's
     /// cursors survive exactly when the snapshot was an append.
-    fn set_history(&mut self, snapshot: &HistorySnapshot<M>) {
-        // Only compaction replaces a producer's history with a shorter one.
-        if snapshot.messages.len() < self.messages.len() {
+    fn set_history(&mut self, snapshot: &HistorySnapshot<M>)
+    where
+        M: PartialEq,
+    {
+        // Only compaction drops turns from a producer's history. A snapshot
+        // from the same run is an append, so it skips the compare.
+        if snapshot.epoch != self.epoch && drops_messages(&self.messages, &snapshot.messages) {
             self.sealed_by = SealedBy::Compaction;
         }
         self.messages = Arc::clone(&snapshot.messages);
@@ -2052,7 +2187,7 @@ where
         token_usage: U,
         tool_ids: impl Fn(&M) -> Vec<String>,
     ) where
-        M: Clone,
+        M: Clone + PartialEq,
         U: PartialEq + Clone,
         T: Clone,
     {
@@ -2069,7 +2204,7 @@ where
         let session = Arc::make_mut(this);
         if let Some(snapshot) = history {
             session.set_history(snapshot);
-            // Compaction shrinks the snapshot, so the state its dropped turns
+            // Compaction drops turns from the snapshot, so the state they
             // held goes with them and every later rewrite and archive stays
             // at the session stretch it belongs to. Only those ids are
             // pruned: a run beside the chat is not in the transcript yet and
@@ -2077,7 +2212,7 @@ where
             session.drop_tool_state_of(&dropped, tool_ids);
             // The title comes from the messages, so it goes stale exactly when
             // they move.
-            session.update_title_if_default();
+            session.update_title_if_default(snapshot.title_source.as_deref());
         }
         session.set_meta(meta);
         session.set_token_usage(token_usage);
@@ -2188,11 +2323,7 @@ where
     /// The tool ids the turns behind `new` lose against this log. A pure
     /// append loses none, so only a compaction or a rewritten log ever
     /// yields a non-empty set.
-    pub fn dropped_tool_ids(
-        &self,
-        new: &[M],
-        tool_ids: impl Fn(&M) -> Vec<String>,
-    ) -> HashSet<String> {
+    fn dropped_tool_ids(&self, new: &[M], tool_ids: impl Fn(&M) -> Vec<String>) -> HashSet<String> {
         Self::lost_ids(&self.messages, new, &tool_ids)
     }
 
@@ -2203,7 +2334,7 @@ where
     /// a plugin run whose transcript arrives when its prompt ends) keep their
     /// state while they are live. Does not touch the cursors; the caller's
     /// log replacement already voided them when it matters.
-    pub fn drop_tool_state_of(
+    fn drop_tool_state_of(
         &mut self,
         dropped: &HashSet<String>,
         tool_ids: impl Fn(&M) -> Vec<String>,
@@ -2222,15 +2353,15 @@ where
         self.tool_outputs.retain(|id, _| !stale.contains(id));
     }
 
-    pub fn usage_by_model(&self) -> &HashMap<String, StoredTokenUsage> {
-        &self.usage_by_model
+    pub fn usage_by_spec(&self) -> &HashMap<String, StoredTokenUsage> {
+        &self.usage_by_spec
     }
 
     /// For settling costs on load; every other write goes through
     /// [`Self::add_model_usage`].
-    pub fn usage_by_model_mut(&mut self) -> &mut HashMap<String, StoredTokenUsage> {
+    pub fn usage_by_spec_mut(&mut self) -> &mut HashMap<String, StoredTokenUsage> {
         self.touch();
-        &mut self.usage_by_model
+        &mut self.usage_by_spec
     }
 
     pub fn set_title(&mut self, title: String) {
@@ -2260,8 +2391,13 @@ where
         self.rewrite();
     }
 
-    pub fn add_model_usage(&mut self, model: &str, usage: StoredTokenUsage) {
-        *self.usage_by_model.entry(model.to_owned()).or_default() += usage;
+    pub fn add_model_usage(&mut self, model: &str, provider: &str, usage: StoredTokenUsage) {
+        let key = if provider.is_empty() {
+            model.to_owned()
+        } else {
+            format!("{provider}/{model}")
+        };
+        *self.usage_by_spec.entry(key).or_default() += usage;
         self.touch();
     }
 
@@ -2470,9 +2606,14 @@ where
         load_session_at(&path)
     }
 
-    pub fn update_title_if_default(&mut self) {
+    /// `typed` stands in for the first message's text, which may hold a
+    /// layer's rewrite of what the user typed.
+    pub fn update_title_if_default(&mut self, typed: Option<&str>) {
         if self.title == DEFAULT_TITLE {
-            self.set_title(generate_title(&self.messages));
+            let title = title_from(
+                typed.or_else(|| self.messages.iter().find_map(|m| m.first_user_text())),
+            );
+            self.set_title(title);
         }
     }
 
@@ -2554,9 +2695,11 @@ mod tests {
     const TAMPERED_TITLE: &str = "tampered cached title";
     const LOCK_WHILE_HELD: &str = "a held claim is a lock file another process can see";
     const NO_ORPHAN_LOCK: &str = "an id with no transcript must not leave a lock behind";
+    const LEGACY_LOCK_KEPT: &str = "a transcript under a legacy name still needs its lock file";
     const UNCLAIMED: &str = "a session nothing else is writing";
     const READ_UNDER_CLAIM: &str = "the transcript must be read under a claim still held";
     const SHARED_CLAIM_HELD: &str = "a claim is held until its last clone drops";
+    const BUSY_ONLY_WHILE_HELD: &str = "a session is busy exactly while another claim holds it";
     const PENDING_DRAFT: &str = "half typed thought";
     const QUEUED_PROMPT: &str = "and then the tests";
     const FORK_PLAN: &str = "1. split the parser";
@@ -2567,6 +2710,8 @@ mod tests {
     const FRAME_SYSTEM: &str = "system";
     const NEXT_FRAME_SYSTEM: &str = "system after compaction";
     const LATE_MCP_TOOLS: [&str; 3] = ["github__search", "linear__issue", "sentry__events"];
+    const TYPED_PROMPT: &str = "fix the login bug";
+    const REWRITTEN_PROMPT: &str = "memories: the login uses OAuth. fix the login bug";
 
     impl TitleSource for Value {
         fn first_user_text(&self) -> Option<&str> {
@@ -2615,6 +2760,10 @@ mod tests {
 
     fn claim_in(dir: &StateDir, session: &TestSession) -> SessionClaim {
         SessionClaim::acquire(session.id, dir).expect(UNCLAIMED)
+    }
+
+    fn claim_new_id(dir: &StateDir) -> SessionClaim {
+        SessionClaim::acquire(MakiId::generate(), dir).expect(UNCLAIMED)
     }
 
     fn write_legacy_jsonl(path: &Path, session: &TestSession) {
@@ -2793,12 +2942,13 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_usage_by_model() {
+    fn roundtrip_usage_by_spec() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
         session.add_model_usage(
             "claude-sonnet-4",
+            "anthropic",
             super::StoredTokenUsage {
                 input: 100,
                 output: 20,
@@ -2810,6 +2960,7 @@ mod tests {
         );
         session.add_model_usage(
             "claude-haiku-4",
+            "anthropic",
             super::StoredTokenUsage {
                 input: 30,
                 output: 10,
@@ -2820,16 +2971,37 @@ mod tests {
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
-        let sonnet = &loaded.usage_by_model()["claude-sonnet-4"];
+        let sonnet = &loaded.usage_by_spec()["anthropic/claude-sonnet-4"];
         assert_eq!(sonnet.input, 100);
         assert_eq!(sonnet.output, 20);
         assert_eq!(sonnet.cache_read, 40);
         assert_eq!(sonnet.total_input(), 145);
         assert_eq!(sonnet.cost, Some(SONNET_COST));
-        assert_eq!(loaded.usage_by_model()["claude-haiku-4"].total(), 40);
         assert_eq!(
-            loaded.usage_by_model()["claude-haiku-4"].cost,
+            loaded.usage_by_spec()["anthropic/claude-haiku-4"].total(),
+            40
+        );
+        assert_eq!(
+            loaded.usage_by_spec()["anthropic/claude-haiku-4"].cost,
             Some(HAIKU_COST)
+        );
+    }
+
+    /// Two providers serving one model id must stay two rows, so spend from one
+    /// never lands under the other - the whole reason rows are keyed by spec.
+    #[test]
+    fn same_model_on_two_providers_stays_two_rows() {
+        let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
+        session.add_model_usage("claude-sonnet-4", "anthropic", usage(100, None));
+        session.add_model_usage("claude-sonnet-4", "cliproxy", usage(30, None));
+        assert_eq!(session.usage_by_spec().len(), 2);
+        assert_eq!(
+            session.usage_by_spec()["anthropic/claude-sonnet-4"].input,
+            100
+        );
+        assert_eq!(
+            session.usage_by_spec()["cliproxy/claude-sonnet-4"].input,
+            30
         );
     }
 
@@ -2850,12 +3022,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(acc.total(), u32::MAX as u64 + 1_000);
-        session.add_model_usage("claude-sonnet-4", acc);
+        session.add_model_usage("claude-sonnet-4", "anthropic", acc);
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
         let loaded = TestSession::load_from(session.id, dir).unwrap();
         assert_eq!(
-            loaded.usage_by_model()["claude-sonnet-4"].total(),
+            loaded.usage_by_spec()["anthropic/claude-sonnet-4"].total(),
             u32::MAX as u64 + 1_000
         );
     }
@@ -2882,14 +3054,14 @@ mod tests {
         }
     }
 
-    fn saved_usage_by_model(dir: &Path, id: MakiId) -> Value {
+    fn saved_usage_by_spec(dir: &Path, id: MakiId) -> Value {
         let text = fs::read_to_string(jsonl_path(dir, id)).unwrap();
         let meta = text
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .find(|record| record["t"] == "meta")
             .expect("saved session has a meta record");
-        meta["usage_by_model"].clone()
+        meta["usage_by_spec"].clone()
     }
 
     /// Session files predate `cost`, so an entry without the key loads unpriced
@@ -2906,7 +3078,7 @@ mod tests {
         fs::write(tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl")), json).unwrap();
 
         let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
-        let entry = loaded.usage_by_model()["m"];
+        let entry = loaded.usage_by_spec()["m"];
         assert_eq!(entry.cost, None, "no key means unpriced, not free");
         assert_eq!((entry.input, entry.output), (7, 3));
 
@@ -2914,7 +3086,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         loaded.save_to(&claim_for(&dir, &loaded), &dir).unwrap();
         assert!(
-            saved_usage_by_model(&dir, id)["m"].get("cost").is_none(),
+            saved_usage_by_spec(&dir, id)["m"].get("cost").is_none(),
             "an unpriced entry writes no cost key"
         );
     }
@@ -2927,25 +3099,32 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("anthropic/claude-sonnet-4", "/project");
-        session.add_model_usage("claude-sonnet-4", usage(100, Some(SONNET_COST)));
-        session.add_model_usage("claude-haiku-4", usage(30, None));
+        session.add_model_usage(
+            "claude-sonnet-4",
+            "anthropic",
+            usage(100, Some(SONNET_COST)),
+        );
+        session.add_model_usage("claude-haiku-4", "anthropic", usage(30, None));
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
-        let on_disk = saved_usage_by_model(dir, session.id);
-        assert_eq!(on_disk["claude-sonnet-4"]["cost"], Value::from(SONNET_COST));
+        let on_disk = saved_usage_by_spec(dir, session.id);
+        assert_eq!(
+            on_disk["anthropic/claude-sonnet-4"]["cost"],
+            Value::from(SONNET_COST)
+        );
 
         let mut loaded = TestSession::load_from(session.id, dir).unwrap();
-        loaded.add_model_usage("claude-sonnet-4", usage(50, None));
-        loaded.add_model_usage("claude-haiku-4", usage(10, Some(HAIKU_COST)));
+        loaded.add_model_usage("claude-sonnet-4", "anthropic", usage(50, None));
+        loaded.add_model_usage("claude-haiku-4", "anthropic", usage(10, Some(HAIKU_COST)));
 
-        let sonnet = loaded.usage_by_model()["claude-sonnet-4"];
+        let sonnet = loaded.usage_by_spec()["anthropic/claude-sonnet-4"];
         assert_eq!((sonnet.input, sonnet.cost), (150, Some(SONNET_COST)));
-        let haiku = loaded.usage_by_model()["claude-haiku-4"];
+        let haiku = loaded.usage_by_spec()["anthropic/claude-haiku-4"];
         assert_eq!((haiku.input, haiku.cost), (40, Some(HAIKU_COST)));
     }
 
     #[test]
-    fn usage_by_model_absent_on_legacy_session() {
+    fn usage_by_spec_absent_on_legacy_session() {
         let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
         let json = format!(
             r#"{{"t":"header","v":2,"id":"{LEGACY_HEX_ID}","model":"m","cwd":"/","created_at":0}}
@@ -2955,7 +3134,47 @@ mod tests {
         let path = tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl"));
         fs::write(&path, json).unwrap();
         let loaded = TestSession::load_from(id, tmp.path()).unwrap();
-        assert!(loaded.usage_by_model().is_empty());
+        assert!(loaded.usage_by_spec().is_empty());
+    }
+
+    /// A pre-spec session resumed under a provider: its bare rows gain that
+    /// provider's prefix, even when the model id itself holds a slash - the
+    /// legacy field name is the marker that the whole key is a bare id.
+    #[test]
+    fn legacy_bare_rows_gain_the_session_provider_on_load() {
+        let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
+        let json = format!(
+            r#"{{"t":"header","v":2,"id":"{LEGACY_HEX_ID}","model":"nvidia/openai/gpt-oss-120b","cwd":"/","created_at":0}}
+{{"t":"meta","title":"t","token_usage":null,"updated_at":0,"usage_by_model":{{"openai/gpt-oss-120b":{{"input":7,"output":3}}}}}}"#
+        );
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl")), json).unwrap();
+
+        let loaded = TestSession::load_from(id, tmp.path()).unwrap();
+        let usage = &loaded.usage_by_spec()["nvidia/openai/gpt-oss-120b"];
+        assert_eq!((usage.input, usage.output), (7, 3));
+        assert_eq!(loaded.usage_by_spec().len(), 1);
+    }
+
+    /// The resumed session keeps spending on the same model: the re-keyed
+    /// row and the new turns land in one row instead of splitting the
+    /// model's spend across two.
+    #[test]
+    fn resumed_spending_merges_into_the_rekeyed_row() {
+        let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
+        let json = format!(
+            r#"{{"t":"header","v":2,"id":"{LEGACY_HEX_ID}","model":"anthropic/claude-sonnet-4","cwd":"/","created_at":0}}
+{{"t":"meta","title":"t","token_usage":null,"updated_at":0,"usage_by_model":{{"claude-sonnet-4":{{"input":7,"output":3}}}}}}"#
+        );
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(format!("{LEGACY_HEX_ID}.jsonl")), json).unwrap();
+
+        let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
+        loaded.add_model_usage("claude-sonnet-4", "anthropic", usage(5, None));
+
+        let rows = loaded.usage_by_spec();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["anthropic/claude-sonnet-4"].input, 12);
     }
 
     /// `subagents` and `usage_by_model` moved off `SessionMeta` onto the
@@ -2978,7 +3197,7 @@ mod tests {
 
         let mut loaded = TestSession::load_from(id, tmp.path()).unwrap();
         assert_eq!(loaded.subagents()[0].name, "child");
-        assert_eq!(loaded.usage_by_model()["m"].total(), 10);
+        assert_eq!(loaded.usage_by_spec()["m"].total(), 10);
         assert!(loaded.meta.fast, "flattened meta still parses alongside");
 
         let dir = tmp.path().join("rewritten");
@@ -2987,7 +3206,7 @@ mod tests {
         let reloaded = TestSession::load_from(id, &dir).unwrap();
         assert_same_session(&reloaded, &loaded);
         assert_eq!(reloaded.subagents(), loaded.subagents());
-        assert_eq!(reloaded.usage_by_model(), loaded.usage_by_model());
+        assert_eq!(reloaded.usage_by_spec(), loaded.usage_by_spec());
     }
 
     /// A fork opens with the conversation it copied, in the directory that
@@ -3000,7 +3219,7 @@ mod tests {
         session.push_message(user_message("first"));
         session.insert_tool_output(TOOL_ID.into(), Arc::new(Value::from("out")));
         session.token_usage = Value::from(1_000);
-        session.add_model_usage("m", usage(1_000, Some(SONNET_COST)));
+        session.add_model_usage("m", "p", usage(1_000, Some(SONNET_COST)));
         let id = MakiId::generate();
         let tmp = TempDir::new().unwrap();
 
@@ -3013,7 +3232,7 @@ mod tests {
         assert_eq!(forked.messages().len(), 1);
         assert!(forked.tool_outputs().contains_key(TOOL_ID));
         assert_eq!(forked.token_usage, Value::default());
-        assert!(forked.usage_by_model().is_empty());
+        assert!(forked.usage_by_spec().is_empty());
     }
 
     /// A fork runs beside the original, so it leaves the queue to the original
@@ -3093,6 +3312,7 @@ mod tests {
             messages: Arc::new(vec![user_message("hi")]),
             frame: None,
             tools: None,
+            title_source: None,
         };
         let meta = session.meta.clone();
         Session::checkpoint(
@@ -3119,6 +3339,7 @@ mod tests {
             messages: Arc::new(vec![user_message("hi"), assistant_message("reply")]),
             frame: None,
             tools: None,
+            title_source: None,
         };
         Session::checkpoint(
             &mut session,
@@ -3431,6 +3652,57 @@ mod tests {
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
         session.push_message(user_message("two"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+
+        assert!(!archive_dir_for(dir, session.id).exists());
+    }
+
+    /// A summary pair can replace two turns and keep the count. That still
+    /// parks the old log, but only once: a later run with the same head must
+    /// not, even at the same count.
+    #[test]
+    fn compaction_keeping_the_count_archives_once() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: Arc<TestSession> = Arc::new(Session::new("m", "/project"));
+        let claim = claim_for(dir, &session);
+        let adopt = |session: &mut Arc<TestSession>, messages: Vec<Value>| {
+            let snapshot = HistorySnapshot::new(messages);
+            let meta = session.meta.clone();
+            Session::checkpoint(session, Some(&snapshot), meta, Value::Null, no_tool_ids);
+            claim.persist(&**session).unwrap();
+        };
+        let turns = vec![user_message("one huge prompt"), assistant_message("reply")];
+        let compacted = vec![user_message("so far?"), assistant_message("summary")];
+
+        adopt(&mut session, turns.clone());
+        adopt(&mut session, compacted.clone());
+        adopt(&mut session, compacted);
+
+        let windows = TestSession::archive_windows_in(session.id, dir);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].sealed_by, SealedBy::Compaction);
+        let archived = TestSession::archive_in(session.id, windows[0].seq, dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived.messages(), turns.as_slice());
+    }
+
+    /// An older build may have written the same head in other bytes. Every
+    /// headless process starts with a rewrite, so that must not park the log.
+    #[test]
+    fn head_in_other_bytes_does_not_archive() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("model", "/p");
+        session.push_message(user_message("one"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let path = jsonl_path(dir, session.id);
+        let log = fs::read_to_string(&path).unwrap();
+        let respelled = log.replacen(r#""one""#, r#""\u006fne""#, 1);
+        assert_ne!(respelled, log);
+        fs::write(&path, respelled).unwrap();
+
         session.save_to(&claim_for(dir, &session), dir).unwrap();
 
         assert!(!archive_dir_for(dir, session.id).exists());
@@ -3926,6 +4198,25 @@ mod tests {
         assert_eq!(generate_title(&messages), expected);
     }
 
+    /// Forks, rewinds and restores carry no typed text, so they name the
+    /// session after the first message as it stands.
+    #[test_case(Some(TYPED_PROMPT), TYPED_PROMPT ; "typed_text_names_it_over_the_rewrite")]
+    #[test_case(None, REWRITTEN_PROMPT ; "without_typed_text_the_message_names_it")]
+    fn checkpoint_titles_from_the_typed_text_first(typed: Option<&str>, expected: &str) {
+        let mut session: Arc<TestSession> = Arc::new(Session::new("m", "/project"));
+        let mut snapshot = HistorySnapshot::new(vec![user_message(REWRITTEN_PROMPT)]);
+        snapshot.title_source = typed.map(Arc::from);
+        let meta = session.meta.clone();
+        Session::checkpoint(
+            &mut session,
+            Some(&snapshot),
+            meta,
+            Value::Null,
+            no_tool_ids,
+        );
+        assert_eq!(session.title, expected);
+    }
+
     #[test]
     fn delete_removes_file_and_cwd_index() {
         let tmp = TempDir::new().unwrap();
@@ -3960,6 +4251,22 @@ mod tests {
 
         drop(queued);
         SessionClaim::acquire_in(id, tmp.path()).expect(SHARED_CLAIM_HELD);
+    }
+
+    #[test_case(true ; "busy_while_held")]
+    #[test_case(false ; "claims_a_free_one")]
+    #[tokio::test]
+    async fn acquire_async_claims_only_a_free_session(held: bool) {
+        let tmp = TempDir::new().unwrap();
+        let state = StateDir::from_path(tmp.path().to_path_buf());
+        let id = MakiId::generate();
+        let _holder = held.then(|| SessionClaim::acquire(id, &state).expect(UNCLAIMED));
+
+        match (held, SessionClaim::acquire_async(id, &state).await) {
+            (true, Err(SessionError::Busy { id: busy })) => assert_eq!(busy, id),
+            (false, Ok(_claim)) => assert!(SessionClaim::is_held(id, &state), "{LOCK_WHILE_HELD}"),
+            (held, claimed) => panic!("{BUSY_ONLY_WHILE_HELD}: held {held}, got {claimed:?}"),
+        }
     }
 
     #[test]
@@ -3998,21 +4305,42 @@ mod tests {
     /// its id, so the claim must take its lock file along. A written session
     /// keeps its lock file, or a process already waiting on it could end up
     /// holding a lock nobody else can see.
-    #[test_case(false ; "an id nothing was written under")]
-    #[test_case(true ; "a written session")]
-    fn the_last_claim_keeps_its_lock_file_only_for_a_written_session(written: bool) {
+    #[test_case(claim_new_id, false ; "an id nothing was written under")]
+    #[test_case(claim_new_id, true ; "a written session")]
+    #[test_case(SessionClaim::fresh, false ; "a fresh id nothing was written under")]
+    #[test_case(SessionClaim::fresh, true ; "a fresh id with a transcript")]
+    fn the_last_claim_keeps_its_lock_file_only_for_a_written_session(
+        take_claim: fn(&StateDir) -> SessionClaim,
+        written: bool,
+    ) {
         let tmp = TempDir::new().unwrap();
-        let dir = tmp.path();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let dir = tmp.path().join(SESSIONS_DIR);
+        let claim = take_claim(&storage);
         let mut session: TestSession = Session::new("m", "/project");
-        let claim = claim_for(dir, &session);
-        assert!(lock_path(dir, session.id).exists(), "{LOCK_WHILE_HELD}");
+        session.id = claim.id();
+        assert!(lock_path(&dir, session.id).exists(), "{LOCK_WHILE_HELD}");
         if written {
-            session.save_to(&claim, dir).unwrap();
+            session.save_to(&claim, &dir).unwrap();
         }
 
         drop(claim);
 
-        assert_eq!(lock_path(dir, session.id).exists(), written);
+        assert_eq!(lock_path(&dir, session.id).exists(), written);
+    }
+
+    #[test]
+    fn a_claim_on_a_legacy_named_session_keeps_its_lock_file() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let id: MakiId = LEGACY_HEX_ID.parse().unwrap();
+        let mut session: TestSession = Session::new("m", "/project");
+        session.id = id;
+        write_legacy_jsonl(&dir.join(format!("{LEGACY_HEX_ID}.jsonl")), &session);
+
+        drop(claim_id(dir, id));
+
+        assert!(lock_path(dir, id).exists(), "{LEGACY_LOCK_KEPT}");
     }
 
     #[test]
