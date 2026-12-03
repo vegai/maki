@@ -14,13 +14,14 @@ use maki_providers::{shell_command, strip_provider_keys};
 use maki_storage::id::MakiId;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult};
 use shell_words::join as shell_join;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command as AsyncCommand;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command as AsyncCommand};
+use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, channel, unbounded_channel};
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, TryAcquireError, watch,
 };
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 use crate::agent_autocmd::HostEvent;
 use crate::api::fs::{Line, LineCutter, MAX_READ_BYTES, expand_tilde};
@@ -47,7 +48,20 @@ const JOB_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const JOB_QUEUE_RESUME: u32 = JOB_QUEUE_BYTES as u32 / 2;
 const STDOUT_STREAM: &str = "stdout";
 const STDERR_STREAM: &str = "stderr";
+pub(crate) const STDIN_STREAM: &str = "stdin";
 const NO_PID_ERR: &str = "the spawned job has no pid";
+pub(crate) const JOB_NOT_FOUND_ERR: &str = "job: not found";
+const NO_STDIN_ERR: &str = "job: stdin is not an open pipe";
+const STDIN_WRITE_ERR: &str = "job: writing stdin failed";
+pub(crate) const STDIN_CLOSED_ERR: &str = "job: stdin is closed";
+const STDIN_CHUNK_BYTES: usize = 64 * 1024;
+/// Most bytes a full stdin queue can hold. The queue counts messages, each at
+/// most [`STDIN_CHUNK_BYTES`], so small sends park well below this.
+const STDIN_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const STDIN_QUEUE_MESSAGES: usize = STDIN_QUEUE_BYTES / STDIN_CHUNK_BYTES;
+/// More queued chunks than the queue holds, so a send parks. Tests only.
+#[cfg(test)]
+pub(crate) const STDIN_FULL_QUEUE_BYTES: usize = STDIN_QUEUE_BYTES + STDIN_CHUNK_BYTES * 8;
 
 /// `agent.shell`, set once from config at startup. Jobs get built far away
 /// from any config, on whatever Lua thread runs the plugin, so they read it here.
@@ -191,6 +205,8 @@ pub(crate) struct JobSpec {
     pub on_stdout: Option<RegistryKey>,
     pub on_stderr: Option<RegistryKey>,
     pub on_exit: Option<RegistryKey>,
+    /// Give the job a stdin pipe for `chansend` instead of `/dev/null`.
+    pub pipe_stdin: bool,
     /// Other plugins may list and stop this job, so it can appear in a job
     /// picker it does not own. Session scope only.
     pub shared: bool,
@@ -215,6 +231,7 @@ impl JobSpec {
             on_stdout: None,
             on_stderr: None,
             on_exit: None,
+            pipe_stdin: false,
             shared: false,
             ceiling: None,
             max_line_bytes: MAX_READ_BYTES,
@@ -233,6 +250,9 @@ struct JobMeta {
     on_stdout: Option<RegistryKey>,
     on_stderr: Option<RegistryKey>,
     on_exit: Option<RegistryKey>,
+    /// Feeds the writer task that owns the child's stdin. `chanclose` queues
+    /// EOF after accepted data; teardown aborts the writer.
+    stdin: Option<StdinWriter>,
     /// Session jobs only: lets [`JobStore::list`] answer plugins other than
     /// the owner.
     shared: bool,
@@ -288,6 +308,12 @@ impl JobMeta {
         match &self.owner {
             JobOwner::Session { plugin, .. } => Some(plugin),
             _ => None,
+        }
+    }
+
+    fn stop_stdin(&mut self) {
+        if let Some(stdin) = self.stdin.take() {
+            stdin.stop();
         }
     }
 
@@ -416,6 +442,7 @@ impl JobStore {
             on_stdout,
             on_stderr,
             on_exit,
+            pipe_stdin,
             shared,
             ceiling,
             max_line_bytes,
@@ -424,7 +451,11 @@ impl JobStore {
         strip_provider_keys(&mut command)
             .stdout(stdout.stdio()?)
             .stderr(stderr.stdio()?)
-            .stdin(Stdio::null());
+            .stdin(if pipe_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
 
         #[cfg(unix)]
         {
@@ -454,6 +485,7 @@ impl JobStore {
             .spawn()
             .map_err(|e| e.to_string())?;
         let pid = child.id().ok_or(NO_PID_ERR)?;
+        let stdin = child.stdin.take().map(spawn_stdin_writer);
         let id = self.next_id;
         self.next_id += 1;
 
@@ -497,6 +529,7 @@ impl JobStore {
                 on_stdout,
                 on_stderr,
                 on_exit,
+                stdin,
                 ceiling,
                 events,
                 _queue: queue,
@@ -526,6 +559,41 @@ impl JobStore {
         {
             job.tail_cap = cap.min(MAX_TAIL_LINES);
         }
+    }
+
+    fn stdin_slot(
+        &mut self,
+        job_id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+    ) -> Result<&mut Option<StdinWriter>, &'static str> {
+        let job = self.jobs.get_mut(&job_id).ok_or(JOB_NOT_FOUND_ERR)?;
+        if !job.can_access(task_id, plugin) {
+            return Err(JOB_NOT_FOUND_ERR);
+        }
+        Ok(&mut job.stdin)
+    }
+
+    pub fn stdin_writer(
+        &mut self,
+        job_id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+    ) -> Result<StdinWriter, &'static str> {
+        self.stdin_slot(job_id, task_id, plugin)?
+            .clone()
+            .ok_or(NO_STDIN_ERR)
+    }
+
+    pub fn take_stdin(
+        &mut self,
+        job_id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+    ) -> Result<StdinWriter, &'static str> {
+        self.stdin_slot(job_id, task_id, plugin)?
+            .take()
+            .ok_or(NO_STDIN_ERR)
     }
 
     pub fn is_empty(&self, owner: &JobOwner) -> bool {
@@ -645,6 +713,7 @@ impl JobStore {
         let job = self.jobs.get_mut(&job_id).expect("the job is still here");
         job.exit_code = Some(code);
         job.elapsed_secs = Some(job.started.elapsed().as_secs());
+        job.stop_stdin();
         let session_plugin = job.session_plugin().cloned();
         drop_callbacks(lua, job);
         match session_plugin {
@@ -794,10 +863,11 @@ impl JobStore {
         plugin: &str,
         session: Option<MakiId>,
     ) {
-        if let Some(job) = self.jobs.get(&job_id) {
+        if let Some(job) = self.jobs.get_mut(&job_id) {
             let owned = job.can_access(task_id, plugin)
                 && session.is_none_or(|s| job.session().is_none_or(|js| js == s));
             if owned || job.shared_in(session) {
+                job.stop_stdin();
                 kill_job(job);
             }
         }
@@ -828,7 +898,8 @@ impl JobStore {
     }
 
     fn remove(&mut self, lua: &Lua, job_id: u32, kill: bool) {
-        if let Some(job) = self.jobs.remove(&job_id) {
+        if let Some(mut job) = self.jobs.remove(&job_id) {
+            job.stop_stdin();
             // A killed or forgotten job never runs [`Self::complete`], so the
             // autocmd pair would be left without a close; already-booked exits
             // were reported there.
@@ -851,8 +922,9 @@ impl JobStore {
         }
     }
 
-    fn kill_all(&self) {
-        for job in self.jobs.values() {
+    fn kill_all(&mut self) {
+        for job in self.jobs.values_mut() {
+            job.stop_stdin();
             kill_job(job);
         }
     }
@@ -1161,6 +1233,98 @@ impl JobEventSender {
     }
 }
 
+/// A message to send to the stdin writer task.
+enum StdinMessage {
+    Data(Vec<u8>),
+    Close,
+}
+
+/// Writing to a pipe the child does not read blocks, so writes happen on a
+/// task of their own instead of the Lua thread. Dropping the last writer
+/// closes the channel; teardown aborts the task.
+#[derive(Clone)]
+pub(crate) struct StdinWriter {
+    tx: Sender<StdinMessage>,
+    gate: Arc<AsyncMutex<()>>,
+    closed: CancellationToken,
+    writer: AbortHandle,
+}
+
+/// Closes stdin if a multi-chunk write ends before the whole message was
+/// queued. A cut-off JSON line must not be followed by the next message.
+struct TornSend<'a>(Option<&'a StdinWriter>);
+
+impl Drop for TornSend<'_> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0
+            && !writer.closed.is_cancelled()
+        {
+            writer.stop();
+        }
+    }
+}
+
+impl StdinWriter {
+    pub(crate) async fn send(&self, data: &[u8]) -> Result<usize, &'static str> {
+        let _gate = self.gate.lock().await;
+        if self.closed.is_cancelled() {
+            return Err(STDIN_CLOSED_ERR);
+        }
+        let mut torn = TornSend(None);
+        for chunk in data.chunks(STDIN_CHUNK_BYTES) {
+            tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return Err(STDIN_CLOSED_ERR),
+                result = self.tx.send(StdinMessage::Data(chunk.to_vec())) => result.map_err(|_| STDIN_WRITE_ERR)?,
+            }
+            torn.0 = Some(self);
+        }
+        torn.0 = None;
+        Ok(data.len())
+    }
+
+    /// Queue EOF after the data a `send` already accepted. The gate keeps a
+    /// later `send` from putting its chunk behind `Close`.
+    pub(crate) async fn close(self) {
+        if self.closed.is_cancelled() {
+            return;
+        }
+        self.closed.cancel();
+        let _gate = self.gate.lock().await;
+        // The queue may be full with a child that stopped reading. The writer
+        // task drains queued chunks, then sees the closed channel and shuts
+        // down; `chanclose` must not wait for that.
+        let _ = self.tx.try_send(StdinMessage::Close);
+    }
+
+    /// Stop accepting writes now. Used when the process is being killed or has
+    /// already exited, where draining stdin has no point. Wakes a send parked
+    /// on queue capacity so it cannot outlive the job.
+    fn stop(&self) {
+        self.closed.cancel();
+        self.writer.abort();
+    }
+}
+
+fn spawn_stdin_writer(mut stdin: ChildStdin) -> StdinWriter {
+    let (tx, mut rx) = channel::<StdinMessage>(STDIN_QUEUE_MESSAGES);
+    let closed = CancellationToken::new();
+    let handle = tokio::spawn(async move {
+        while let Some(StdinMessage::Data(data)) = rx.recv().await {
+            if stdin.write_all(&data).await.is_err() {
+                break;
+            }
+        }
+        let _ = stdin.shutdown().await;
+    });
+    StdinWriter {
+        tx,
+        gate: Arc::new(AsyncMutex::new(())),
+        closed,
+        writer: handle.abort_handle(),
+    }
+}
+
 /// Signalling a reaped pid would hit whoever the kernel handed it to next, so
 /// skip the jobs their task already reaped. Until then the child is a
 /// zombie, and a zombie group leader keeps its pid and pgid off the free list,
@@ -1244,6 +1408,9 @@ mod tests {
     const TEST_PLUGIN: &str = "test-plugin";
     const JOB_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
     const JOB_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    const STDIN_PARK_TIMEOUT: Duration = Duration::from_millis(100);
+    #[cfg(unix)]
+    const STDIN_PARK_WAIT: Duration = Duration::from_secs(5);
     #[cfg(unix)]
     const EXIT_WITHOUT_REAP: &str =
         "an exit event must mean the child was reaped, or a later kill can signal a recycled pid";
@@ -1322,6 +1489,7 @@ mod tests {
             on_stdout,
             on_stderr: None,
             on_exit,
+            stdin: None,
             shared: false,
             ceiling: None,
             events,
@@ -1345,6 +1513,263 @@ mod tests {
 
     fn start_echo(store: &mut JobStore) -> u32 {
         start_job(store, JobSpec::new(task_owner(1), "echo hello"))
+    }
+
+    #[cfg(unix)]
+    fn close_stdin(
+        store: &mut JobStore,
+        id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+    ) -> Result<(), &'static str> {
+        let writer = store.take_stdin(id, task_id, plugin)?;
+        runtime().block_on(writer.close());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn piped_stdin_reaches_the_job_until_it_is_closed() {
+        const LINE: &str = "probe-stdin";
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(task_owner(1), "cat")
+            },
+        );
+        let writer = store.stdin_writer(id, Some(1), TEST_PLUGIN).unwrap();
+        let data = format!("{LINE}\n");
+        assert_eq!(
+            runtime().block_on(writer.send(data.as_bytes())),
+            Ok(data.len())
+        );
+        close_stdin(&mut store, id, Some(1), TEST_PLUGIN).unwrap();
+
+        let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
+        let stdout: Vec<&str> = events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                JobEvent::Stdout(line) => Some(line.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stdout, [LINE]);
+        assert!(
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, JobEvent::Exit(0)))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case::test_case(false ; "without_a_pipe")]
+    #[test_case::test_case(true ; "after_closing_it")]
+    fn writing_to_a_closed_or_missing_stdin_is_an_error(pipe_stdin: bool) {
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin,
+                ..JobSpec::new(task_owner(1), "sleep 30")
+            },
+        );
+        if pipe_stdin {
+            close_stdin(&mut store, id, Some(1), TEST_PLUGIN).unwrap();
+        }
+        assert!(matches!(
+            store.stdin_writer(id, Some(1), TEST_PLUGIN),
+            Err(NO_STDIN_ERR)
+        ));
+        assert_eq!(
+            close_stdin(&mut store, id, Some(1), TEST_PLUGIN),
+            Err(NO_STDIN_ERR)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_task_cannot_write_to_the_pipe() {
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(task_owner(1), "cat")
+            },
+        );
+        assert!(matches!(
+            store.stdin_writer(id, Some(2), TEST_PLUGIN),
+            Err(JOB_NOT_FOUND_ERR)
+        ));
+        assert_eq!(
+            close_stdin(&mut store, id, Some(2), TEST_PLUGIN),
+            Err(JOB_NOT_FOUND_ERR)
+        );
+        let session_job = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(session_owner(MakiId::generate()), "cat")
+            },
+        );
+        assert!(matches!(
+            store.stdin_writer(session_job, None, "another-plugin"),
+            Err(JOB_NOT_FOUND_ERR)
+        ));
+        assert_eq!(
+            close_stdin(&mut store, session_job, None, "another-plugin"),
+            Err(JOB_NOT_FOUND_ERR)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_blocks_at_capacity_and_stop_wakes_it() {
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(task_owner(1), "sleep 30")
+            },
+        );
+        let writer = store.stdin_writer(id, Some(1), TEST_PLUGIN).unwrap();
+        let data = vec![0u8; STDIN_FULL_QUEUE_BYTES];
+        runtime().block_on(async {
+            let mut sending = Box::pin(writer.send(&data));
+            assert!(
+                timeout(STDIN_PARK_TIMEOUT, sending.as_mut()).await.is_err(),
+                "send must park once the queue is full"
+            );
+            writer.stop();
+            assert_eq!(
+                timeout(STDIN_PARK_WAIT, sending).await.unwrap(),
+                Err(STDIN_CLOSED_ERR)
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_large_stdin_write_survives_chunking() {
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(task_owner(1), "cat")
+            },
+        );
+        let data = "x".repeat(STDIN_CHUNK_BYTES * 2 + 17);
+        let writer = store.stdin_writer(id, Some(1), TEST_PLUGIN).unwrap();
+        assert_eq!(
+            runtime().block_on(writer.send(data.as_bytes())),
+            Ok(data.len())
+        );
+        close_stdin(&mut store, id, Some(1), TEST_PLUGIN).unwrap();
+        let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
+        let stdout: String = events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                JobEvent::Stdout(line) => Some(line.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stdout.len(), data.len());
+        assert!(stdout.bytes().all(|byte| byte == b'x'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_wakes_a_send_parked_on_the_queue() {
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(task_owner(1), "sleep 30")
+            },
+        );
+        let writer = store.stdin_writer(id, Some(1), TEST_PLUGIN).unwrap();
+        let data = vec![0u8; STDIN_FULL_QUEUE_BYTES];
+        runtime().block_on(async {
+            let writer_for_send = writer.clone();
+            let mut sending = Box::pin(writer_for_send.send(&data));
+            assert!(
+                timeout(STDIN_PARK_TIMEOUT, sending.as_mut()).await.is_err(),
+                "send must park once the queue is full"
+            );
+            let (sent, ()) = timeout(STDIN_PARK_WAIT, async {
+                tokio::join!(sending, writer.close())
+            })
+            .await
+            .expect("close must not wait for the child to read");
+            assert_eq!(sent, Err(STDIN_CLOSED_ERR));
+        });
+    }
+
+    #[test]
+    fn dropping_a_send_before_any_chunk_queues_leaves_stdin_open() {
+        let (tx, _rx) = channel::<StdinMessage>(1);
+        let _guard = runtime().enter();
+        let handle = tokio::spawn(async {});
+        let writer = StdinWriter {
+            tx,
+            gate: Arc::new(AsyncMutex::new(())),
+            closed: CancellationToken::new(),
+            writer: handle.abort_handle(),
+        };
+        runtime().block_on(async {
+            assert_eq!(writer.send(b"a").await, Ok(1));
+            let mut sending = Box::pin(writer.send(b"b"));
+            assert!(
+                timeout(STDIN_PARK_TIMEOUT, sending.as_mut()).await.is_err(),
+                "the second send must park on the full queue"
+            );
+            drop(sending);
+        });
+        assert!(
+            !writer.closed.is_cancelled(),
+            "a send that queued nothing must not close stdin"
+        );
+    }
+
+    #[test]
+    fn a_disconnected_stdin_writer_returns_the_write_error() {
+        let (tx, rx) = channel::<StdinMessage>(1);
+        drop(rx);
+        let _guard = runtime().enter();
+        let handle = tokio::spawn(async {});
+        let writer = StdinWriter {
+            tx,
+            gate: Arc::new(AsyncMutex::new(())),
+            closed: CancellationToken::new(),
+            writer: handle.abort_handle(),
+        };
+        assert_eq!(runtime().block_on(writer.send(b"x")), Err(STDIN_WRITE_ERR));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_completed_session_job_drops_its_stdin() {
+        let lua = Lua::new();
+        let owner = session_owner(MakiId::generate());
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(owner.clone(), "true")
+            },
+        );
+        collect_until_exit(id, || store.next_event(&owner));
+        store.complete(&lua, id, 0);
+        assert!(matches!(
+            store.stdin_writer(id, None, TEST_PLUGIN),
+            Err(NO_STDIN_ERR)
+        ));
     }
 
     #[cfg(unix)]

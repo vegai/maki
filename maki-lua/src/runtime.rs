@@ -6550,6 +6550,7 @@ mod tests {
         Waiting,
         HighlightWait,
         Painter,
+        TornSend,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6576,6 +6577,7 @@ mod tests {
     #[test_case(LuaOwned::Waiting ; "waiting")]
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
     #[test_case(LuaOwned::Painter ; "painter")]
+    #[test_case(LuaOwned::TornSend ; "torn_send")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6674,6 +6676,34 @@ mod tests {
                 );
                 owed.paint();
                 assert_eq!(changes.load(Ordering::SeqCst), 1, "the frame still lands");
+            }
+            LuaOwned::TornSend => {
+                let id = with_jobs(&lua, |store| {
+                    store.start(JobSpec {
+                        pipe_stdin: true,
+                        ..JobSpec::new(JobOwner::Task(1), SLEEPING_JOB)
+                    })
+                })
+                .unwrap();
+                let writer =
+                    with_jobs(&lua, |store| store.stdin_writer(id, Some(1), TEST_PLUGIN)).unwrap();
+                let data = vec![0u8; crate::jobs::STDIN_FULL_QUEUE_BYTES];
+                let mut sending = Box::pin(async move { writer.send(&data).await });
+                assert!(
+                    HOST_RUNTIME
+                        .block_on(timeout(Duration::from_millis(100), &mut sending))
+                        .is_err(),
+                    "the send must park before the collector drops it"
+                );
+
+                drop_in_collector(&lua, sending);
+
+                let writer =
+                    with_jobs(&lua, |store| store.stdin_writer(id, Some(1), TEST_PLUGIN)).unwrap();
+                assert_eq!(
+                    HOST_RUNTIME.block_on(writer.send(b"x")),
+                    Err(crate::jobs::STDIN_CLOSED_ERR)
+                );
             }
             LuaOwned::HighlightWait => {
                 let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
