@@ -29,7 +29,6 @@ use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults};
 use maki_lua::session_snapshot::{HeadlessMeta, HeadlessSnapshot, MODE_BUILD, MODE_PLAN};
 use maki_providers::model::Model;
 use maki_providers::{ImageSource, StopReason, Timeouts, TokenUsage};
-use maki_storage::StateDir;
 use maki_storage::id::SessionRef;
 use maki_storage::sessions::SessionClaim;
 use maki_storage::stdin;
@@ -48,6 +47,9 @@ use crate::subagent_tasks::{SubagentTasks, TaskMessage};
 /// live only, since the SDK has no history replay.
 pub(crate) const NOTICE_SUBTYPE: &str = "notice";
 const BACKGROUND_USAGE_SUBTYPE: &str = "background_usage";
+const RESULT_SUCCESS: &str = "success";
+const RESULT_ERROR_DURING_EXECUTION: &str = "error_during_execution";
+const RESULT_ERROR_MAX_BUDGET_USD: &str = "error_max_budget_usd";
 const TOOL_NAME_MAP: &[(&str, &str)] = &[
     ("bash", "Bash"),
     ("read", "Read"),
@@ -411,6 +413,31 @@ fn maki_to_claude_tool_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+fn init_payload(
+    cwd: &str,
+    tool_names: &[String],
+    model_id: &str,
+    permission_mode: PermissionMode,
+) -> SystemPayload {
+    let tools: Vec<&str> = tool_names
+        .iter()
+        .map(|name| maki_to_claude_tool_name(name))
+        .collect();
+    SystemPayload {
+        subtype: "init",
+        extra: serde_json::json!({
+            "cwd": cwd,
+            "tools": tools,
+            "model": model_id,
+            "permissionMode": permission_mode.as_str(),
+            "apiKeySource": "none",
+            "mcp_servers": [],
+            "slash_commands": [],
+            "output_style": "default",
+        }),
+    }
+}
+
 #[derive(Clone)]
 struct SdkWriter {
     session_id: SessionRef,
@@ -458,7 +485,6 @@ pub struct SdkParams {
     /// The right to write [`Self::resumed`]'s session, taken when it was
     /// resolved and held for the whole run.
     pub claim: SessionClaim,
-    pub storage: StateDir,
     pub model: Model,
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
@@ -556,7 +582,6 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         cli,
         resumed,
         claim,
-        storage,
         model,
         config,
         permissions_config,
@@ -593,7 +618,6 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         initial_wd: cwd.clone(),
         resumed,
         claim,
-        storage,
         yolo: permission_mode == PermissionMode::BypassPermissions,
         unattended: false,
         host_prompt: cli.host_prompt(),
@@ -604,7 +628,8 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         local_tools: Default::default(),
         background: BackgroundMode::from_wait(cli.background_wait()),
         stop: stop.clone(),
-    });
+    })
+    .await;
 
     let (out_tx, mut out_rx) = unbounded_channel::<String>();
     let writer_task = tokio::spawn(async move {
@@ -621,24 +646,12 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
         session_id: handle.session_id.clone(),
         out_tx,
     };
-    let tools: Vec<&str> = handle
-        .tool_names
-        .iter()
-        .map(|t| maki_to_claude_tool_name(t))
-        .collect();
-    writer.emit_system(
-        "init",
-        serde_json::json!({
-            "cwd": working_dir,
-            "tools": tools,
-            "model": startup_model.id,
-            "permissionMode": permission_mode.as_str(),
-            "apiKeySource": "none",
-            "mcp_servers": [],
-            "slash_commands": [],
-            "output_style": "default",
-        }),
-    )?;
+    writer.emit(WireInner::System(init_payload(
+        &working_dir,
+        &handle.tool_names,
+        &startup_model.id,
+        permission_mode,
+    )))?;
 
     let shared = Arc::new(Mutex::new(Shared {
         model: startup_model.clone(),
@@ -717,7 +730,7 @@ pub async fn run(params: SdkParams) -> Result<Interrupt> {
                     defaults,
                     InputSource::Headless,
                 );
-                if handle.input_tx.send(input).is_err() {
+                if handle.input_tx.send(input.into()).is_err() {
                     break;
                 }
             }
@@ -1027,7 +1040,7 @@ impl EventPump {
 
     fn emit_turn_result(
         &mut self,
-        is_error: bool,
+        subtype: &'static str,
         result: String,
         num_turns: u32,
         totals: RunTotals,
@@ -1043,12 +1056,8 @@ impl EventPump {
         // Zero on an unpriced model, which is what its turns reported too.
         let total_cost_usd = totals.cost.unwrap_or_default();
         self.writer.emit(WireInner::Result(ResultPayload {
-            subtype: if is_error {
-                "error_during_execution"
-            } else {
-                "success"
-            },
-            is_error,
+            subtype,
+            is_error: subtype != RESULT_SUCCESS,
             duration_ms,
             duration_api_ms: duration_ms,
             num_turns,
@@ -1257,14 +1266,16 @@ impl EventPump {
                 reason,
                 ..
             } => {
-                // An interrupted run leaves a partial answer and a dropped one
-                // never ran, so neither is a success.
-                let is_error = match reason {
-                    DoneReason::Cancelled | DoneReason::Dropped => true,
+                // An interrupted run leaves a partial answer, a dropped one
+                // never ran and a spent budget cut the answer off, so none is
+                // a success.
+                let subtype = match reason {
+                    DoneReason::Cancelled | DoneReason::Dropped => RESULT_ERROR_DURING_EXECUTION,
+                    DoneReason::MaxBudget => RESULT_ERROR_MAX_BUDGET_USD,
                     DoneReason::EndTurn
                     | DoneReason::MaxTokens
                     | DoneReason::MaxTurns
-                    | DoneReason::Compact => false,
+                    | DoneReason::Compact => RESULT_SUCCESS,
                 };
                 let result = mem::take(&mut self.result_text);
                 let totals = RunTotals {
@@ -1272,12 +1283,12 @@ impl EventPump {
                     cost: *cost,
                     list_cost: *list_cost,
                 };
-                self.emit_turn_result(is_error, result, *num_turns, totals)?;
+                self.emit_turn_result(subtype, result, *num_turns, totals)?;
             }
             AgentEvent::Error {
                 message, totals, ..
             } => {
-                self.emit_turn_result(true, message.clone(), 0, *totals)?;
+                self.emit_turn_result(RESULT_ERROR_DURING_EXECUTION, message.clone(), 0, *totals)?;
             }
         }
         Ok(())
@@ -1353,6 +1364,7 @@ mod tests {
     }
 
     const MODEL: &str = "test-model";
+    const SESSION_ID: &str = "01965087-4c71-7f00-8000-000000000000";
 
     fn types(events: &[Value]) -> Vec<&str> {
         events.iter().map(|e| e["type"].as_str().unwrap()).collect()
@@ -1535,10 +1547,39 @@ mod tests {
         assert!(content_images(&bad).is_empty());
     }
 
+    /// Every message kind an SDK client reads off stdout.
     #[test]
-    fn wire_result_serializes_correctly() {
-        let msg = WireMessage {
-            inner: WireInner::Result(ResultPayload {
+    fn wire_messages() {
+        let payloads = [
+            WireInner::System(init_payload(
+                "/tmp",
+                &["read".to_owned(), "mcp__docs__search".to_owned()],
+                "test",
+                PermissionMode::Default,
+            )),
+            WireInner::Assistant(AssistantPayload {
+                message: AssistantMessage {
+                    id: "msg_1".into(),
+                    model: "test".into(),
+                    role: "assistant",
+                    content: serde_json::json!([{"type": "text", "text": "done"}]),
+                    stop_reason: Some(StopReason::EndTurn),
+                    usage: TokenUsage::default(),
+                },
+                parent_tool_use_id: Some("tool_123".into()),
+            }),
+            WireInner::User(UserPayload {
+                message: UserMessage {
+                    role: "user",
+                    content: serde_json::json!([{
+                        "type": "tool_result",
+                        "tool_use_id": "tool_123",
+                        "content": "ok",
+                    }]),
+                },
+                parent_tool_use_id: None,
+            }),
+            WireInner::Result(ResultPayload {
                 subtype: "success",
                 is_error: false,
                 duration_ms: 1000,
@@ -1549,41 +1590,10 @@ mod tests {
                 usage: TokenUsage::default(),
                 permission_denials: Vec::new(),
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "result");
-        assert_eq!(json["subtype"], "success");
-        assert_eq!(json["num_turns"], 1);
-        assert!(json.get("session_id").is_some());
-    }
-
-    #[test]
-    fn wire_init_serializes_correctly() {
-        let msg = WireMessage {
-            inner: WireInner::System(SystemPayload {
-                subtype: "init",
-                extra: serde_json::json!({
-                    "cwd": "/tmp",
-                    "tools": ["Read"],
-                    "model": "test",
-                    "permissionMode": "default",
-                }),
+            WireInner::StreamEvent(StreamEventPayload {
+                event: serde_json::json!({"type": "message_stop"}),
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "system");
-        assert_eq!(json["subtype"], "init");
-        assert_eq!(json["cwd"], "/tmp");
-    }
-
-    #[test]
-    fn wire_control_response_serializes() {
-        let msg = WireMessage {
-            inner: WireInner::ControlResponse(ControlResponsePayload {
+            WireInner::ControlResponse(ControlResponsePayload {
                 response: ControlResponseInner {
                     subtype: "success",
                     request_id: "req_1".into(),
@@ -1591,18 +1601,7 @@ mod tests {
                     error: None,
                 },
             }),
-            session_id: SessionRef::generate(),
-            uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "control_response");
-        assert_eq!(json["response"]["request_id"], "req_1");
-    }
-
-    #[test]
-    fn wire_control_request_serializes() {
-        let msg = WireMessage {
-            inner: WireInner::ControlRequest(ControlRequestPayload {
+            WireInner::ControlRequest(ControlRequestPayload {
                 request_id: "req_5".into(),
                 request: ControlRequestInner {
                     subtype: "can_use_tool",
@@ -1611,13 +1610,15 @@ mod tests {
                     tool_use_id: Some("tool_123".into()),
                 },
             }),
-            session_id: SessionRef::generate(),
+        ];
+        let messages = payloads.map(|inner| WireMessage {
+            inner,
+            session_id: SESSION_ID.parse().unwrap(),
             uuid: "u".into(),
-        };
-        let json: Value = serde_json::to_value(&msg).unwrap();
-        assert_eq!(json["type"], "control_request");
-        assert_eq!(json["request"]["subtype"], "can_use_tool");
-        assert_eq!(json["request"]["tool_name"], "Read");
+        });
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(messages);
+        });
     }
 
     #[test_case("claude-opus-4-6", "anthropic/claude-opus-4-6"; "claude_prefix")]
@@ -1872,7 +1873,7 @@ mod tests {
         let (mut pump, _out_rx) = test_pump(PermissionMode::Default, answer_tx);
         pump.handle(permission_request()).unwrap();
 
-        pump.emit_turn_result(false, String::new(), 1, RunTotals::default())
+        pump.emit_turn_result(RESULT_SUCCESS, String::new(), 1, RunTotals::default())
             .unwrap();
         pump.shared
             .lock()
@@ -2023,6 +2024,28 @@ mod tests {
         let wire: Value = serde_json::from_str(&out_rx.try_recv().unwrap()).unwrap();
         assert_eq!(wire["is_error"], true);
         assert_eq!(wire["result"], DROP_REASON);
+    }
+
+    #[test_case(DoneReason::MaxBudget, RESULT_ERROR_MAX_BUDGET_USD, true ; "spent_budget")]
+    #[test_case(DoneReason::Cancelled, RESULT_ERROR_DURING_EXECUTION, true ; "cancelled")]
+    #[test_case(DoneReason::EndTurn, RESULT_SUCCESS, false ; "finished")]
+    fn a_run_result_names_why_it_ended(reason: DoneReason, subtype: &str, is_error: bool) {
+        let (mut pump, mut out_rx) = test_pump(PermissionMode::Default, unbounded_channel().0);
+
+        pump.handle(top_level(AgentEvent::Done {
+            usage: TokenUsage::default(),
+            cost: None,
+            list_cost: None,
+            context_size: 0,
+            context_window: 0,
+            num_turns: 1,
+            reason,
+        }))
+        .unwrap();
+
+        let wire: Value = serde_json::from_str(&out_rx.try_recv().unwrap()).unwrap();
+        assert_eq!(wire["subtype"], subtype);
+        assert_eq!(wire["is_error"], is_error);
     }
 
     /// The SDK has no history replay, so the line goes out live as a system

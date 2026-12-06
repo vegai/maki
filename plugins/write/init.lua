@@ -82,7 +82,10 @@ maki.api.register_tool({
 
     local parent = maki.fs.dirname(path)
     if parent then
-      maki.fs.mkdir(parent, { parents = true })
+      local _, mkdir_err = maki.fs.mkdir(parent, { parents = true })
+      if mkdir_err then
+        return { llm_output = "write error: " .. mkdir_err, is_error = true }
+      end
     end
 
     local write = input.append and maki.fs.append or maki.fs.write
@@ -94,6 +97,13 @@ maki.api.register_tool({
     local byte_count = #content
     local rel = shorten_path(path)
     local llm_output = string.format("wrote %d bytes to %s", byte_count, rel)
+    if input.append then
+      llm_output = string.format("appended %d bytes to %s", byte_count, rel)
+      local meta = maki.fs.metadata(path)
+      if meta then
+        llm_output = string.format("%s (file now %d bytes)", llm_output, meta.size)
+      end
+    end
     local annotation = string.format("%d bytes", byte_count)
 
     return {

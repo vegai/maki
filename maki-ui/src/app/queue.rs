@@ -3,7 +3,9 @@
 
 use std::borrow::Cow;
 
-use maki_agent::{AgentInput, AgentMode, Delivery, ImageSource, InputSource, SessionMailbox};
+use maki_agent::{
+    AgentInput, AgentMode, CompactReason, Delivery, ImageSource, InputSource, SessionMailbox,
+};
 use maki_lua::agent_autocmd::HostEvent;
 
 use super::{Action, App, Status};
@@ -263,6 +265,11 @@ impl App {
         }
     }
 
+    /// A queued compaction looks like running work to Esc and the status bar.
+    pub(crate) fn mark_compacting(&mut self) {
+        self.status = Status::Streaming;
+    }
+
     pub(super) fn queue_compact(&mut self, instructions: Option<String>) {
         let Some(ref shared) = self.queue.shared else {
             return;
@@ -270,6 +277,7 @@ impl App {
         shared.push(QueueItem::Compact(Compaction {
             run_id: self.run_id,
             instructions,
+            reason: CompactReason::Manual,
             workflow: self.state.workflow,
         }));
     }
@@ -279,6 +287,7 @@ impl App {
     /// learns the agent is busy. Immediate-dispatch items skip this event,
     /// so no dedup needed.
     pub(super) fn on_queue_item_consumed(&mut self, text: String, images: Vec<ImageSource>) {
+        self.plan_answers.yield_to_run();
         self.status = Status::Streaming;
         self.main_chat().show_user_message(text, images);
     }
@@ -320,6 +329,7 @@ impl App {
     /// `Action::SendMessage` must go through here so `run_id` bumps exactly
     /// once per run.
     pub(super) fn start_run(&mut self, input: AgentInput, display: String) -> Vec<Action> {
+        self.plan_answers.yield_to_run();
         self.run_id += 1;
         self.clear_exit_request();
         // New work supersedes text held for recovery after an agent error.

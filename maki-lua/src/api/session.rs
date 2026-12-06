@@ -163,8 +163,13 @@ async fn list(lua: Lua, #[ctx] tx: Option<UnboundedSender<UiAction>>) -> LuaResu
 /// Lists the sessions currently running in this UI. Status is "working",
 /// "needs_input", or "idle". Background work a turn moved out keeps the
 /// session "working" until its result is in, with no "idle" in between.
+/// A "needs_input" session has `attention`, text that says what it waits
+/// on, like "Permission requested: bash". The wording can change between
+/// releases, so show it and do not parse it. Other sessions have none.
+/// `resumable` is true once the session has a transcript `maki -r <id>` can
+/// open.
 ///
-/// @return (table|nil, string|nil) Array of `{id, title, status, updated_at, focused}`, or nil and an error.
+/// @return (table|nil, string|nil) Array of `{id, title, status, attention, resumable, updated_at, focused}`, or nil and an error.
 /// @example
 /// local live, err = maki.session.live()
 #[lua_fn]
@@ -325,7 +330,7 @@ async fn session_export(
 
 /// The serde shape, nulls as `maki.NIL`. An image block is built around a
 /// handle on its payload, which is never copied, not even into JSON.
-fn message_table(lua: &Lua, message: &Message) -> LuaResult<Value> {
+pub(crate) fn message_table(lua: &Lua, message: &Message) -> LuaResult<Value> {
     let envelope = message.with_content(Vec::new());
     let json = serde_json::to_value(&envelope).map_err(mlua::Error::external)?;
     let table = lua.unpack::<Table>(json_to_lua_exact(lua, &json)?)?;
@@ -1139,12 +1144,14 @@ async fn prompt(
     roundtrip(lua, tx, SessionRequest::Prompt { id, text }).await
 }
 
-/// Reports {text} to a live session without creating a user turn. The
-/// observation waits for the session's next agent run.
+/// Reports {text} to a live session or one of its subagents without creating
+/// a user turn. The observation waits for the target's next agent run.
 ///
 /// @param text string What to report. Must not be blank.
 /// @param opts table Options:
 ///   `session` (string) id of a live session.
+///   `task` (string?) send to this live subagent of `session` instead, by
+///     the `data.id` that `TurnComplete` reports.
 ///   `wake` (boolean) start a TUI turn when it next becomes idle (default
 ///     false). Needs the `agent` permission.
 ///   `display` (string?) one-line note for the transcript, shown and saved
@@ -1177,10 +1184,21 @@ fn notify(
         .map(|t| t.opt::<String>("display"))
         .transpose()?
         .flatten();
-    if let Err(error) = SessionMailbox::notify(session_id, text, display.as_deref(), wake) {
-        return Ok(err_pair(error));
+    let task = opts
+        .as_ref()
+        .map(|t| t.opt::<String>("task"))
+        .transpose()?
+        .flatten();
+    let notified = match task {
+        Some(task) => {
+            SessionMailbox::notify_task(session_id, &task, text, display.as_deref(), wake)
+        }
+        None => SessionMailbox::notify(session_id, text, display.as_deref(), wake),
+    };
+    match notified {
+        Ok(()) => Ok((Some(true), None)),
+        Err(error) => Ok(err_pair(error)),
     }
-    Ok((Some(true), None))
 }
 
 /// Switches a live session between plan and build mode. Entering plan mode
@@ -1208,6 +1226,49 @@ async fn set_mode(
         None => None,
     };
     roundtrip(lua, tx, SessionRequest::SetMode { id, mode }).await
+}
+
+/// Asks a live session to compact its history, like `/compact`.
+///
+/// Returns once the request is queued. A running agent compacts before its
+/// next model request. The TUI compacts an idle session right away, and
+/// other hosts wait for its next run. A second request fails until the
+/// first is taken. `agent.compact.before` sees it with reason `requested`
+/// and can still steer or skip it. `"CompactionDone"` reports the result.
+///
+/// @param opts table Options:
+///   session (string) id of a live session.
+///   task (string?) compact this live subagent of `session` instead, by
+///     the `data.id` that `TurnComplete` reports.
+///   instructions (string?) guidance for this one summary, like
+///     `/compact <text>`.
+/// @return (boolean|nil, string|nil) true once queued, or nil and an error.
+/// @example
+/// maki.session.request_compact({
+///   session = ctx:session_id(),
+///   instructions = "keep the failing test names",
+/// })
+#[lua_fn(guard = [Agent, SessionWrite])]
+fn request_compact(_lua: &Lua, opts: Option<Table>) -> LuaResult<Pair<bool>> {
+    let session_id = try_pair!(required_session(opts.as_ref())?);
+    let task = opts
+        .as_ref()
+        .map(|t| t.opt::<String>("task"))
+        .transpose()?
+        .flatten();
+    let instructions = opts
+        .as_ref()
+        .map(|t| t.opt::<String>("instructions"))
+        .transpose()?
+        .flatten();
+    let queued = match task {
+        Some(task) => SessionMailbox::request_compact_task(session_id, &task, instructions),
+        None => SessionMailbox::request_compact(session_id, instructions),
+    };
+    match queued {
+        Ok(()) => Ok((Some(true), None)),
+        Err(error) => Ok(err_pair(error)),
+    }
 }
 
 /// Renames a session, live or stored.
@@ -1249,7 +1310,7 @@ lua_table! {
         list(tx), live(tx), current(tx), read(tx), export(perms, tx), messages(perms, tx),
         windows(perms, tx), subagents(perms, tx), focus(tx), delete(perms, tx),
         new(perms, tx, grants), prompt(perms, tx), notify(perms, grants), set_mode(perms, tx),
-        set_title(perms, tx), data_dir(plugin, tx),
+        request_compact(perms), set_title(perms, tx), data_dir(plugin, tx),
     ]
 }
 
@@ -1306,6 +1367,8 @@ mod tests {
     const THOUGHT: &str = "let me check";
     const IMAGE_DATA: &str = "iVBORw0KGgo=";
     const TEXT: &str = "hello";
+    const COMPACT_INSTRUCTIONS: &str = "keep tests";
+    const ALREADY_PENDING_ERR: &str = "a compaction is already pending";
     const TITLE: &str = "ported";
     const MODEL: &str = "anthropic/claude-sonnet-4-5";
     const THINKING: &str = "high";
@@ -1470,6 +1533,83 @@ mod tests {
         assert!(val);
     }
 
+    #[test_case(r#"return session.request_compact({ session = session_id, instructions = 'keep tests' })"#, Some(COMPACT_INSTRUCTIONS) ; "with_instructions")]
+    #[test_case("return session.request_compact({ session = session_id })", None ; "without_instructions")]
+    fn request_compact_queues_one_claimable_request(code: &str, expected: Option<&str>) {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        let lua = lua_with_session(None);
+        lua.globals().set("session_id", id.to_string()).unwrap();
+
+        let (value, error): (bool, Option<String>) = lua.load(code).eval().unwrap();
+
+        assert!(value);
+        assert_eq!(error, None);
+        assert_eq!(
+            mailbox.take_compact().unwrap().instructions.as_deref(),
+            expected
+        );
+    }
+
+    #[test]
+    fn request_compact_with_a_task_reaches_that_subagent() {
+        let id = MakiId::generate();
+        let task_id = MakiId::generate().to_string();
+        let subagent = SessionMailbox::register(MakiId::generate());
+        subagent.track_task(&task_id, id);
+        let lua = lua_with_session(None);
+        lua.globals().set("session_id", id.to_string()).unwrap();
+        lua.globals().set("task_id", task_id.clone()).unwrap();
+
+        let (value, error): (bool, Option<String>) = lua
+            .load("return session.request_compact({ session = session_id, task = task_id })")
+            .eval()
+            .unwrap();
+
+        assert!(value);
+        assert_eq!(error, None);
+        assert!(
+            subagent
+                .take_compact()
+                .is_some_and(|request| request.instructions.is_none())
+        );
+        subagent.untrack_task(&task_id);
+    }
+
+    #[test]
+    fn request_compact_requires_a_live_session() {
+        let lua = lua_with_session(None);
+        let (_, missing): (Value, Option<String>) =
+            lua.load("return session.request_compact()").eval().unwrap();
+        assert_eq!(missing.as_deref(), Some(SESSION_REQUIRED_ERR));
+
+        let id = MakiId::generate();
+        lua.globals().set("session_id", id.to_string()).unwrap();
+        let (_, not_live): (Value, Option<String>) = lua
+            .load("return session.request_compact({ session = session_id })")
+            .eval()
+            .unwrap();
+        assert_eq!(not_live, Some(format!("session not live: {id}")));
+    }
+
+    #[test]
+    fn request_compact_rejects_a_second_request_while_pending() {
+        let id = MakiId::generate();
+        let mailbox = SessionMailbox::register(id);
+        SessionMailbox::request_compact(id, None).unwrap();
+        let lua = lua_with_session(None);
+        lua.globals().set("session_id", id.to_string()).unwrap();
+
+        let (value, error): (Value, Option<String>) = lua
+            .load("return session.request_compact({ session = session_id })")
+            .eval()
+            .unwrap();
+
+        assert_eq!(value, Value::Nil);
+        assert_eq!(error.as_deref(), Some(ALREADY_PENDING_ERR));
+        assert!(mailbox.take_compact().is_some());
+    }
+
     #[test]
     fn notify_is_synchronous_and_queues_an_observation() {
         let id = MakiId::generate();
@@ -1491,6 +1631,29 @@ mod tests {
         assert_eq!(messages[0].first_text_content(), Some("built"));
         assert_eq!(messages[0].display_text, None);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn notify_with_a_task_reaches_that_subagent() {
+        let id = MakiId::generate();
+        let task_id = MakiId::generate().to_string();
+        let subagent = SessionMailbox::register(MakiId::generate());
+        subagent.track_task(&task_id, id);
+        let lua = lua_with_session(None);
+        lua.globals().set("session_id", id.to_string()).unwrap();
+        lua.globals().set("task_id", task_id.clone()).unwrap();
+
+        let (value, error): (bool, Option<String>) = lua
+            .load("return session.notify('built', { session = session_id, task = task_id })")
+            .eval()
+            .unwrap();
+
+        assert!(value);
+        assert_eq!(error, None);
+        let messages = subagent.drain();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].first_text_content(), Some("built"));
+        subagent.untrack_task(&task_id);
     }
 
     #[test_case(" agent-1 finished ", Some("agent-1 finished"); "trimmed")]
@@ -1783,6 +1946,7 @@ mod tests {
                     name: TOOL_NAME.into(),
                     input: json!({ "path": TOOL_PATH, "offset": null, "files": [] }),
                     thought_signature: Some(SIGNATURE.into()),
+                    input_error: None,
                 },
             ]),
             user(vec![ContentBlock::ToolResult {

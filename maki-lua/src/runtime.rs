@@ -16,11 +16,11 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use include_dir::Dir;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
 use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
 use maki_agent::tools::hook::Verdict;
+use maki_agent::tools::schema::{ParamSchema, validate};
 use maki_agent::tools::{
     HeaderResult, MovedCall, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry,
     ToolSource,
@@ -45,6 +45,8 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 use maki_config::RawConfig;
+use maki_highlight::pool::{self, Lane};
+use maki_providers::Message;
 use maki_providers::plugin::DeclAuthority;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::now_epoch;
@@ -53,6 +55,7 @@ use crate::agent_autocmd::HostEvent;
 use crate::api::action::{ActionStore, clear_plugin_actions};
 use crate::api::agent::adopt_session;
 use crate::api::autocmd::AutocmdStore;
+use crate::api::card::owed_paints;
 use crate::api::fs::publish_walks;
 use crate::api::keymap::KeymapReader;
 use crate::api::keymap::{KeybindTicket, KeymapStore, KeymapWriter, release_cursor, release_mode};
@@ -70,7 +73,7 @@ use crate::api::tool::{
 };
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::ui::marks::{InputRuleStore, InputRulesReader};
-use crate::api::ui::{HintStore, WinStore, clear_session_hints};
+use crate::api::ui::{HintStore, WinStore, clear_session_hints, publish_hint_snapshot};
 use crate::api::util::command::{CommandHandlerMap, HintWriter, publish_command_snapshot};
 use crate::api::util::command::{
     LuaCommandReader, LuaCommandWriter, PlanActionOutcome, PlanFormRow, PlanMenu, UiAction,
@@ -86,7 +89,7 @@ use crate::docs_render;
 use crate::error::PluginError;
 use crate::jobs::{JobEvent, JobOwner, JobReaper, JobStore, deliver_job_event};
 use crate::key_lint::KeyLint;
-use crate::loader::EventHandle;
+use crate::loader::{EventHandle, bundled_source};
 use crate::pack::Interaction;
 use crate::plugin_permissions::{
     Ceiling, Permission, PluginPermissions, PluginReach, denied_error, grant_hint,
@@ -154,15 +157,13 @@ pub(crate) const FALLBACK_SPENT_ERR: &str = "fallback already ran, or the key ha
 const EV_INPUT: &str = "input";
 /// Async tasks spawned during restore may spawn further tasks; cap the rounds.
 const RESTORE_SPAWN_ROUNDS: usize = 8;
-/// Keeps a buggy plugin's restore task from freezing the lua loop.
-const RESTORE_ASYNC_DEADLINE: Duration = Duration::from_secs(10);
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
-/// Hard cap on one whole restore item. The watchdog interrupt only lands
-/// while Lua runs, so a restore parked on a never-resolving await would otherwise
-/// hold its gate slot forever and deadlock `gate.drain()` in the dispatcher.
-/// Generous on purpose: legit restores of heavy items take double-digit
-/// seconds on a loaded debug build, and a wrongly killed restore loses the
-/// tool's rendered output.
+/// Cap on one restore item, not counting its waits on the highlight thread.
+/// The watchdog interrupt only lands while Lua runs, so a restore parked on a
+/// never-resolving await would otherwise hold its gate slot forever and
+/// deadlock `gate.drain()` in the dispatcher. Generous on purpose: legit
+/// restores of heavy items take double-digit seconds on a loaded debug build,
+/// and a wrongly killed restore loses the tool's rendered output.
 const RESTORE_ITEM_TIMEOUT: Duration = Duration::from_secs(60);
 const TURN_END_EVENT: &str = "TurnEnd";
 const ASK_FIELD: &str = "ask";
@@ -228,7 +229,7 @@ const RECEIPT_TAIL: &str = "Its result arrives as a message. Do not poll or slee
 /// Only the session's own agent has `task_stop`: a subagent's calls move only
 /// when the user moves them, which is too rare to pay for the tool in every
 /// subagent request.
-const SUBAGENT_RECEIPT_TAIL: &str = "Its result arrives as a message before you finish. Do not \
+const SUBAGENT_RECEIPT_TAIL: &str = "Its result arrives as a message that wakes you. Do not \
      poll or sleep for it: continue other work or end your turn.";
 
 pub type LoadResult = Result<(), PluginError>;
@@ -596,6 +597,8 @@ pub enum Request {
     FireAutocmd {
         event: String,
         data: Value,
+        /// A `TurnComplete` reply, which only the Lua thread can shape.
+        message: Option<Message>,
     },
     EndSession(EndSession),
     ClickTool {
@@ -615,7 +618,7 @@ pub enum Request {
         plugin: Arc<str>,
         tool: Arc<str>,
         dctx: Value,
-        reply: SyncSender<Option<String>>,
+        reply: oneshot::Sender<Option<String>>,
     },
     /// Runs the tool's `start` fn so it can publish a live buf before the
     /// permission prompt paints. Best-effort: Lua errors are logged, never
@@ -637,7 +640,11 @@ pub enum Request {
 /// from serving anything else, including the priority lane. One consumer
 /// keeps them in the order the host fired them.
 enum HostHook {
-    Autocmd { event: String, data: Value },
+    Autocmd {
+        event: String,
+        data: Value,
+        message: Option<Message>,
+    },
     EndSession(EndSession),
 }
 
@@ -829,6 +836,11 @@ pub(crate) struct TaskCell {
     /// Set under a `maki.async.spawn` task and passed down to the runs it
     /// queues. [`TaskLifetime::Detached`] says why.
     detached: bool,
+    /// Session restores run in the background lane, so the screen they are
+    /// rebuilding never waits behind them.
+    lane: Lane,
+    /// Highlight waits in flight, see [`HighlightWait`].
+    highlight_waits: usize,
 }
 
 /// What a task passes down to the `maki.async.run` tasks it queues. It travels
@@ -890,6 +902,8 @@ impl TaskCell {
             lineage: Lineage::default(),
             user_action: false,
             detached: false,
+            lane: Lane::Foreground,
+            highlight_waits: 0,
         }
     }
 
@@ -903,9 +917,12 @@ impl TaskCell {
 
     /// The deadline that can still end the task. A moved call's subtree has
     /// none, and an `expire = "background"` one is held back until its move
-    /// attempt either moves the call or hands it back as a plain deadline.
+    /// attempt either moves the call or hands it back as a plain deadline. A
+    /// [`HighlightWait`] holds it back too.
     fn live_deadline(&self) -> Option<Instant> {
-        let held = self.moved() || self.deadline_expire == DeadlineExpire::Background;
+        let held = self.moved()
+            || self.deadline_expire == DeadlineExpire::Background
+            || self.highlight_waits > 0;
         self.deadline.filter(|_| !held)
     }
 
@@ -1447,6 +1464,59 @@ pub(crate) fn lock_cell(handle: &TaskHandle) -> std::sync::MutexGuard<'_, TaskCe
     handle.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Runs `f` on the highlight thread, in the lane of the task asking.
+pub(crate) async fn highlight_job<T: Send + 'static>(
+    lua: &Lua,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let wait = lua
+        .app_data_ref::<TaskHandle>()
+        .and_then(|handle| HighlightWait::start(&handle));
+    let lane = if wait.is_some() {
+        Lane::Background
+    } else {
+        Lane::Foreground
+    };
+    let value = pool::run_async(lane, f).await;
+    drop(wait);
+    value
+}
+
+/// Holds a background task's deadline while it waits on the highlight
+/// thread, then pushes it back by the wait. That wait always ends, it only
+/// runs long when a big restore queued ahead, and timing the task out for it
+/// would just throw its view away. Overlapping waits each push it, which only
+/// errs on the generous side.
+struct HighlightWait {
+    handle: TaskHandle,
+    started: Instant,
+}
+
+impl HighlightWait {
+    fn start(handle: &TaskHandle) -> Option<Self> {
+        let mut cell = lock_cell(handle);
+        if cell.lane != Lane::Background {
+            return None;
+        }
+        cell.highlight_waits += 1;
+        Some(Self {
+            handle: Arc::clone(handle),
+            started: Instant::now(),
+        })
+    }
+}
+
+impl Drop for HighlightWait {
+    fn drop(&mut self) {
+        let mut cell = lock_cell(&self.handle);
+        cell.highlight_waits -= 1;
+        if let Some(deadline) = cell.deadline.as_mut() {
+            *deadline += self.started.elapsed();
+        }
+        cell.deadline_changed.send_replace(());
+    }
+}
+
 /// Backs `maki.async.on_cancel`. An already cancelled task has no
 /// transition left for [`ScopedFuture::poll`] to ride, so it fires inline,
 /// and only after registering, so a raising hook is contained either way
@@ -1535,7 +1605,6 @@ fn install_compiler(lua: &Lua, jit: bool) -> Compiler {
 /// VM rather than once per plugin.
 #[derive(Clone)]
 struct BundledModules {
-    dirs: &'static [&'static Dir<'static>],
     compiler: Compiler,
     bytecode: Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>,
 }
@@ -1546,11 +1615,7 @@ impl BundledModules {
         if let Some(cached) = cache.get(rel_path) {
             return Ok(Some(Arc::clone(cached)));
         }
-        let Some(source) = self
-            .dirs
-            .iter()
-            .find_map(|dir| dir.get_file(rel_path).and_then(|f| f.contents_utf8()))
-        else {
+        let Some(source) = bundled_source(rel_path) else {
             return Ok(None);
         };
         let compiled = Arc::new(self.compiler.compile(source)?);
@@ -1571,20 +1636,14 @@ fn queue_codegen(queue: &CodegenQueue, func: &Function) {
     }
 }
 
-/// Runs `f` against the package declarations `init.lua` built up.
-///
-/// Every reader goes through here: the store is app data behind a mutex, and
-/// each site that spelled that lookup out by hand was another place to get the
-/// missing-store case or the poisoned lock wrong.
+/// Runs `f` against the package declarations `init.lua` built up, or returns
+/// `R::default()` when this VM has no store.
 fn with_packs<R: Default>(
     lua: &Lua,
     f: impl FnOnce(&mut crate::api::pack::PackDeclarations) -> R,
 ) -> R {
-    let Some(store) = lua.app_data_ref::<crate::api::pack::PackStore>() else {
-        return R::default();
-    };
-    let mut declarations = store.lock().expect("pack declarations");
-    f(&mut declarations)
+    lua.app_data_mut::<crate::api::pack::PackDeclarations>()
+        .map_or_else(R::default, |mut packs| f(&mut packs))
 }
 
 fn module_io_error(modname: &str, path: &Path, error: &std::io::Error) -> mlua::Error {
@@ -1991,8 +2050,9 @@ impl Watchdog {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = thread::spawn({
             let stop = Arc::clone(&stop);
-            // Keeps the VM alive while this thread can still write to it,
-            // even if a refactor reorders drops.
+            // Keeps the VM alive while this thread can still write to it.
+            // `LuaRuntime` joins the thread before dropping its `lua`, so this
+            // clone never closes the VM.
             let keep_alive = lua.clone();
             move || {
                 let _keep_alive = keep_alive;
@@ -2540,10 +2600,14 @@ fn collect_turn_garbage(lua: &Lua) {
 
 async fn run_host_hook(lua: &Lua, hook: HostHook) {
     match hook {
-        HostHook::Autocmd { event, data } => {
+        HostHook::Autocmd {
+            event,
+            data,
+            message,
+        } => {
             let data = json_to_lua(lua, &data).unwrap_or(LuaValue::Nil);
             let is_turn_end = event == TURN_END_EVENT;
-            crate::api::autocmd::dispatch(lua.clone(), event, None, data).await;
+            crate::api::autocmd::dispatch(lua.clone(), event, None, data, message).await;
             if is_turn_end {
                 collect_turn_garbage(lua);
             }
@@ -2564,7 +2628,8 @@ async fn run_host_hook(lua: &Lua, hook: HostHook) {
             };
             let data =
                 json_to_lua(lua, &event.payload(Some(&end.session))).unwrap_or(LuaValue::Nil);
-            crate::api::autocmd::dispatch(lua.clone(), event.name().to_owned(), None, data).await;
+            crate::api::autocmd::dispatch(lua.clone(), event.name().to_owned(), None, data, None)
+                .await;
             with_jobs(lua, |store| store.kill_session(lua, end.session));
             BackgroundTasks::of(lua).end_session(end.session);
             // Nothing can pick from this session's plan form again.
@@ -2599,18 +2664,18 @@ async fn deliver_pending(
     }
 }
 
-/// Deliver what {job_id} has queued, then leave {delivering} so the next
-/// event it queues gets a task again. The delivery scope republishes the
-/// task handle across callback yields: an unscoped resume would run with no
-/// task, out of the watchdog's reach.
-async fn deliver_job(lua: Lua, job_id: u32, delivering: Rc<RefCell<HashSet<u32>>>) {
+/// Deliver what {job_id} has queued. The job watch starts a task for the
+/// job's next event only once this one has finished, so it returns as soon
+/// as it finds the queue empty. The delivery scope republishes the task
+/// handle across callback yields: an unscoped resume would run with no task,
+/// out of the watchdog's reach.
+async fn deliver_job(lua: Lua, job_id: u32) {
     let scope = TaskScope::delivery(&lua);
     scope
         .scope_future(deliver_pending(&lua, usize::MAX, || {
             with_jobs(&lua, |store| store.next_event_of(job_id)).map(|event| (job_id, event))
         }))
         .await;
-    delivering.borrow_mut().remove(&job_id);
 }
 
 impl Drop for ScopeEnd {
@@ -2699,7 +2764,7 @@ fn try_active_task(lua: &Lua) -> mlua::Result<TaskHandle> {
 
 pub(crate) fn with_jobs<R>(lua: &Lua, f: impl FnOnce(&mut JobStore) -> R) -> R {
     if lua.app_data_ref::<JobStore>().is_none() {
-        lua.set_app_data(JobStore::new());
+        lua.set_app_data(JobStore::new(None));
     }
     let mut store = lua
         .app_data_mut::<JobStore>()
@@ -2927,20 +2992,24 @@ struct InflightGate {
     slots: Arc<Semaphore>,
     /// What [`Self::drain`] waits on: a token per piece of held work, from the
     /// moment it queues for a slot until it gives the slot back. Unlike the
-    /// slots, it leaves out work under a `maki.async.spawn` task. Closed from
-    /// the start, so `wait` resolves whenever it is empty; tokens can still be
-    /// taken.
+    /// slots, it leaves out work under a `maki.async.spawn` task.
     held: TaskTracker,
+}
+
+/// Closed from the start, so `wait` resolves whenever it is empty; tokens can
+/// still be taken.
+fn closed_tracker() -> TaskTracker {
+    let tracker = TaskTracker::new();
+    tracker.close();
+    tracker
 }
 
 impl InflightGate {
     fn new(lua: Lua) -> Self {
-        let held = TaskTracker::new();
-        held.close();
         Self {
             gc: GcPacer::new(lua, LUA_MEMORY_LIMIT),
             slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS)),
-            held,
+            held: closed_tracker(),
         }
     }
 
@@ -3118,47 +3187,29 @@ impl Drop for GateGuard {
 /// Restore items run as spawned tasks, so queue order no longer says when a
 /// batch is done: the App sends its `restoring` flag after the items, and the
 /// flag may only clear once every in-flight item has finished (it drives the
-/// restore spinner).
-#[derive(Default)]
-struct RestoreTracker {
-    inflight: Cell<usize>,
-    flags: RefCell<Vec<Arc<AtomicBool>>>,
+/// restore spinner). Every session shares the tracker, and a flag clears at
+/// the first idle after its waiter starts, so it can also wait out a batch
+/// queued right behind it.
+fn release_once_restored(restores: &TaskTracker, flag: Arc<AtomicBool>) {
+    let release = ClearOnDrop(flag);
+    if restores.is_empty() {
+        drop(release);
+        return;
+    }
+    let restores = restores.clone();
+    spawn_local(async move {
+        restores.wait().await;
+        drop(release);
+    });
 }
 
-impl RestoreTracker {
-    /// Flags are global across sessions on purpose: any batch reaching idle
-    /// releases every registered spinner flag.
-    fn release_if_idle(&self) {
-        if self.inflight.get() == 0 {
-            for flag in self.flags.borrow_mut().drain(..) {
-                flag.store(false, Ordering::Relaxed);
-            }
-        }
-    }
+/// Also clears the flag when the Lua thread goes down with a waiter still
+/// parked, so a dead dispatcher can't strand the spinner.
+struct ClearOnDrop(Arc<AtomicBool>);
 
-    fn finish(&self) {
-        self.inflight.set(self.inflight.get().saturating_sub(1));
-        self.release_if_idle();
-    }
-
-    fn complete(&self, flag: Arc<AtomicBool>) {
-        self.flags.borrow_mut().push(flag);
-        self.release_if_idle();
-    }
-
-    /// Counts one in-flight item until the guard drops, so an early return
-    /// (or future refactor) inside a restore task can't strand the spinner.
-    fn track(self: &Rc<Self>) -> RestoreGuard {
-        self.inflight.set(self.inflight.get() + 1);
-        RestoreGuard(Rc::clone(self))
-    }
-}
-
-struct RestoreGuard(Rc<RestoreTracker>);
-
-impl Drop for RestoreGuard {
+impl Drop for ClearOnDrop {
     fn drop(&mut self) {
-        self.0.finish();
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -3721,6 +3772,7 @@ async fn drain_barrier(
 }
 
 struct ToolKeys {
+    schema: &'static ParamSchema,
     handler: RegistryKey,
     header: Option<RegistryKey>,
     restore: Option<RegistryKey>,
@@ -3732,6 +3784,7 @@ struct ToolKeys {
 impl ToolKeys {
     fn release(self, lua: &Lua, plugin: &str) {
         let Self {
+            schema: _,
             handler,
             header,
             restore,
@@ -3768,8 +3821,9 @@ struct PluginOwner {
 type PluginMap = Rc<RefCell<HashMap<Arc<str>, PluginOwner>>>;
 
 struct LuaRuntime {
-    /// Held for its Drop (joins the poker thread). Field order doesn't
-    /// matter: the thread keeps its own `Lua` clone alive.
+    /// Held for its Drop (joins the poker thread). Declared before `lua`, so
+    /// the thread's `Lua` clone is gone when `lua` drops and the VM closes on
+    /// the Lua thread, inside the runtime.
     _watchdog: Watchdog,
     lua: Lua,
     pending: PendingTools,
@@ -3791,7 +3845,6 @@ impl LuaRuntime {
         registry: Arc<ToolRegistry>,
         tx: UnboundedSender<Request>,
         shutdown: Arc<AtomicBool>,
-        bundled_dirs: &'static [&'static Dir<'static>],
         ui_action_tx: Option<UnboundedSender<UiAction>>,
         command_writer: LuaCommandWriter,
         keymap_writer: KeymapWriter,
@@ -3828,6 +3881,7 @@ impl LuaRuntime {
         })?;
 
         lua.set_app_data(CommandHandlerMap::new());
+        lua.set_app_data(JobStore::new(Some(EventHandle::from_tx(tx.clone()))));
         lua.set_app_data(SpawnQueue::new());
         lua.set_app_data(DeferQueue::new());
         lua.set_app_data(SpawnedTasks::default());
@@ -3837,7 +3891,7 @@ impl LuaRuntime {
         lua.set_app_data(command_writer);
         lua.set_app_data(PromptHintCallbacks::default());
         lua.set_app_data(PluginOptionSpecs::default());
-        lua.set_app_data(crate::api::pack::PackStore::default());
+        lua.set_app_data(crate::api::pack::PackDeclarations::default());
         lua.set_app_data(AutocmdStore::default());
         lua.set_app_data(SlotStore::new(Arc::clone(&layered)));
         registry.set_hook(crate::hook::SlotHook {
@@ -3858,24 +3912,29 @@ impl LuaRuntime {
         lua.set_app_data(Arc::clone(&registry));
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
+        // The thread-locals outlive `self`. A strong `Lua` in them would close
+        // the VM during thread-local destruction, outside the tokio runtime.
         {
-            let lua = lua.clone();
+            let lua = lua.weak();
             let plugins = Rc::clone(&plugins);
             crate::api::tool::set_local_describe(move |plugin, tool, dctx| {
-                run_describe(&lua, &plugins, plugin, tool, dctx)
+                lua.try_upgrade()
+                    .and_then(|lua| run_describe(&lua, &plugins, plugin, tool, dctx))
             });
         }
         {
-            let lua = lua.clone();
+            let lua = lua.weak();
             let plugins = Rc::clone(&plugins);
             crate::api::slot::set_layer_delegation(move |layer, cost, slot| {
-                layer_delegation(&lua, &plugins, cost)(layer, slot)
+                lua.try_upgrade()
+                    .is_some_and(|lua| layer_delegation(&lua, &plugins, cost)(layer, slot))
             });
         }
         {
-            let lua = lua.clone();
+            let lua = lua.weak();
             let plugins = Rc::clone(&plugins);
             crate::api::tool::set_local_tool_handles(move |tool| {
+                let lua = lua.try_upgrade()?;
                 let plugins = plugins.borrow();
                 let tk = plugins.values().find_map(|owner| owner.tools.get(tool))?;
                 let to_fn = |key: Option<&RegistryKey>| {
@@ -3898,7 +3957,6 @@ impl LuaRuntime {
             tx,
             shutdown,
             bundled: BundledModules {
-                dirs: bundled_dirs,
                 compiler,
                 bytecode: Arc::default(),
             },
@@ -4137,10 +4195,7 @@ impl LuaRuntime {
         let env = self.lua.create_table()?;
         env.set("maki", maki)?;
 
-        if require_root.is_some() || !self.bundled.dirs.is_empty() {
-            let require_fn = self.create_require_fn(&env, require_root)?;
-            env.set("require", require_fn)?;
-        }
+        env.set("require", self.create_require_fn(&env, require_root)?)?;
 
         let meta = self.lua.create_table()?;
         meta.set("__index", self.lua.globals())?;
@@ -4365,6 +4420,7 @@ impl LuaRuntime {
                 (
                     t.meta.name,
                     ToolKeys {
+                        schema: t.meta.schema,
                         handler: t.handler_key,
                         header: t.header_key,
                         restore: t.restore_key,
@@ -4443,11 +4499,8 @@ impl LuaRuntime {
         }
         if let Some(mut store) = self.lua.app_data_mut::<HintStore>() {
             store.clear_plugin(plugin);
-            let entries = store.snapshot_entries();
             drop(store);
-            if let Some(writer) = self.lua.app_data_ref::<HintWriter>() {
-                writer.publish(entries);
-            }
+            publish_hint_snapshot(&self.lua);
         }
         if let Some(mut store) = self.lua.app_data_mut::<InputRuleStore>() {
             store.clear_plugin(plugin);
@@ -4633,7 +4686,7 @@ impl LuaRuntime {
     fn click_tool(
         &self,
         gate: &Rc<InflightGate>,
-        restores: &Rc<RestoreTracker>,
+        restores: &TaskTracker,
         tool_use_id: String,
         row: usize,
         fallback: Option<Box<ClickFallback>>,
@@ -4759,7 +4812,7 @@ async fn compute_header(
 }
 
 async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Option<RestoreReply> {
-    let (func, plugin_name) = {
+    let (func, plugin_name, schema) = {
         let plugins = plugins.borrow();
         let (pname, tk) = plugins.iter().find_map(|(pname, owner)| {
             owner
@@ -4768,12 +4821,17 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
                 .map(|keys| (pname.clone(), keys))
         })?;
         let key = tk.restore.as_ref()?;
-        (lua.registry_value::<Function>(key).ok()?, pname)
+        (lua.registry_value::<Function>(key).ok()?, pname, tk.schema)
     };
-    let input_lua = json_to_lua(lua, &item.input).ok()?;
+    // The stored call keeps the shorthand the model sent, like an alias or a
+    // single item without its list. Validating gives Lua the same shape the
+    // live handler got. Input that never validated, like a call that errored,
+    // goes through as it is.
+    let input = validate(schema, item.input.clone()).unwrap_or(item.input);
+    let input_lua = json_to_lua(lua, &input).ok()?;
 
     let (dummy_tx, _) = unbounded_channel();
-    let cell = TaskCell::new(
+    let mut cell = TaskCell::new(
         CancelToken::none(),
         Some(Instant::now() + RESTORE_ITEM_TIMEOUT),
         Some(LiveCtx {
@@ -4781,6 +4839,7 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
             tool_use_id: item.tool_use_id.clone(),
         }),
     );
+    cell.lane = Lane::Background;
 
     let ctx = lua
         .create_userdata(LuaCtx::restore(RestoreCtx {
@@ -4794,45 +4853,56 @@ async fn restore_item(lua: &Lua, plugins: &PluginMap, item: RestoreItem) -> Opti
     let inner = func.call_async::<LuaValue>((input_lua, &*item.output, item.is_error, ctx));
     let scope = TaskScope::new(lua, cell);
     lock_cell(scope.handle()).inline_spawn = Some(Vec::new());
-    let ret = scope
-        .scope_future(inner)
-        .await
-        .inspect_err(|e| tracing::warn!(tool = &*item.tool, error = %e, "restore callback failed"))
-        .ok()?;
-    run_inline_tasks(lua, &scope).await;
+    let handle = Arc::clone(scope.handle());
+    let tool = Arc::clone(&item.tool);
+    let render = async {
+        let ret = scope
+            .scope_future(inner)
+            .await
+            .inspect_err(
+                |e| tracing::warn!(tool = &*item.tool, error = %e, "restore callback failed"),
+            )
+            .ok()?;
+        run_inline_tasks(lua, &scope).await;
 
-    if let Some(buf) = crate::api::ui::buf::buf_from_reply(&ret) {
-        lock_cell(scope.handle()).root_buf = Some(buf);
-    }
-
-    if !item.clicks.is_empty()
-        && let Some(root) = resolve_root_buf(scope.handle())
-        && let Some(func) = crate::api::ui::buf::click_fn(&root)
-    {
-        for &row in &item.clicks {
-            let Ok(data) = lua.create_table() else {
-                break;
-            };
-            let _ = data.set("row", row);
-            if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
-                tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
-                break;
-            }
-            run_inline_tasks(lua, &scope).await;
+        if let Some(buf) = crate::api::ui::buf::buf_from_reply(&ret) {
+            lock_cell(scope.handle()).root_buf = Some(buf);
         }
-    }
 
-    drop(scope);
+        if !item.clicks.is_empty()
+            && let Some(root) = resolve_root_buf(scope.handle())
+            && let Some(func) = crate::api::ui::buf::click_fn(&root)
+        {
+            for &row in &item.clicks {
+                let Ok(data) = lua.create_table() else {
+                    break;
+                };
+                let _ = data.set("row", row);
+                if let Err(e) = scope.scope_future(func.call_async::<()>(data)).await {
+                    tracing::warn!(tool = &*item.tool, error = %e, "click replay failed");
+                    break;
+                }
+                run_inline_tasks(lua, &scope).await;
+            }
+        }
 
-    let mut reply = extract_restore_reply(&ret)?;
-    if reply.header.is_none() {
-        reply.header = Some(
-            compute_header(lua, plugins, &plugin_name, &item.tool, item.input)
-                .await
-                .into_snapshot(),
-        );
-    }
-    Some(reply)
+        drop(scope);
+
+        let mut reply = extract_restore_reply(&ret)?;
+        if reply.header.is_none() {
+            reply.header = Some(
+                compute_header(lua, plugins, &plugin_name, &item.tool, input)
+                    .await
+                    .into_snapshot(),
+            );
+        }
+        Some(reply)
+    };
+    until_abandoned(render, &handle)
+        .await
+        .inspect_err(|reason| tracing::warn!(tool = &*tool, reason, "restore item abandoned"))
+        .ok()
+        .flatten()
 }
 
 /// Runs `maki.async.run` tasks queued during restore inline, so their
@@ -4849,13 +4919,12 @@ async fn run_inline_tasks(lua: &Lua, scope: &TaskScope) {
         };
         for task in tasks {
             if !task.cancel.is_cancelled() {
-                // Its own cell: the window is per task, not the restore
-                // scope's, and only `until_abandoned` reads it.
-                let mut cell = TaskCell::new(
-                    task.cancel.clone(),
-                    Some(Instant::now() + RESTORE_ASYNC_DEADLINE),
-                    None,
-                );
+                // Its own cell carries the task's cancel and lineage, but no
+                // deadline. The task runs under the restore's cell, so a
+                // highlight wait only holds that cell's deadline, and a window
+                // of its own would kill the task mid-wait. The restore item's
+                // deadline still bounds it.
+                let mut cell = TaskCell::new(task.cancel.clone(), None, None);
                 cell.lineage = task.lineage.clone();
                 let handle = cell.into_handle();
                 let run = run_work_fn(lua, &task.work_fn, &handle);
@@ -4876,34 +4945,22 @@ async fn run_inline_tasks(lua: &Lua, scope: &TaskScope) {
 /// the stale view.
 fn spawn_restore(
     gate: &Rc<InflightGate>,
-    restores: &Rc<RestoreTracker>,
+    restores: &TaskTracker,
     rt: &LuaRuntime,
     item: RestoreItem,
     event_tx: maki_agent::EventSender,
 ) {
     rt.evict_warm(&item.tool_use_id);
-    let tracker = restores.track();
     let lua = rt.lua.clone();
     let plugins = Rc::clone(&rt.plugins);
     let g = Rc::clone(gate);
-    spawn_local(async move {
-        let _tracker = tracker;
-        // Acquired before the timeout race starts, so the per-item deadline
-        // measures the item's own run, not time queued behind the whole batch.
+    restores.spawn_local(async move {
+        // Acquired before the item starts, so its deadline measures the item's
+        // own run, not time queued behind the whole batch.
         let slot = Some(g.acquire().await);
         let id = item.tool_use_id.clone();
         let theme_gen = item.theme_gen;
-        let tool = Arc::clone(&item.tool);
-        let res = covered(
-            slot,
-            timeout(RESTORE_ITEM_TIMEOUT, restore_item(&lua, &plugins, item)),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!(tool = &*tool, "restore item timed out");
-            None
-        });
-        if let Some(reply) = res {
+        if let Some(reply) = covered(slot, restore_item(&lua, &plugins, item)).await {
             reply.emit(&id, theme_gen, &event_tx);
         }
     });
@@ -5606,7 +5663,7 @@ async fn run_tool_call(
     }
 
     let (finish_tx, mut finish_rx) = oneshot::channel::<ToolCallReply>();
-    ctx.finish_tx = Some(finish_tx);
+    ctx.finish_tx = Mutex::new(Some(finish_tx));
     let cancel = ctx.cancel.clone();
 
     let input_lua = match json_to_lua(&lua, &input) {
@@ -5762,7 +5819,7 @@ pub(crate) struct LuaThread {
     pub keymap_reader: KeymapReader,
     pub hint_reader: crate::api::util::command::HintReader,
     pub input_rules_reader: InputRulesReader,
-    pub ui_action_rx: Mutex<Option<UnboundedReceiver<UiAction>>>,
+    pub ui_action_rx: Option<UnboundedReceiver<UiAction>>,
     pub ui_waker: UiWaker,
     /// What [`load_user_source`] found on the Lua thread, for the host to
     /// report.
@@ -5774,7 +5831,6 @@ pub(crate) struct LuaThread {
 /// in-flight tools.
 pub fn spawn(
     registry: Arc<ToolRegistry>,
-    bundled_dirs: &'static [&'static Dir<'static>],
     interaction: Interaction,
     jit: bool,
     plugin_rules: Arc<PluginRuleStore>,
@@ -5817,7 +5873,6 @@ pub fn spawn(
                 registry,
                 tx_clone,
                 shutdown_thread,
-                bundled_dirs,
                 (interaction == Interaction::Tty).then_some(ui_action_tx),
                 command_writer,
                 keymap_writer,
@@ -5852,26 +5907,27 @@ pub fn spawn(
                 Rc::clone(&rt.plugins),
                 move_requests,
             ));
+            local.spawn_local(owed_paints(&rt.lua).serve());
             {
                 let lua = rt.lua.clone();
                 local.spawn_local(async move {
                     // One task per job, so a callback parked on a prompt or a
                     // request holds back only its own job's events.
-                    let delivering = Rc::new(RefCell::new(HashSet::new()));
+                    let mut delivering = HashMap::<u32, LocalJoinHandle<()>>::new();
                     let mut jobs_changed = with_jobs(&lua, |s| s.subscribe());
                     jobs_changed.mark_changed();
                     while jobs_changed.changed().await.is_ok() {
+                        delivering.retain(|_, task| !task.is_finished());
                         for job_id in with_jobs(&lua, |s| s.plugin_jobs_with_events()) {
-                            if delivering.borrow_mut().insert(job_id) {
-                                let delivering = Rc::clone(&delivering);
-                                spawn_local(deliver_job(lua.clone(), job_id, delivering));
-                            }
+                            delivering
+                                .entry(job_id)
+                                .or_insert_with(|| spawn_local(deliver_job(lua.clone(), job_id)));
                         }
                     }
                 });
             }
             let gate = Rc::new(InflightGate::new(rt.lua.clone()));
-            let restores = Rc::new(RestoreTracker::default());
+            let restores = closed_tracker();
             let (hook_tx, mut hook_rx) = unbounded_channel::<HostHook>();
             {
                 let lua = rt.lua.clone();
@@ -6219,15 +6275,23 @@ pub fn spawn(
                             spawn_restore(&gate, &restores, &rt, item, event_tx);
                         }
                         Request::RestoreComplete { flag } => {
-                            restores.complete(flag);
+                            release_once_restored(&restores, flag);
                         }
                         Request::ClickTool {
                             tool_use_id,
                             row,
                             fallback,
                         } => rt.click_tool(&gate, &restores, tool_use_id, row, fallback),
-                        Request::FireAutocmd { event, data } => {
-                            let _ = hook_tx.send(HostHook::Autocmd { event, data });
+                        Request::FireAutocmd {
+                            event,
+                            data,
+                            message,
+                        } => {
+                            let _ = hook_tx.send(HostHook::Autocmd {
+                                event,
+                                data,
+                                message,
+                            });
                         }
                         Request::EndSession(end) => {
                             let _ = hook_tx.send(HostHook::EndSession(end));
@@ -6315,7 +6379,7 @@ pub fn spawn(
         keymap_reader,
         hint_reader,
         input_rules_reader,
-        ui_action_rx: Mutex::new(Some(ui_action_rx)),
+        ui_action_rx: Some(ui_action_rx),
         ui_waker,
         key_lint,
     })
@@ -6351,11 +6415,15 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::test_support::{MOVED_CALL_ID, call_scope, moved_home};
     use super::*;
+    use crate::api::card::OwedPaints;
+    use crate::api::card::test_support::busy_painter;
     use crate::api::tool::ToolCallReply;
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
-    use crate::jobs::JobSpec;
+    use crate::jobs::{JobSpec, STDIN_QUEUE_BYTES};
     use crate::loader::HOST_RUNTIME;
     use futures::FutureExt;
     use maki_agent::cancel::CancelTrigger;
@@ -6445,6 +6513,7 @@ mod tests {
 
     #[test]
     fn task_scope_clears_only_its_jobs_on_drop() {
+        let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
         let scope = TaskScope::new(&lua, task_cell(None));
         let task_owner = JobOwner::Task(lock_cell(scope.handle()).id);
@@ -6479,6 +6548,9 @@ mod tests {
         TaskScope,
         PendingLoad,
         Waiting,
+        HighlightWait,
+        Painter,
+        WaitingSend,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6503,7 +6575,11 @@ mod tests {
     #[test_case(LuaOwned::TaskScope ; "task_scope")]
     #[test_case(LuaOwned::PendingLoad ; "pending_load")]
     #[test_case(LuaOwned::Waiting ; "waiting")]
+    #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
+    #[test_case(LuaOwned::Painter ; "painter")]
+    #[test_case(LuaOwned::WaitingSend ; "waiting_send")]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
+        let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
         match owned {
             LuaOwned::WaitLease => {
@@ -6582,7 +6658,93 @@ mod tests {
                     "the wait must be taken back"
                 );
             }
+            LuaOwned::Painter => {
+                let buf = Arc::new(SharedBuf::new());
+                let changes = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&changes);
+                buf.set_on_change(move || {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                });
+                let owed = OwedPaints::default();
+
+                drop_in_collector(&lua, busy_painter(Arc::clone(&buf), owed.clone()));
+
+                assert_eq!(
+                    changes.load(Ordering::SeqCst),
+                    0,
+                    "a real watcher would call into the VM the sweep holds"
+                );
+                owed.paint();
+                assert_eq!(changes.load(Ordering::SeqCst), 1, "the frame still lands");
+            }
+            LuaOwned::WaitingSend => {
+                let id = with_jobs(&lua, |store| {
+                    store.start(JobSpec {
+                        pipe_stdin: true,
+                        ..JobSpec::new(JobOwner::Task(1), SLEEPING_JOB)
+                    })
+                })
+                .unwrap();
+                let writer = || {
+                    with_jobs(&lua, |store| store.stdin_writer(id, Some(1), TEST_PLUGIN)).unwrap()
+                };
+                let room_for_one_empty_send = vec![0; STDIN_QUEUE_BYTES - 2 * size_of::<Vec<u8>>()];
+                assert!(
+                    HOST_RUNTIME
+                        .block_on(writer().send(room_for_one_empty_send))
+                        .is_ok()
+                );
+                let blocked = writer();
+                let mut sending = Box::pin(async move { blocked.send(vec![1]).await });
+                assert!(
+                    sending.as_mut().now_or_never().is_none(),
+                    "the send must wait for room before the collector drops it"
+                );
+
+                drop_in_collector(&lua, sending);
+
+                assert_eq!(
+                    writer().send(Vec::new()).now_or_never(),
+                    Some(Ok(0)),
+                    "the dropped send must hand back its place and the room it held"
+                );
+            }
+            LuaOwned::HighlightWait => {
+                let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
+                cell.lane = Lane::Background;
+                let handle = cell.into_handle();
+                let wait = HighlightWait::start(&handle).expect("a background task waits");
+                assert_eq!(
+                    lock_cell(&handle).live_deadline(),
+                    None,
+                    "the wait holds it"
+                );
+
+                drop_in_collector(&lua, wait);
+
+                assert!(
+                    lock_cell(&handle).live_deadline().is_some(),
+                    "the deadline must run again"
+                );
+            }
         }
+    }
+
+    /// A restore queued behind a big batch can wait on the highlight thread
+    /// long past its deadline. That wait must not count, or it loses its view.
+    #[tokio::test(start_paused = true)]
+    async fn a_highlight_wait_holds_off_the_deadline() {
+        const ANSWER: u32 = 7;
+        let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
+        cell.lane = Lane::Background;
+        let handle = cell.into_handle();
+        let highlighting = async {
+            let wait = HighlightWait::start(&handle);
+            sleep(Duration::from_secs(3600)).await;
+            drop(wait);
+            ANSWER
+        };
+        assert_eq!(until_abandoned(highlighting, &handle).await, Ok(ANSWER));
     }
 
     #[test]
@@ -6965,6 +7127,64 @@ mod tests {
                 assert!(g.held.is_empty(), "a given-up admission left its hold");
             })
             .await;
+    }
+
+    const CLEARED_IN_FLIGHT: &str = "cleared with an item in flight";
+
+    #[tokio::test]
+    async fn a_restore_flag_clears_only_once_every_overlapping_batch_finished() {
+        wake_or_fail(LocalSet::new().run_until(async {
+            let restores = closed_tracker();
+            let first_item = restores.token();
+            let first = Arc::new(AtomicBool::new(true));
+            release_once_restored(&restores, Arc::clone(&first));
+            let second_item = restores.token();
+            let second = Arc::new(AtomicBool::new(true));
+            release_once_restored(&restores, Arc::clone(&second));
+
+            drop(first_item);
+            for _ in 0..SETTLE_YIELDS {
+                yield_now().await;
+            }
+            assert!(first.load(Ordering::Relaxed), "{CLEARED_IN_FLIGHT}");
+
+            drop(second_item);
+            for _ in 0..SETTLE_YIELDS {
+                yield_now().await;
+            }
+            assert!(!first.load(Ordering::Relaxed) && !second.load(Ordering::Relaxed));
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_flag_for_a_finished_batch_does_not_wait_for_the_next_one() {
+        wake_or_fail(LocalSet::new().run_until(async {
+            let restores = closed_tracker();
+            let flag = Arc::new(AtomicBool::new(true));
+            release_once_restored(&restores, Arc::clone(&flag));
+            let _next_item = restores.token();
+            for _ in 0..SETTLE_YIELDS {
+                yield_now().await;
+            }
+            assert!(!flag.load(Ordering::Relaxed));
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_restore_flag_clears_when_the_lua_thread_drops_its_waiter() {
+        let restores = closed_tracker();
+        let _item = restores.token();
+        let flag = Arc::new(AtomicBool::new(true));
+        let local = LocalSet::new();
+        local
+            .run_until(async { release_once_restored(&restores, Arc::clone(&flag)) })
+            .await;
+        assert!(flag.load(Ordering::Relaxed), "{CLEARED_IN_FLIGHT}");
+
+        drop(local);
+        assert!(!flag.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -7442,18 +7662,19 @@ mod tests {
 
     /// `while true do end` only stops if the watchdog kills it, so run it on
     /// a helper thread with a bounded wait: a broken watchdog then fails the
-    /// test with a reason instead of hanging the harness. The clock starts
-    /// before the loop can, so the reported time is a lower bound.
-    fn hot_loop_expecting_kill(lua: &Lua) -> (mlua::Error, Duration) {
+    /// test with a reason instead of hanging the harness. Returns when the
+    /// kill reached the test: callers time it from before they arm the kill,
+    /// as compiling the loop (with the JIT, slowly) already counts against a
+    /// deadline.
+    fn hot_loop_expecting_kill(lua: &Lua) -> (mlua::Error, Instant) {
         let f = lua.load("while true do end").into_function().unwrap();
         let (tx, rx) = sync_channel(1);
-        let start = Instant::now();
         thread::spawn(move || drop(tx.send(f.call::<bool>(()))));
         let err = rx
             .recv_timeout(WATCHDOG_TEST_TIMEOUT)
             .expect("watchdog never killed the hot loop")
             .unwrap_err();
-        (err, start.elapsed())
+        (err, Instant::now())
     }
 
     /// Runs long enough (50ms) to guarantee several watchdog pokes.
@@ -7479,12 +7700,16 @@ mod tests {
     #[test]
     fn stale_cancelled_handle_aborts_callback_after_the_grace() {
         let (lua, _watchdog) = watchdog_lua(false);
+        let armed = Instant::now();
         lua.set_app_data::<TaskHandle>(cancelled_handle());
 
-        let (err, elapsed) = hot_loop_expecting_kill(&lua);
+        let (err, killed) = hot_loop_expecting_kill(&lua);
 
         assert!(err.to_string().contains(INTERRUPT_CANCELLED_MSG));
-        assert!(elapsed >= KILL_GRACE, "kill skipped the cleanup grace");
+        assert!(
+            killed - armed >= KILL_GRACE,
+            "kill skipped the cleanup grace"
+        );
     }
 
     /// A healthy poke must leave nothing armed, or the first poke after esc
@@ -7881,6 +8106,7 @@ mod tests {
             lua.create_registry_value(func).unwrap()
         };
         let keys = ToolKeys {
+            schema: &ParamSchema::Any { description: "" },
             handler: key(),
             header: Some(key()),
             restore: Some(key()),
@@ -8134,6 +8360,7 @@ mod tests {
     ) -> (Result<String, String>, Duration) {
         let (tx, rx) = sync_channel(1);
         thread::spawn(move || {
+            let _runtime = HOST_RUNTIME.enter();
             let lua = Lua::new();
             let scope = TaskScope::new(&lua, cell);
             let owner = JobOwner::Task(lock_cell(scope.handle()).id);
@@ -8230,6 +8457,7 @@ mod tests {
     fn dispatch_async_wakes_from_its_park(wake: ParkedWake, expected: Result<String, String>) {
         let (tx, rx) = sync_channel(1);
         thread::spawn(move || {
+            let _runtime = HOST_RUNTIME.enter();
             let (trigger, token) = CancelToken::new();
             let mut cell = TaskCell::new(token, None, None);
             cell.deadline_secs = Some(DISPATCH_TEST_DEADLINE_SECS);
@@ -8494,13 +8722,14 @@ mod tests {
     #[test]
     fn shutdown_outranks_the_cleanup_grace() {
         let (lua, _watchdog) = watchdog_lua(true);
+        let armed = Instant::now();
         lua.set_app_data::<TaskHandle>(cancelled_handle());
 
-        let (err, elapsed) = hot_loop_expecting_kill(&lua);
+        let (err, killed) = hot_loop_expecting_kill(&lua);
 
         assert!(err.to_string().contains(INTERRUPT_SHUTDOWN_MSG));
         assert!(
-            elapsed < KILL_GRACE,
+            killed - armed < KILL_GRACE,
             "shutdown waited out the cleanup grace"
         );
     }
@@ -8513,15 +8742,15 @@ mod tests {
         let (lua, _watchdog) = watchdog_lua(false);
         install_compiler(&lua, true);
 
-        let deadline = Instant::now() + JIT_DEADLINE;
-        let cell = TaskCell::new(CancelToken::none(), Some(deadline), None);
+        let armed = Instant::now();
+        let cell = TaskCell::new(CancelToken::none(), Some(armed + JIT_DEADLINE), None);
         lua.set_app_data::<TaskHandle>(Arc::new(Mutex::new(cell)));
 
-        let (err, elapsed) = hot_loop_expecting_kill(&lua);
+        let (err, killed) = hot_loop_expecting_kill(&lua);
 
         assert!(err.to_string().contains(INTERRUPT_DEADLINE_MSG));
         assert!(
-            elapsed >= JIT_DEADLINE + KILL_GRACE,
+            killed - armed >= JIT_DEADLINE + KILL_GRACE,
             "kill skipped the cleanup grace"
         );
     }

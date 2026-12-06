@@ -9,15 +9,13 @@ use tokio::sync::mpsc::unbounded_channel;
 use arc_swap::ArcSwap;
 use maki_config::host_allowed;
 use maki_config::providers::{Protocol, ProvidersConfig, base_url_override, plan_base_url};
-use maki_storage::StateDir;
-use maki_storage::auth::{lock_credentials, plugin_auth_stamp};
+use maki_storage::auth::{lock_credentials_async, plugin_auth_stamp_async};
 use maki_storage::id::SessionRef;
+use maki_storage::{StateDir, joined};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::oneshot;
-use tokio::task::spawn_blocking;
 use tracing::{debug, warn};
 use url::{Host, Url};
 
@@ -959,6 +957,7 @@ impl AuthState {
     /// env var, and the static credentials, which are the only ones a plugin
     /// without an auth hook ever has. A token a hook already minted stays,
     /// unless the new declaration stopped covering the origin it points at.
+    /// Then it goes even if the new credentials fail to resolve.
     fn redeclare(
         &self,
         slug: &str,
@@ -969,13 +968,23 @@ impl AuthState {
         *self.hosts.lock().unwrap() = hosts.into();
         let mut keys = self.keys.lock().unwrap();
         keys.refresh(slug, api_key_env);
-        let declared = keys.initial_auth(slug, header)?;
+        let declared = keys.initial_auth(slug, header);
         let mut current = self.current.lock().unwrap();
         let undeclared = declared_base_url(slug, current.base_url.clone(), hosts).is_err();
-        if !self.gate.ran() || undeclared {
-            *current = declared;
+        match declared {
+            Ok(declared) => {
+                if !self.gate.ran() || undeclared {
+                    *current = declared;
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if undeclared {
+                    *current = ResolvedAuth::withheld();
+                }
+                Err(error)
+            }
         }
-        Ok(())
     }
 
     /// [`Self::mint`] under the cross-process lock: serialised against other
@@ -993,15 +1002,13 @@ impl AuthState {
         hook: &dyn Hook<AuthPurpose, PluginAuth>,
         purpose: AuthPurpose,
     ) -> Result<Recovery, AgentError> {
-        let owned = slug.to_owned();
-        let (_lock, stored) = spawn_blocking(move || match StateDir::resolve() {
+        let (_lock, stored) = match StateDir::resolve() {
             Ok(dir) => (
-                Some(lock_credentials(&dir, &owned)),
-                plugin_auth_stamp(&dir, &owned),
+                Some(lock_credentials_async(&dir, slug).await),
+                plugin_auth_stamp_async(&dir, slug).await,
             ),
             Err(_) => (None, None),
-        })
-        .await?;
+        };
         let purpose = match purpose {
             AuthPurpose::Refresh
                 if self.gate.ran() && *self.store_seen.lock().unwrap() != stored =>
@@ -1030,15 +1037,20 @@ impl AuthState {
             .call(purpose)
             .await?
             .into_resolved(slug, &self.hosts())?;
-        let owned = slug.to_owned();
-        let stamp =
-            spawn_blocking(move || plugin_auth_stamp(&StateDir::resolve().ok()?, &owned)).await?;
+        let stamp = match StateDir::resolve() {
+            Ok(dir) => plugin_auth_stamp_async(&dir, slug).await,
+            Err(_) => None,
+        };
         let mut current = self.current.lock().unwrap();
+        // A reload can narrow the hosts while the stamp is read. Vetted again
+        // under `current`, this either sees the new list or `redeclare`, which
+        // takes `current` after storing it, re-vets what lands here.
+        //
         // A hook that omits base_url keeps the resolved one. Falling back to
         // the provider's default origin would silently repoint the token.
-        if fresh.base_url.is_none() {
-            fresh.base_url = current.base_url.take();
-        }
+        fresh.base_url = declared_base_url(slug, fresh.base_url.take(), &self.hosts())
+            .map_err(|message| AgentError::Config { message })?
+            .or_else(|| current.base_url.take());
         *current = fresh;
         *self.store_seen.lock().unwrap() = stamp;
         Ok(())
@@ -1098,15 +1110,12 @@ impl PluginEntry {
         // that timed out, must neither release the gate and the lock while the
         // hook still holds the token nor drop what the hook minted with it.
         let auth = Arc::clone(&self.auth);
-        let (done, outcome) = oneshot::channel();
-        tokio::spawn(async move {
-            let minted = auth
-                .gate
+        joined(tokio::spawn(async move {
+            auth.gate
                 .single_flight(seen, auth.locked_mint(&slug, hook.as_ref(), purpose))
-                .await;
-            let _ = done.send(minted);
-        });
-        outcome.await.map_err(|_| AgentError::Channel)?
+                .await
+        }))
+        .await
     }
 }
 
@@ -1338,6 +1347,10 @@ impl Provider for PluginProvider {
             .await;
             self.mapped(result).await
         })
+    }
+
+    fn needs_model_discovery(&self) -> bool {
+        self.inner.needs_model_discovery()
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
@@ -1690,7 +1703,7 @@ mod tests {
 
     use super::spec::{UNKNOWN_MODEL_CONTEXT_WINDOW, UNKNOWN_MODEL_MAX_OUTPUT};
     use super::*;
-    use crate::model::ModelTier;
+    use crate::model::{FactSource, ModelTier};
     use crate::model_registry;
     use crate::retry::RetryKind;
     use crate::test_support::{Canned, isolated_home, serve};
@@ -3065,6 +3078,23 @@ mod tests {
         assert_eq!(listed.context_window, unlisted.context_window);
     }
 
+    #[test]
+    fn a_row_borrows_capabilities_with_like() {
+        const SLUG: &str = "like-plugin";
+        let mut reg = registration(SLUG);
+        reg.decl.models[0] = serde_json::from_value(serde_json::json!({
+            "prefixes": [MODEL_ID],
+            "like": "zai/glm-5.3",
+        }))
+        .unwrap();
+        register_loaded(reg).unwrap();
+
+        let model = Model::from_spec(&format!("{SLUG}/{MODEL_ID}")).unwrap();
+        assert_eq!(model.family, ModelFamily::Glm);
+        assert_eq!(model.vision_with_source(), (false, FactSource::Like));
+        assert!(!model.supports_tool_examples());
+    }
+
     fn authored_cap(stated: Option<Value>) -> Value {
         let mut authored = serde_json::json!({
             "slug": CAP_SLUG,
@@ -3527,21 +3557,27 @@ mod tests {
     /// What the per-slug auth cell must and must not carry across a reload: a
     /// slug that has minted nothing takes the fresh declaration, an origin a
     /// hook leased survives as long as the new declaration still covers it,
-    /// and it goes the moment a narrowed host list stops covering it.
+    /// and it goes the moment a narrowed host list stops covering it, even when
+    /// the new credentials fail to resolve.
     ///
     /// The origin is always the hook's. A declared `base_url` is the codec's
     /// last resort and never reaches the auth cell, which is what keeps a
     /// plugin from outranking the user's `<SLUG>_BASE_URL`.
-    #[test_case(false, true, None ; "an_unminted_slug_takes_the_fresh_declaration")]
-    #[test_case(true, true, Some(OTHER_BASE_URL) ; "a_leased_origin_survives_the_reload")]
-    #[test_case(true, false, None ; "narrowing_the_hosts_drops_an_origin_they_no_longer_cover")]
+    #[test_case(false, true, false, None ; "an_unminted_slug_takes_the_fresh_declaration")]
+    #[test_case(true, true, false, Some(OTHER_BASE_URL) ; "a_leased_origin_survives_the_reload")]
+    #[test_case(true, false, false, None ; "narrowing_the_hosts_drops_an_origin_they_no_longer_cover")]
+    #[test_case(true, true, true, Some(OTHER_BASE_URL) ; "a_covered_origin_survives_credentials_that_fail")]
+    #[test_case(true, false, true, None ; "narrowing_the_hosts_drops_an_origin_even_when_the_credentials_fail")]
     #[tokio::test]
     async fn a_reload_re_reads_the_declaration(
         minted: bool,
         still_covered: bool,
+        unresolvable_key: bool,
         expected: Option<&str>,
     ) {
         const SLUG: &str = "redeclare-plugin";
+        const ENV_VAR: &str = "MAKI_TEST_REDECLARE_PLUGIN_KEY";
+        const NO_HEADER_KEY: &str = "sk-\u{1}";
         let declaration = |covers_the_lease: bool| {
             let mut reg = registration(SLUG);
             if covers_the_lease {
@@ -3564,7 +3600,12 @@ mod tests {
             );
         }
 
-        register_loaded(declaration(still_covered)).unwrap();
+        let mut reload = declaration(still_covered);
+        if unresolvable_key {
+            unsafe { std::env::set_var(ENV_VAR, NO_HEADER_KEY) };
+            reload.decl.api_key_env = Some(ENV_VAR.to_string());
+        }
+        register_loaded(reload).unwrap();
 
         assert_eq!(base_url(SLUG).as_deref(), expected);
     }

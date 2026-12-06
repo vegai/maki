@@ -11,8 +11,7 @@ use serde::Deserialize;
 use toml_edit::DocumentMut;
 
 const MCP_CONFIG_FILE: &str = "mcp.toml";
-const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const MAX_TIMEOUT_MS: u64 = 300_000;
+pub(super) const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const SECRET_NEEDS_CLIENT_ID: &str = "oauth.client_secret needs client_id";
 const HTTPS_CALLBACK_NEEDS_PORT: &str = "oauth.callback_scheme \"https\" needs callback_port to match the redirect URI registered with the provider";
 
@@ -146,6 +145,9 @@ pub struct RawServerConfig {
     pub enabled: bool,
     #[serde(default = "default_timeout")]
     pub timeout: u64,
+    /// Falls back to `timeout`, which bounded startup before this field existed.
+    #[serde(default)]
+    pub startup_timeout: Option<u64>,
     #[serde(default)]
     pub always_load: bool,
     #[serde(flatten)]
@@ -158,6 +160,7 @@ impl RawServerConfig {
         Self {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
+            startup_timeout: None,
             always_load: false,
             transport,
         }
@@ -194,6 +197,9 @@ pub struct RawHttpFields {
 pub struct ServerConfig {
     pub name: String,
     pub timeout: Duration,
+    /// Bounds the connect handshake and the tool and prompt listing, so a hung
+    /// server fails startup without waiting out a request timeout.
+    pub startup_timeout: Duration,
     /// Skip deferral: every tool from this server enters the context upfront
     /// instead of being discoverable through `tool_search`.
     pub always_load: bool,
@@ -331,9 +337,15 @@ pub fn parse_server(
             "server name '{name}' conflicts with built-in tool"
         )));
     }
-    if server.timeout == 0 || server.timeout > MAX_TIMEOUT_MS {
+    if server.timeout == 0 {
         return Err(McpError::Config(format!(
-            "server '{name}' timeout must be 1..={MAX_TIMEOUT_MS}"
+            "server '{name}' timeout must be > 0"
+        )));
+    }
+    let startup_timeout = server.startup_timeout.unwrap_or(server.timeout);
+    if startup_timeout == 0 {
+        return Err(McpError::Config(format!(
+            "server '{name}' startup_timeout must be > 0"
         )));
     }
     let transport = match server.transport {
@@ -389,6 +401,7 @@ pub fn parse_server(
     Ok(ServerConfig {
         name,
         timeout: Duration::from_millis(server.timeout),
+        startup_timeout: Duration::from_millis(startup_timeout),
         always_load: server.always_load,
         transport,
     })
@@ -474,9 +487,8 @@ pub fn persist_enabled(
         fs::create_dir_all(parent)
             .map_err(|e| McpError::Config(format!("cannot create dir: {e}")))?;
     }
-    fs::write(config_path, doc.to_string())
-        .map_err(|e| McpError::Config(format!("cannot write {}: {e}", config_path.display())))?;
-    Ok(())
+    maki_storage::atomic_write(config_path, doc.to_string().as_bytes())
+        .map_err(|e| McpError::Config(format!("cannot write {}: {e}", config_path.display())))
 }
 
 fn read_config(path: &Path) -> Result<Option<McpConfig>, McpConfigError> {
@@ -528,6 +540,7 @@ mod tests {
         RawServerConfig {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
+            startup_timeout: None,
             always_load: false,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: cmd.iter().map(|s| s.to_string()).collect(),
@@ -544,6 +557,7 @@ mod tests {
         RawServerConfig {
             enabled: true,
             timeout: DEFAULT_TIMEOUT_MS,
+            startup_timeout: None,
             always_load: false,
             transport: RawTransport::Http(RawHttpFields {
                 url: url.to_string(),
@@ -625,12 +639,28 @@ environment = { GITHUB_TOKEN = "${MAKI_TEST_MCP_ENV_84421}" }
     }
 
     #[test_case(0               ; "zero")]
-    #[test_case(MAX_TIMEOUT_MS + 1 ; "over_max")]
     fn invalid_timeout_rejected(timeout: u64) {
         let mut cfg = stdio_raw(&["echo"]);
         cfg.timeout = timeout;
         let err = parse("srv", cfg).unwrap_err();
         assert!(err.to_string().contains("timeout"));
+    }
+
+    #[test_case(0 ; "zero")]
+    fn invalid_startup_timeout_rejected(startup_timeout: u64) {
+        let mut cfg = stdio_raw(&["echo"]);
+        cfg.startup_timeout = Some(startup_timeout);
+        let err = parse("srv", cfg).unwrap_err();
+        assert!(err.to_string().contains("startup_timeout"));
+    }
+
+    #[test_case("timeout = 120000", 120_000 ; "unset_follows_timeout")]
+    #[test_case("timeout = 120000\nstartup_timeout = 7000", 7_000 ; "explicit_wins")]
+    fn startup_timeout_resolution(fields: &str, expected_ms: u64) {
+        let config: McpConfig =
+            toml::from_str(&format!("[mcp.srv]\ncommand = [\"x\"]\n{fields}")).unwrap();
+        let parsed = parse("srv", config.mcp["srv"].clone()).unwrap();
+        assert_eq!(parsed.startup_timeout, Duration::from_millis(expected_ms));
     }
 
     #[test]

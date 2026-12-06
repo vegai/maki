@@ -12,10 +12,8 @@ use tracing::{debug, warn};
 
 use crate::model::Model;
 use crate::providers::copilot::copilot_usd;
-use crate::providers::openai_compat::{
-    StreamedText, assistant_response, parse_tool_input, tool_parameters,
-};
-use crate::providers::{ResolvedAuth, SseBody, ok_sse, sse_error_status};
+use crate::providers::openai_compat::{StreamedText, assistant_response, tool_parameters};
+use crate::providers::{ResolvedAuth, SseBody, ok_sse, parse_tool_input, sse_error_status};
 use crate::types::EffortDialect;
 use crate::{
     AgentError, ContentBlock, Message, ProviderEvent, Role, StopReason, StreamResponse,
@@ -25,23 +23,59 @@ use crate::{
 const RESPONSES_PATH: &str = "/responses";
 const FAILED_RESPONSE_STATUS: u16 = 500;
 
+pub(crate) enum SystemChannel {
+    Instructions,
+    DeveloperMessage,
+}
+
+/// GPT-6.2 and later append top-level `instructions` after `input` and bill
+/// them at the uncached rate on every request, so a stable system prompt
+/// belongs in a leading `developer` message instead, where the prefix cache
+/// picks it up from the second step on (see the "Using GPT-6.2" guide and
+/// opencode PR anomalyco/opencode#64542 for the measurements).
 pub(crate) fn build_body(
     model: &Model,
     messages: &[Message],
     system: &str,
     tools: &Value,
     replay_reasoning: bool,
+    system_channel: SystemChannel,
 ) -> Value {
-    let input = convert_input(messages, replay_reasoning);
+    let mut input = convert_input(messages, replay_reasoning);
+    if matches!(system_channel, SystemChannel::DeveloperMessage)
+        && !system.is_empty()
+        && let Value::Array(items) = &mut input
+    {
+        items.insert(
+            0,
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": system}]
+            }),
+        );
+    }
     let wire_tools = convert_tools(tools);
 
-    let mut body = json!({
-        "model": model.id,
-        "instructions": system,
-        "input": input,
-        "stream": true,
-        "store": false,
-    });
+    // agent-client-protocol-schema turns on serde_json's preserve_order in the
+    // maki binary, so the instructions arm repeats the fields to serialize
+    // exactly like the pre-channel wire: xAI, compat and local backends keep
+    // receiving byte-identical bodies.
+    let mut body = match system_channel {
+        SystemChannel::Instructions => json!({
+            "model": model.id,
+            "instructions": system,
+            "input": input,
+            "stream": true,
+            "store": false,
+        }),
+        SystemChannel::DeveloperMessage => json!({
+            "model": model.id,
+            "input": input,
+            "stream": true,
+            "store": false,
+        }),
+    };
     if wire_tools.as_array().is_some_and(|a| !a.is_empty()) {
         body["tools"] = wire_tools;
     }
@@ -514,8 +548,11 @@ pub(crate) async fn parse_sse(
     let mut content_blocks = streamed.into_blocks();
 
     for acc in tool_accumulators {
-        let input = parse_tool_input(&acc.name, &acc.arguments);
-        content_blocks.push(ContentBlock::tool_use(acc.call_id, acc.name, input));
+        let block = match parse_tool_input(&acc.name, &acc.arguments) {
+            Ok(input) => ContentBlock::tool_use(acc.call_id, acc.name, input),
+            Err(error) => ContentBlock::invalid_tool_use(acc.call_id, acc.name, error),
+        };
+        content_blocks.push(block);
     }
 
     Ok(assistant_response(content_blocks, usage, stop_reason))
@@ -548,6 +585,7 @@ mod tests {
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
 
+    use crate::providers::wire_fixture::{SYSTEM, tool_load_turn, tools};
     use crate::test_support::{sse_body, sse_event};
 
     const OVERLOAD_MESSAGE: &str = "Our servers are currently overloaded. Please try again later.";
@@ -585,8 +623,60 @@ mod tests {
         );
         assert_eq!(
             converted[0]["parameters"],
-            json!({"type": "object", "properties": {}})
+            json!({"type": "object", "properties": {}, "additionalProperties": true})
         );
+    }
+
+    #[test_case(SystemChannel::DeveloperMessage, SYSTEM_PROMPT, None, "developer", SYSTEM_PROMPT, 2 ; "developer_message_leads_the_input")]
+    #[test_case(SystemChannel::Instructions, SYSTEM_PROMPT, Some(SYSTEM_PROMPT), "user", USER_PROMPT, 1 ; "instructions_wire_keeps_system_out_of_input")]
+    #[test_case(SystemChannel::DeveloperMessage, "", None, "user", USER_PROMPT, 1 ; "empty_system_skips_the_developer_message")]
+    fn build_body_routes_the_system_prompt_by_channel(
+        channel: SystemChannel,
+        system: &str,
+        expected_instructions: Option<&str>,
+        expected_first_role: &str,
+        expected_first_text: &str,
+        expected_input_len: usize,
+    ) {
+        let model = Model::from_spec(GPT_SPEC).unwrap();
+        let messages = vec![Message::user(USER_PROMPT.to_string())];
+        let body = build_body(&model, &messages, system, &json!([]), false, channel);
+
+        assert_eq!(
+            body["input"][0],
+            json!({
+                "type": "message",
+                "role": expected_first_role,
+                "content": [{"type": "input_text", "text": expected_first_text}]
+            })
+        );
+        assert_eq!(
+            body.get("instructions").and_then(Value::as_str),
+            expected_instructions
+        );
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), expected_input_len);
+        assert_eq!(
+            input.last().unwrap()["content"][0]["text"],
+            json!(USER_PROMPT)
+        );
+    }
+
+    /// Keys are sorted, see `request_body_wire_format` in `anthropic/shared.rs`.
+    #[test_case(SystemChannel::DeveloperMessage, "responses_body_developer_message" ; "developer_message")]
+    #[test_case(SystemChannel::Instructions, "responses_body_instructions" ; "instructions")]
+    fn request_body_wire_format(channel: SystemChannel, snapshot: &str) {
+        let body = build_body(
+            &Model::from_spec(GPT_SPEC).unwrap(),
+            &tool_load_turn(),
+            SYSTEM,
+            &tools(),
+            true,
+            channel,
+        );
+        insta::with_settings!({sort_maps => true}, {
+            insta::assert_json_snapshot!(snapshot, body);
+        });
     }
 
     async fn run_sse(sse: &str) -> (Result<StreamResponse, AgentError>, Vec<ProviderEvent>) {
@@ -597,6 +687,10 @@ mod tests {
 
     const COPILOT_NANO_AIU: u64 = 375_000;
     const COPILOT_USD: f64 = 0.00000375;
+
+    const GPT_SPEC: &str = "openai/gpt-5.5";
+    const SYSTEM_PROMPT: &str = "You are maki, an interactive CLI coding agent.";
+    const USER_PROMPT: &str = "hello";
 
     #[test_case("response.completed", "completed", StopReason::EndTurn, json!({"total_nano_aiu": COPILOT_NANO_AIU}), Some(COPILOT_USD) ; "completed")]
     #[test_case("response.incomplete", "incomplete", StopReason::MaxTokens, json!({"total_nano_aiu": COPILOT_NANO_AIU}), Some(COPILOT_USD) ; "incomplete")]
@@ -971,7 +1065,7 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"o
     }
 
     #[tokio::test]
-    async fn parse_sse_malformed_tool_json_yields_empty_object() {
+    async fn parse_sse_malformed_tool_json_keeps_the_error_for_dispatch() {
         let sse = "\
 event: response.output_item.added\n\
 data: {\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\"}}\n\
@@ -985,10 +1079,15 @@ data: {\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"ou
 
         let (resp, _) = run_sse(sse).await;
         let resp = resp.unwrap();
-        let tools: Vec<_> = resp.message.tool_uses().collect();
+        let tools: Vec<_> = resp.message.tool_uses_with_input_errors().collect();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].1, "bash");
         assert_eq!(*tools[0].2, Value::Object(Default::default()));
+        assert!(
+            tools[0].3.is_some_and(|e| e.contains("line 1")),
+            "input error: {:?}",
+            tools[0].3
+        );
     }
 
     // llama.cpp's /v1/responses endpoint omits output_index in SSE events

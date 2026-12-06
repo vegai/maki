@@ -382,7 +382,7 @@ print(maki.json.encode(copy)) -- {"files":[],"mode":"strict"}
 maki.NIL
 ```
 
-`maki.NIL` is a value that stands for JSON null, like `vim.NIL`. `maki.json.decode` returns it for every null unless `luanil` says otherwise. Every conversion to JSON turns it back into null. So a decode, change, encode pass loses no key. It is truthy and not equal to nil, so test `x == maki.NIL` for null. Tool handler arguments and event payloads use nil for null instead, never `maki.NIL`.
+`maki.NIL` is a value that stands for JSON null, like `vim.NIL`. `maki.json.decode` returns it for every null unless `luanil` says otherwise. Every conversion to JSON turns it back into null. So a decode, change, encode pass loses no key. It is truthy and not equal to nil, so test `x == maki.NIL` for null. Tool handler arguments and event payloads use nil instead. The one exception is `data.message` of `TurnComplete`, which has the shape `maki.session.messages` returns.
 
 **Example:**
 
@@ -481,12 +481,22 @@ Invalid UTF-8 in the returned text becomes U+FFFD.
 "full" when code such as `code_execution` made the call. Apply output limits
 only in compact mode.
 
+`ctx:context_usage()` returns `{ size, window }`: the tokens the calling agent's
+context holds and that agent's own window, snapshotted when its run built
+the call's context. A subagent sees its own numbers, never the parent
+session's. `(nil, err)` outside a handler ctx, as in `start` and restore.
+
 **Parameters:**
 
 - `{spec}` (`table`) Tool specification:
   - `name` (`string`) Required. ASCII identifier, up to 64 chars ([a-zA-Z_][a-zA-Z0-9_]*).
   - `description` (`string`) Required. Non-empty description shown to the model.
   - `schema` (`table`) Required. JSON Schema object describing the tool's input parameters.
+    A property can also carry keys the model never sees:
+    - `alias` (`string|string[]`) Other names the model may send for this property, with the real name winning when both arrive.
+    - `hint` (`string`) Appended to the error when this required property is missing or its enum value does not match.
+    - `value_alias` (`table`) Enum values the model may send in place of a variant, e.g. `{ done = "completed" }`. Each target must be a variant.
+    - `accept_single` (`boolean`) When this required array of objects is missing, accept its item's fields sent at the parent level and wrap them into a one-item array.
   - `handler` (`function`) Required. Called with `(input, ctx)` when the tool is invoked.
     Must return a string or a table with any of these fields:
     - `llm_output` (`string`) Result text for the model or the calling code.
@@ -901,7 +911,7 @@ Built-in events fired by the host: `"TurnStart"`, `"TurnEnd"`,
 `"AutoCompacting"`, `"CompactionDone"`, `"PlanReady"`, `"SessionReset"`, `"SessionEnd"`,
 `"SessionFocusChanged"`, `"SessionStatusChanged"`, `"SessionTitleChanged"`,
 `"SessionCwdChanged"`, `"TaskStatusChanged"`, `"TaskStopped"`, `"TaskFocusChanged"`, `"ModelChanged"`, `"InputChanged"`,
-`"ModeChanged"` and `"FileIndexReady"`. Plugins can also fire their own
+`"ModeChanged"`, `"FileIndexReady"`, `"JobStart"` and `"JobExit"`. Plugins can also fire their own
 events with `exec_autocmds`.
 
 Every host event carries `data.session_id` except `"FileIndexReady"`,
@@ -917,30 +927,41 @@ name the session now running or focused. What each event adds:
   that never ran, like a cancelled one, has neither.
 - `"TurnStart"`: `data.text`, the message that started the turn.
 - `"TurnEnd"`: `data.reason` (`"finished"`, `"max_tokens"`,
-  `"max_turns"`, `"cancelled"`, or `"dropped"` when an
+  `"max_turns"`, `"max_budget"`, `"cancelled"`, or `"dropped"` when an
   `agent.user_message` layer refused the message), `data.usage` (four
   token fields, cache included), `data.cost`, `data.list_cost`, `data.context_size`,
   `data.context_window`, and `data.num_turns` (model round-trips the
   turn took). `list_cost` is the un-subsidised list price and `cost` is
   the real bill, so a budget plugin charges against whichever one it
   wants.
-- `"TurnComplete"`: `data.context_size` and `data.context_window` after
-  each model response, before its tool calls run. Use it to act mid-turn,
-  before `"AutoCompacting"`. `data.context_size` is absent when unknown.
-  A subagent's response carries its own sizes plus `data.id`, its task id.
-  To watch only the main context, skip events that have an `id`.
+- `"TurnComplete"`: `data.message` and `data.context_window`, plus
+  `data.context_size` when the host knows it. Fires after each model
+  response, before its tool calls run. `data.message` is that response,
+  shaped like a [`maki.session.messages`](#maki-session-messages) entry.
+  A subagent's response fires it too, with the subagent's own message
+  and sizes and `data.id`, its task id. Pass that id as `task` to
+  `maki.session.notify` or `maki.session.request_compact`. Skip events
+  with an `id` to watch only the main context. A compaction's summary
+  request fires it as well, with the summary as `data.message`. Nothing
+  marks it as a summary, and it fires even when the summary comes back
+  empty and no `"CompactionDone"` follows. For cost, read `"TurnEnd"`.
 - `"AutoCompacting"`: `data.context_size` and `data.context_window` at
   trigger time.
 - `"CompactionDone"`: `data.context_size_before`,
   `data.context_size_after`, `data.context_window`, and `data.summary`,
   the text that replaced the history.
-- `"PlanReady"`: `data.path`, the absolute path of the plan file the
-  agent just wrote. Fires once per draft. Plan state is per session, so
-  pass `data.session_id` to `maki.plan.read`.
+- `"PlanReady"`: `data.path`, the absolute path of the plan file shown
+  for review. Fires each time a changed plan is shown, see
+  `maki.plan.read`. Plan state is per session, so pass `data.session_id`
+  to `maki.plan.read`.
 - `"SessionFocusChanged"`: `data.previous_session_id`, absent on the
   first focus at startup.
 - `"SessionStatusChanged"`: `data.status` (`"working"`, `"needs_input"`,
-  or `"idle"`), `data.title`, and `data.focused` (boolean). A session
+  or `"idle"`), `data.title` and `data.focused` (boolean). A
+  `"needs_input"` session also has `data.attention`, as in
+  `maki.session.live()`. It fires when `status` or `attention` changes.
+  So a permission prompt for another tool fires again with the same
+  `"needs_input"`, and a prompt that reads the same does not. A session
   stays `"working"` while a background task it waits on still runs.
 - `"SessionTitleChanged"`: `data.title` and `data.focused` (boolean),
   when the title changes (rename or auto-generation).
@@ -965,6 +986,12 @@ name the session now running or focused. What each event adds:
 - `"ModelChanged"`: `data.model` in the shape `maki.model.get` returns,
   plus `data.previous_spec`. Picking the model already in use stays
   quiet, and so does startup.
+- `"JobStart"`, `"JobExit"`: session-owned jobs (`scope = { session =
+  ... }`) only. Both carry `data.id`, `data.plugin` and `data.shared`,
+  true only for jobs other plugins may list. `"JobStart"` adds
+  `data.name` and `data.command`; `"JobExit"` adds `data.exit_code` and
+  fires when a job ends on its own as well as when it is killed.
+  A killed job exits with `-1`, and an unnamed job has no `data.name`.
 - `"InputChanged"`: `data.text`, `data.cursor`, `data.anchor`,
   `data.version` and `data.session_id`, as
   [`maki.ui.input`](#maki-ui-input) reports them. `data.cursor_only` is
@@ -996,13 +1023,14 @@ name the session now running or focused. What each event adds:
 Conversation content needs the `session_read` permission. Without it a
 host event still arrives, carrying only its metadata fields:
 `"TurnStart"` without `data.text`, `"ToolDone"` without `data.input`,
-`"CompactionDone"` without `data.summary`, and `"InputChanged"` without
-`data.text`. Maki warns once per plugin and event, naming what was left
-out. Events a plugin fires under its own names arrive as fired.
+`"TurnComplete"` without `data.message`, `"CompactionDone"` without
+`data.summary`, and `"InputChanged"` without `data.text`. Maki warns once
+per plugin and event, naming what was left out. Events a plugin fires
+under its own names arrive as fired.
 
 A subagent's run fires only `"TurnComplete"`, never tool or other turn
-events. `"TurnEnd"` fires once per turn of the main session. A manual `/compact` fires no `"TurnEnd"`, only the
-`"TurnComplete"` of its summary request.
+events. `"TurnEnd"` fires once per turn of the main session. A manual
+`/compact` fires no `"TurnEnd"`.
 
 Drivers are not all caught up. `"TurnStart"` and `"PlanReady"` come from
 `maki-ui` only. `maki-acp` runs the agent on its own loop and does not
@@ -1012,9 +1040,10 @@ events. Everything else fires under `maki -p` and sdk mode as well.
 `"SessionEnd"` is the teardown signal: it fires first so handlers can
 still inspect or stop the session's jobs, then session-owned jobs are
 reaped. `data.reason` names the path it came from: `"reset"` (TUI
-`/new`), `"load"`, `"delete"` (tab closed), `"shutdown"`, `"reload"`
-(`/reload` is rebuilding the plugin host, and the session carries on in
-the new one), `"replaced"` (an ACP client took the session's place), or
+`/new`), `"load"` (the tab opened another session), `"delete"` (tab
+closed, or ACP `session/close`), `"shutdown"`, `"reload"` (`/reload` is
+rebuilding the plugin host, and the session carries on in the new one),
+`"replaced"` (an ACP client loaded the open session again), or
 `"completed"` (a headless run finished).
 
 On `"shutdown"`, `"reload"`, `"replaced"`, and `"completed"` the host is
@@ -1261,8 +1290,10 @@ the [Hooks price table](/docs/hooks/#rules).
 
 The agent loop fires `agent.user_message`, `agent.stop`,
 `agent.compact.before`, and `agent.compact.prepare`, with the same
-contract. Wrapping one costs every permission. See
-[Hooks](/docs/hooks/).
+contract. Wrapping one needs `session_read`, because each slot hands the
+layer text the user or the model wrote. It also needs `agent` and
+`session_write`, what sending a prompt needs, because the layer steers the
+agent. See [Hooks](/docs/hooks/).
 
 `permission.prompt` fires where the permission prompt would show, with
 the prompt as its default. A layer takes `function(prev, req, ctx)` and
@@ -1386,9 +1417,12 @@ maki.plan.read({opts?})
 Read the current plan state. Returns `{ mode, path, content, ready }`:
 - `mode` is `"plan"` or `"build"`.
 - `path` is the absolute plan path once the session has one, else `nil`.
-- `ready` is `true` once the agent has written the plan file.
+- `ready` is `true` once the user has been shown the plan for review. That
+  happens when the agent is done and the plan changed since it was last
+  shown, or on `<C-t>`. It stays `true` while later turns refine the plan.
 - `content` is the file contents, `nil` when the plan is not ready or the
-  read failed.
+  read failed. While a turn runs it may be half edited. Implementing uses
+  the file as it is at that moment, and shows it again first if it changed.
 
 Requires the `session_read` [plugin permission](#plugin-permissions).
 
@@ -1894,7 +1928,7 @@ idle, so a session you only drop can stay open for the rest of the run.
 ### `Session:prompt()` {#Session-prompt}
 
 ```lua
-Session:prompt({message})
+Session:prompt({message}, {opts?})
 ```
 
 Send a message to the subagent and wait for its full response. The agent
@@ -1911,9 +1945,22 @@ keeps the prompt waiting. When the call finishes, the subagent gets its
 result and runs another turn, and `text` is that last turn's. Closing the
 session, or the end of the task that opened it, stops such calls.
 
+With `view`, the host paints a live card of the run into that buffer: a
+status line, the latest calls and how they ended, and the last line the
+subagent wrote. Show it on the call's row with `ctx:live_buf()`. Make the
+buffer with `maki.ui.buf({ scratch = true })`, so it does not take the
+call's row before the card has anything to show. Handing the same buffer
+to the next prompt keeps the counts going. A run that ends well empties the
+buffer, so the call's reply can take the row. One that fails or is
+cancelled leaves its last frame there.
+
 **Parameters:**
 
 - `{message}` (`string`) User message to send.
+- `{opts?}` (`table?`) Optional fields:
+  - `view` (`Buf?`) buffer from `maki.ui.buf` to paint the live card into.
+  - `lines` (`integer?`) lines under the status line, shared by the calls and
+    the streamed text. 1 to 12. Default: 4.
 
 **Returns:** (`table?`, `string?`) Result table on success, or `(nil, err)` on
 failure. A run cut short after streaming some text hands you both: the
@@ -2620,10 +2667,18 @@ Requires the `run` [plugin permission](#plugin-permissions).
   - `stdout` (`string|false?`) append stdout to this path, or `false` to
     discard it.
   - `stderr` (`string|false?`) same for stderr; both may name one path.
+  - `stdin` (`string?`) `"pipe"` to write to the job with `chansend`.
+    Defaults to `"null"`, no input. Neovim defaults to `"pipe"`, but a
+    job that reads an open pipe with no data hangs.
   - `scope` (`string|table?`) job lifetime. `"task"` (default) ends the job
     with the current call. `"plugin"` keeps it alive until the plugin
     unloads or reloads. `{ session = "<id>" }` keeps it alive until that
     session ends, and survives plugin reload.
+  - `shared` (`boolean?`) session jobs only: let other plugins list and stop
+    this job. Defaults to false, which keeps the job private to the
+    plugin that started it. `JobStart` fires for every session job, shared
+    or not; its `data.shared` tells listeners which ones are visible to
+    other plugins.
   - `tail` (`integer?`) trailing lines per stream kept for `jobinfo` and
     `jobwait` (default 20, 0 disables, max 1024).
   - `max_line_bytes` (`integer?`) longest line delivered, in bytes. A longer
@@ -2653,22 +2708,27 @@ end
 ### `maki.fn.jobstop()` {#maki-fn-jobstop}
 
 ```lua
-maki.fn.jobstop({job_id})
+maki.fn.jobstop({job_id}, {session?})
 ```
 
 Kill a running job immediately (SIGKILL on Unix). Safe to call on
-jobs that already exited or on unknown ids.
+jobs that already exited or on unknown ids. To stop a session job another
+plugin started with `shared = true`, name the job's session as well; the
+call does nothing for any other session. Jobs this plugin started need no
+session, which is how a job picker stops only the jobs it lists.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{session?}` (`string?`) Session the job must belong to when another plugin started it.
 
 **Example:**
 
 ```lua
 maki.fn.jobstop(id)
+maki.fn.jobstop(row.id, session)
 ```
 
 ---
@@ -2774,8 +2834,11 @@ maki.fn.joblist({session?})
 
 List jobs this plugin can see, including exited session-owned jobs (so an
 id started before a reload stays findable). Rows identify the job; call
-`jobinfo` for tails. Pass a session id to list only that session's jobs.
-Plugin and task jobs carry no session, so a filter never matches them.
+`jobinfo` for tails. Pass a session id to list only that session's jobs:
+its shared jobs from other plugins come with it, while their private ones
+stay out. Plugin and task jobs carry no session, so a filter never matches
+them. Exited jobs stay in the list too, so filter on `status` when only
+the running ones matter.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -2862,6 +2925,73 @@ local id = maki.fn.jobfind("log-tail")
 if not id then
   id = maki.fn.jobstart("tail -F /tmp/log", { name = "log-tail", scope = "plugin" })
 end
+```
+
+---
+
+### `maki.fn.chansend()` {#maki-fn-chansend}
+
+```lua
+maki.fn.chansend({job_id}, {data})
+```
+
+Write {data} to job {job_id}'s stdin. Start the job with `stdin = "pipe"`.
+Unlike `vim.fn.chansend`, an error returns nil and a message instead of 0.
+List items use newline separators. A newline inside an item becomes NUL.
+The final item has no newline suffix.
+
+Each call is written whole, so two calls never mix. Data the job has not
+read yet waits in a queue, and once about 16 MiB waits, `chansend` waits
+for the job to read. `chanclose`, `jobstop`, or a job that closes its
+stdin or exits ends a waiting call with an error.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{data}` (`string|integer|table`) Text to write, a number, or a list of
+  strings and numbers.
+
+**Returns:** (`integer?`, `string?`) Bytes accepted, or nil and an error.
+
+**Example:**
+
+```lua
+local id = maki.fn.jobstart({ "cat" }, { stdin = "pipe" })
+maki.fn.chansend(id, "hello\n")
+maki.fn.chanclose(id, "stdin")
+maki.fn.jobwait(id)
+```
+
+---
+
+### `maki.fn.chanclose()` {#maki-fn-chanclose}
+
+```lua
+maki.fn.chanclose({job_id}, {stream})
+```
+
+Close job {job_id}'s stdin, so the job reads end of file once it has read
+what `chansend` queued. Like `vim.fn.chanclose`, but only for the
+`"stdin"` stream: without a stream, Neovim closes every stream, while this
+closes stdin. The {stream} argument is kept, so a call written for Neovim
+works unchanged. A later `chansend` answers the no-pipe error.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{stream}` (`string?`) `"stdin"`, which is also the default. Any other
+  stream throws.
+
+**Returns:** (`integer?`, `string?`) `1`, as Neovim returns, or nil and an error.
+
+**Example:**
+
+```lua
+maki.fn.chanclose(id, "stdin")
 ```
 
 ---
@@ -3067,9 +3197,9 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative file path. `~/` is expanded to the home directory.
-- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `count = false` stops reading after the page and leaves `total` nil.
+- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1). `limit` is the max number of lines, `0` or omitted reads to the end. `max_line_bytes` cuts longer lines (at most 64 MiB) at a UTF-8 boundary and appends `...`, omitted or `0` keeps lines whole. `cut` lists every line it cut as `{ line, bytes }`: its number in the file and its full length. `count = false` stops reading after the page and leaves `total` nil.
 
-**Returns:** (`table?`, `string?`) `{ lines = string[], total = integer? }`, or nil plus an error message.
+**Returns:** (`table?`, `string?`) `{ lines = string[], cut = table[], total = integer? }`, or nil plus an error message.
 
 **Example:**
 
@@ -3332,7 +3462,8 @@ List the contents of the directory at {path}.
 Each entry is a two-element array `{name, type}` where type is one of
 `"file"`, `"directory"`, `"link"`, or `"unknown"`. Follows symlinks.
 `name` is relative to {path}, so nested entries (`depth` > 1) keep their
-directory, as in `"tests/lib.rs"`.
+directory, as in `"tests/lib.rs"`. A nested directory that cannot be read
+is listed without its contents; an unreadable {path} is an error.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
@@ -3565,21 +3696,22 @@ Search file contents for a regex {pattern}. Returns structured matches
 grouped by file, similar to ripgrep output.
 
 Each result entry has a `path` and a list of `groups`. Each group contains
-`lines`, where every line has `line_nr`, `text`, and `is_match`.
+`lines`, where every line has `line_nr`, `text`, and `is_match`. A line
+`max_line_bytes` cut also has `cut = true`, and its `text` ends in `...`.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{pattern}` (`string`) Regular expression to search for.
-- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`). `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited).
+- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches. `context_before` / `context_after` (integer): context lines around matches. `limit` (integer): max match groups. `max_line_bytes` (integer): truncate lines longer than this (0 means unlimited).
 
-**Returns:** (`table?`, `string?`) Array of `{path, groups}` tables, or nil plus an error message.
+**Returns:** (`table?`, `string?`, `table?`) Array of `{path, groups}` tables, or nil plus an error message. When `limit` cut results, a third value `{ groups, files }` counts the match groups left out and the files they came from.
 
 **Example:**
 
 ```lua
-local hits, err = maki.fs.grep("TODO", { path = "src", include = "*.rs", limit = 5 })
+local hits, err, omitted = maki.fs.grep("TODO", { path = "src", include = "*.rs", limit = 5 })
 if err then return end
 for _, file in ipairs(hits) do
   for _, g in ipairs(file.groups) do
@@ -3588,6 +3720,35 @@ for _, file in ipairs(hits) do
     end
   end
 end
+if omitted then print(omitted.groups .. " more not shown") end
+```
+
+---
+
+### `maki.fs.grep_count()` {#maki-fs-grep_count}
+
+```lua
+maki.fs.grep_count({pattern}, {opts?})
+```
+
+Count the lines matching a regex {pattern} in each file, without
+returning the lines.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{pattern}` (`string`) Regular expression to search for.
+- `{opts?}` (`table?`) `path` (string): search root. `include` (string): file glob filter (e.g. `"*.rs"`, or `"!**/tests/**"` to leave files out). `exclude` (string): regex, a match is left out when its line matches.
+
+**Returns:** (`table?`, `string?`) Array of `{path, matches}` tables for the files with a match, newest first, or nil plus an error message.
+
+**Example:**
+
+```lua
+local counts, err = maki.fs.grep_count("TODO", { path = "src" })
+if err then return end
+for _, file in ipairs(counts) do print(file.path .. ": " .. file.matches) end
 ```
 
 ---
@@ -4111,11 +4272,15 @@ Each key runs one handler: the first match in this list, for the
 current mode.
 
 1. `<C-c>` and `<C-z>`, which no binding can take. `<C-z>` suspends
-   here, and `<C-c>` still goes to step 2 first.
-2. Maki's modals and prompts, then the focused window, then Maki's
-   pickers. They take every key, except the plan form and the `/`
-   command list, which pass on the keys they do not use. The focused
-   window runs its buffer's bindings, then its `win:recv`.
+   here, and `<C-c>` still goes to step 2 first. An open permission
+   prompt takes `<C-c>` even under the focused floating window, so it
+   can always be denied.
+2. Maki's alerts, then the focused floating window, then Maki's
+   prompts and modals, then the focused split, then Maki's pickers.
+   They take every key, except the plan form and the `/` command list,
+   which pass on the keys they do not use. The focused window runs its
+   buffer's bindings, then its `win:recv`. A hidden focused window, or
+   one sized to nothing, takes no keys here.
 3. Windows on screen, front first: each one's buffer bindings, then
    the keys it claimed with the `keys` option of `maki.ui.open_win`.
 4. `<Esc>` while the agent runs, in either mode. Maki takes it, and a
@@ -4173,11 +4338,6 @@ Terminals report some keys differently, so maki picks one form:
 Key strings in a plugin and every module it `require`s are checked at
 load. Each invalid one is logged with its file and line, and the status
 bar shows a summary, so a typo shows up at startup.
-
-Upgrading from older versions: `win:recv` used to deliver `"enter"`,
-`"esc"`, `"ctrl+n"` and `"shift+tab"`. These now arrive as `<CR>`,
-`<Esc>`, `<C-n>` and `<S-Tab>`, and the load check flags the old
-spellings.
 
 ---
 
@@ -4583,19 +4743,31 @@ maki.model.info({spec})
 ```
 
 Resolve a model spec to everything maki knows about it: identity, tier,
-context window, and the price table the session would be billed by --
+limits, capabilities, and the price table the session would be billed by --
 including rates resolved from provider config or the bundled catalog
 (e.g. subsidised custom providers), which the provider's own /v1/models
-endpoint may never report. Purely local -- no UI round-trip, no network
--- so it also works from slash commands and headless embeddings.
+endpoint may never report. The provider's own adjustments apply, as they do
+for a session. Purely local -- no UI round-trip, no network -- so it also
+works from slash commands and headless embeddings.
 
 **Parameters:**
 
 - `{spec}` (`string`) `"provider/id"`, as listed by `available()`.
 
 **Returns:** (`table|nil`, `string|nil`) `{spec, id, provider, provider_display,
-  tier, subsidised_by?, context_window, max_output_tokens?, free?,
-  pricing?}`, or nil and an error.
+  tier, family, subsidised_by?, context_window, max_output_tokens?, free?,
+  supports_thinking, supports_vision, pricing?, sources}`, or nil and an
+  error.
+
+  `family` is `"generic"`, `"claude"`, `"gpt"`, `"gemini"`, `"glm"` or
+  `"synthetic"`.
+
+  `sources` names what decided each fact, as
+  `{context_window, max_output_tokens, pricing, thinking, vision}`. Each is
+  `"config"` (`providers.toml`), `"discovery"` (the provider's live model
+  list), `"table"` (a curated or plugin model row), `"like"` (the row a
+  `like` names), `"catalog"` (models.dev) or `"default"` (nothing described
+  the model, so a provider or family default applies).
 
   `free` has three states: `true` when the model is known to cost nothing,
   `false` when it is metered, and nil when no source ever quoted a rate.
@@ -5180,6 +5352,45 @@ select; it now answers from the same list.
 
 ---
 
+### `maki.provider.usage()` {#maki-provider-usage}
+
+```lua
+maki.provider.usage({slug})
+```
+
+The provider's own usage limits, the data behind `/usage`. A limit carries
+a provider label, a used percentage, its reset time in epoch milliseconds
+and a free-form detail. `plan` and `by_model_today` come back when the
+provider reports them.
+
+With a UI attached the answer comes from a live session using that slug,
+the instance `/usage` reads, so a key rotated after a 429 is the one
+reported. Headless drivers build a fresh provider from the slug instead,
+which starts at the first key.
+
+A provider with no usage endpoint answers nil and an error, as does a
+failed fetch. The call fetches live data, so a plugin that polls should
+space its calls out.
+
+**Parameters:**
+
+- `{slug}` (`string`) Provider name, such as `"zai"`.
+
+**Returns:** (`table|nil`, `string|nil`) Usage, or nil and an error string.
+
+**Example:**
+
+```lua
+local usage, err = maki.provider.usage("zai")
+if usage then
+  for _, limit in ipairs(usage.limits or {}) do
+    maki.log.info(limit.label .. " " .. tostring(limit.percentage) .. "%")
+  end
+end
+```
+
+---
+
 ### `maki.provider.http_error()` {#maki-provider-http_error}
 
 ```lua
@@ -5240,6 +5451,9 @@ maki.provider.auth.get({slug})
 
 Read the credentials this plugin stored for one of its providers. Returns
 nil when nothing was stored yet, for example before the first login.
+
+Reading the store yields, so this fails in a callback that cannot yield,
+like a `table.sort` comparator or a metamethod.
 
 **Parameters:**
 
@@ -5344,8 +5558,13 @@ maki.session.live()
 Lists the sessions currently running in this UI. Status is "working",
 "needs_input", or "idle". Background work a turn moved out keeps the
 session "working" until its result is in, with no "idle" in between.
+A "needs_input" session has `attention`, text that says what it waits
+on, like "Permission requested: bash". The wording can change between
+releases, so show it and do not parse it. Other sessions have none.
+`resumable` is true once the session has a transcript `maki -r <id>` can
+open.
 
-**Returns:** (`table|nil`, `string|nil`) Array of `{id, title, status, updated_at, focused}`, or nil and an error.
+**Returns:** (`table|nil`, `string|nil`) Array of `{id, title, status, attention, resumable, updated_at, focused}`, or nil and an error.
 
 **Example:**
 
@@ -5783,8 +6002,8 @@ local state, err = maki.session.prompt("run the tests", { session = id })
 maki.session.notify({text}, {opts?})
 ```
 
-Reports {text} to a live session without creating a user turn. The
-observation waits for the session's next agent run.
+Reports {text} to a live session or one of its subagents without creating
+a user turn. The observation waits for the target's next agent run.
 
 Requires the `session_write` [plugin permission](#plugin-permissions).
 
@@ -5793,6 +6012,8 @@ Requires the `session_write` [plugin permission](#plugin-permissions).
 - `{text}` (`string`) What to report. Must not be blank.
 - `{opts?}` (`table`) Options:
   - `session` (`string`) id of a live session.
+  - `task` (`string?`) send to this live subagent of `session` instead, by
+    the `data.id` that `TurnComplete` reports.
   - `wake` (`boolean`) start a TUI turn when it next becomes idle (default
     false). Needs the `agent` permission.
   - `display` (`string?`) one-line note for the transcript, shown and saved
@@ -5837,6 +6058,44 @@ Requires the `session_settings` [plugin permission](#plugin-permissions).
 ```lua
 maki.session.set_mode("build", { session = opts.session })
 maki.session.prompt("Implement the plan at `" .. opts.path .. "`.", { session = opts.session })
+```
+
+---
+
+### `maki.session.request_compact()` {#maki-session-request_compact}
+
+```lua
+maki.session.request_compact({opts?})
+```
+
+Asks a live session to compact its history, like `/compact`.
+
+Returns once the request is queued. A running agent compacts before its
+next model request. The TUI compacts an idle session right away, and
+other hosts wait for its next run. A second request fails until the
+first is taken. `agent.compact.before` sees it with reason `requested`
+and can still steer or skip it. `"CompactionDone"` reports the result.
+
+Requires the `agent` and `session_write` [plugin permissions](#plugin-permissions).
+
+**Parameters:**
+
+- `{opts?}` (`table`) Options:
+  - `session` (`string`) id of a live session.
+  - `task` (`string?`) compact this live subagent of `session` instead, by
+    the `data.id` that `TurnComplete` reports.
+  - `instructions` (`string?`) guidance for this one summary, like
+    `/compact <text>`.
+
+**Returns:** (`boolean|nil`, `string|nil`) true once queued, or nil and an error.
+
+**Example:**
+
+```lua
+maki.session.request_compact({
+  session = ctx:session_id(),
+  instructions = "keep the failing test names",
+})
 ```
 
 ---
@@ -6153,6 +6412,7 @@ the built-in pickers use.
 
 ```lua
 local md = maki.text.html_to_markdown(html)
+local plain = maki.text.html_to_text(html)
 local text = maki.text.to_utf8(bytes)
 local hits = maki.text.fuzzy_list("mrs", names, { limit = 10 })
 ```
@@ -6162,7 +6422,7 @@ local hits = maki.text.fuzzy_list("mrs", names, { limit = 10 })
 ### `maki.text.html_to_markdown()` {#maki-text-html_to_markdown}
 
 ```lua
-maki.text.html_to_markdown({html})
+maki.text.html_to_markdown({html}, {opts?})
 ```
 
 Convert an HTML string to Markdown.
@@ -6172,6 +6432,8 @@ Invalid UTF-8 becomes U+FFFD.
 **Parameters:**
 
 - `{html}` (`string`) HTML source text.
+- `{opts?}` (`table?`) `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+  - `root_tags` (`string[]`) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
 
 **Returns:** (`string?`, `string?`) Markdown text on success, or nil plus an error message.
 
@@ -6181,6 +6443,37 @@ Invalid UTF-8 becomes U+FFFD.
 local md, err = maki.text.html_to_markdown("<h1>Hello</h1><p>world</p>")
 if err then return end
 print(md) -- "# Hello\n\nworld"
+
+local article = maki.text.html_to_markdown(page, { skip_tags = { "script", "style", "nav" } })
+```
+
+---
+
+### `maki.text.html_to_text()` {#maki-text-html_to_text}
+
+```lua
+maki.text.html_to_text({html}, {opts?})
+```
+
+Convert an HTML string to plain text.
+Entities are decoded and whitespace is collapsed outside `pre`. Inline elements such as
+`b` or `a` leave no trace, and every other element starts a new line.
+Invalid UTF-8 becomes U+FFFD.
+
+**Parameters:**
+
+- `{html}` (`string`) HTML source text.
+- `{opts?}` (`table?`) `skip_tags` (string[]) elements dropped together with their content, like `script` or `nav`.
+  - `root_tags` (`string[]`) convert only the first element with one of these tags, like `main`, and the whole page when it has none.
+
+**Returns:** (`string?`, `string?`) Plain text on success, or nil plus an error message.
+
+**Example:**
+
+```lua
+local text, err = maki.text.html_to_text("<h1>Fish &amp; chips</h1><p>to <b>go</b></p>")
+if err then return end
+print(text) -- "Fish & chips\nto go"
 ```
 
 ---
@@ -7530,14 +7823,6 @@ an unnamed plugin that holds `agent` and `session_write` at most,
 which the status bar calls `a plugin`. So does a rewound or forked
 turn that starts with `/` or `!`, or is `exit`.
 
-Upgrading: `input_edit` needs `input` and `session_read` now, plus
-`agent` and `session_write` to change the text, and the editing
-built-in actions need `input`, `agent` and `session_write`. A binding
-on a key that types text, like `a` or `<Paste>`, needs `session_read`
-in any mode. A `plugin.toml` you wrote yourself grants them unless it
-sets them to `false`. A package needs its author to add them, and you to approve
-the package again.
-
 ### Offsets and versions
 
 Offsets count bytes from 0, and a range leaves out `stop`. So the
@@ -8502,6 +8787,93 @@ maki.keymap.set("i", "<CR>", function(ev)
 end)
 ```
 
+---
+
+### `maki.ui.chat_item()` {#maki-ui-chat_item}
+
+```lua
+maki.ui.chat_item({opts})
+```
+
+Adds or updates a plugin-owned item in the transcript of one chat
+session. Call with `status = "running"` to create it, then with a
+terminal status to close it. A terminal call for an id the transcript has
+not seen creates the item already closed, so no update is lost when the
+running call never reached the transcript.
+
+Every call must pass `id`, `session` and `title`. Ids only need to be
+unique within the plugin, so a plugin need not prefix them with its own
+name. `title` replaces the row's text on every call, including updates;
+`detail` is extra text shown only on a terminal status, and omitting it
+leaves the title as the row text.
+
+The item lands in the transcript of the session `session` names,
+whichever tab that session is in; a session with no tab left drops the
+update quietly. Without a UI there is no transcript, so the call does
+nothing in headless modes.
+
+The item is not a tool call: it outlives the turn that started it, so the
+turn ending and Esc leave it alone. Unlike status segments, items stay in
+the transcript when the plugin unloads, until the chat itself goes away.
+
+**Parameters:**
+
+- `{opts}` (`table`) Options:
+  - `id` (`string`) unique within this plugin, no plugin-name prefix needed.
+  - `session` (`string`) the session whose transcript owns the item, e.g. the `data.session_id` an autocmd hands you or `maki.ui.input` reports.
+  - `title` (`string`) headline on the item's row, required on every call.
+  - `label` (`string`) item kind shown next to the status, e.g. `"monitor"`. Default `"item"`; omitting it on an update resets it to `"item"`.
+  - `status` (`string`) `"running"` (the default), `"done"`, `"failed"`, or `"cancelled"`.
+  - `detail` (`string`) terminal text for `done` / `failed` / `cancelled`, e.g. `"exited (code 0)"`. Omitting it keeps the title.
+
+**Example:**
+
+```lua
+maki.ui.chat_item({ id = id, session = sid, label = "monitor", title = cmd, status = "running" })
+maki.ui.chat_item({ id = id, session = sid, title = cmd, status = "done", detail = "exited (code 0)" })
+```
+
+---
+
+### `maki.ui.status_segment()` {#maki-ui-status_segment}
+
+```lua
+maki.ui.status_segment({opts?})
+```
+
+Adds, updates, or removes one of the plugin's status bar segments, the
+short text spans shown on the right side of the bar in every tab.
+
+Ids only need to be unique within the plugin, so no plugin-name prefix is
+needed. With `session` the segment shows only in that session's tab;
+there it replaces the every-tab segment of the same id, and removing it
+reveals the every-tab one again.
+
+Every set must pass `text`, though an empty string is allowed. Pass
+`remove = true` to drop one id, or `status_segment(nil)` to drop all of
+the plugin's segments. Omitting `style` on a set resets it to
+`"status_dim"` rather than keeping the previous style.
+
+Segments go away when the plugin unloads. Without a UI there is no status
+bar, so the call does nothing in headless modes.
+
+**Parameters:**
+
+- `{opts?}` (`table|nil`) Options:
+  - `id` (`string`) unique within this plugin, no prefix needed.
+  - `text` (`string`) segment text, rendered as `[ text ]`. Required unless `remove` is true; empty is allowed.
+  - `style` (`string`) theme style name. Default `"status_dim"` on every set.
+  - `session` (`string?`) the session whose tab shows the segment. Default: every tab.
+  - `remove` (`boolean?`) drop this id instead of setting it. Default false.
+
+**Example:**
+
+```lua
+maki.ui.status_segment({ id = "jobs", text = "3 running" })
+maki.ui.status_segment({ id = "jobs", remove = true })
+maki.ui.status_segment(nil) -- remove all of this plugin's
+```
+
 
 ## maki.ui.Win {#maki-ui-Win}
 
@@ -8945,8 +9317,8 @@ buf:blit(fb32, 160, 100, { format = "bgra", char = "█" })
 
 System and environment utilities, modelled after `vim.uv`.
 
-Provides access to the working directory, home directory, and environment
-variables. None of these functions throw.
+Provides access to the working directory, home directory, environment
+variables and the wall clock. None of these functions throw.
 
 Filesystem location queries (`cwd`, `os_homedir`) need `fs_read`, while
 `os_getenv` reads the process environment, where secrets live, so it needs
@@ -9020,6 +9392,26 @@ Requires the `env` [plugin permission](#plugin-permissions).
 
 ```lua
 local editor = maki.uv.os_getenv("EDITOR") or "vi"
+```
+
+---
+
+### `maki.uv.gettimeofday()` {#maki-uv-gettimeofday}
+
+```lua
+maki.uv.gettimeofday()
+```
+
+Return the wall clock time since the Unix epoch. Like
+`vim.uv.gettimeofday`.
+
+**Returns:** (`integer`, `integer`) Seconds, and the microseconds within that second.
+
+**Example:**
+
+```lua
+local sec, usec = maki.uv.gettimeofday()
+local now_ms = sec * 1000 + usec // 1000
 ```
 
 
@@ -9274,26 +9666,27 @@ shown as full source, larger ones as their public interface.
 ### `require("maki.color")`
 
 ```lua
+--!strict
 local M = {}
 
-function M.lerp(from, to, t)
+function M.lerp(from: string, to: string, t: number): string?
   local fr, fg, fb = from:match("^#(%x%x)(%x%x)(%x%x)$")
   local tr, tg, tb = to:match("^#(%x%x)(%x%x)(%x%x)$")
   if not fr or not tr then
     return nil
   end
-  fr, fg, fb = tonumber(fr, 16), tonumber(fg, 16), tonumber(fb, 16)
-  tr, tg, tb = tonumber(tr, 16), tonumber(tg, 16), tonumber(tb, 16)
-  local r = math.floor(fr + (tr - fr) * t + 0.5)
-  local g = math.floor(fg + (tg - fg) * t + 0.5)
-  local b = math.floor(fb + (tb - fb) * t + 0.5)
-  return string.format("#%02x%02x%02x", r, g, b)
+  -- The pattern matched, so every capture is two hex digits.
+  local function channel(from_hex: string?, to_hex: string?): number
+    local a, b = tonumber(from_hex, 16) :: number, tonumber(to_hex, 16) :: number
+    return math.floor(a + (b - a) * t + 0.5)
+  end
+  return string.format("#%02x%02x%02x", channel(fr, tr), channel(fg, tg), channel(fb, tb))
 end
 
-function M.dim(color, factor)
+function M.dim(color: string, factor: number): string?
   local background = maki.ui.theme_style("background")
   local bg = background and background.bg
-  return bg and M.lerp(color, bg, factor)
+  return if bg then M.lerp(color, bg, factor) else nil
 end
 
 return M
@@ -9318,13 +9711,17 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 
 -- Replace {old_string} with {new_string} in {content}, tolerating small
 -- whitespace and indentation drift. Returns the new content, or nil plus
--- one of the error constants above.
+-- one of the error constants above. The third result is true when the
+-- replaced span was matched by `context_aware`, the only fallback that
+-- forgives differing lines, so callers can warn about an edit made
+-- against a file the model no longer saw correctly.
 function M.replace(content, old_string, new_string, replace_all)
 ```
 
 ### `require("maki.list_nav")`
 
 ```lua
+--!strict
 -- Moves a cursor through a list, so every picker answers the same keys. It
 -- keeps no state: you pass the key, the cursor row and a function that moves
 -- the cursor. The list and the drawing stay yours.
@@ -9344,7 +9741,7 @@ ListNav.KEYS = table.freeze({
   ["<Down>"] = "down",
   ["<PageUp>"] = "page_up",
   ["<PageDown>"] = "page_down",
-})
+} :: Keys)
 
 -- Adds j and k, for a list without a text input.
 ListNav.VIM_KEYS = table.freeze({
@@ -9354,7 +9751,7 @@ ListNav.VIM_KEYS = table.freeze({
   ["<PageDown>"] = "page_down",
   j = "down",
   k = "up",
-})
+} :: Keys)
 
 -- Calls {move_to}(row) for a navigation {key} and returns whether {key} is
 -- one, so you know when to pass it on. It returns true even when the cursor
@@ -9369,7 +9766,7 @@ ListNav.VIM_KEYS = table.freeze({
 --     spacers or headings
 --   keys: key -> "up"|"down"|"page_up"|"page_down", with keys spelled as
 --     `maki.keymap.normalize` returns them. Defaults to `ListNav.KEYS`
-function ListNav.handle_key(key, cursor, opts, move_to)
+function ListNav.handle_key(key: string, cursor: number, opts: Opts, move_to: (row: number) -> ()): boolean
 ```
 
 ### `require("maki.list_picker")`
@@ -9485,6 +9882,7 @@ function M.cut_middle(text, max_lines, max_bytes)
 ### `require("maki.partial")`
 
 ```lua
+--!strict
 -- When a tool is cut short, it still hands back what it printed. The marker
 -- tells the model that output is real but unfinished. One home for the
 -- wording and the painting, so every tool says it the same way.
@@ -9493,12 +9891,13 @@ function M.cut_middle(text, max_lines, max_bytes)
 --- the tool streamed, already truncated; empty means the view still shows a
 --- placeholder to drop. {reason} is a cancel-hook reason ("cancelled" |
 --- "timeout" | "stopped"). {started_at} is the `os.time()` the tool began at.
-function M.cut(view, out, reason, timeout_secs, started_at)
+function M.cut(view, out: string, reason: string, timeout_secs: number, started_at: number)
 ```
 
 ### `require("maki.provider_parse")`
 
 ```lua
+--!strict
 -- Typed readers for provider model-list and usage JSON, for use in
 -- `list_models` and `fetch_usage` hooks.
 --
@@ -9506,34 +9905,35 @@ function M.cut(view, out, reason, timeout_secs, started_at)
 -- and in an array it stops `ipairs`. Numbers above 2^53 come back rounded.
 
 --- A whole, non-negative number up to 2^64, or nil.
-function M.as_u64(value)
+function M.as_u64(value: unknown): number?
 
 --- A whole, non-negative number that fits a u32, or nil.
-function M.as_u32(value)
+function M.as_u32(value: unknown): number?
 
 --- A number, or nil.
-function M.as_f64(value)
+function M.as_f64(value: unknown): number?
 
 --- A boolean, or nil.
-function M.as_bool(value)
+function M.as_bool(value: unknown): boolean?
 
 --- A model row's `pricing`, converted from per-token to per-million-token
 --- dollars. Nil unless both `input` and `output` are given, so a partial price
 --- never reads as free. A missing cache price is 0.
-function M.pricing(input, output, cache_write, cache_read)
+function M.pricing(input: number?, output: number?, cache_write: number?, cache_read: number?): Pricing?
 
 --- Maps each `body.data` element through `parse_row`, drops nils, keeps the
 --- first row per id, and sorts by id. Returns an empty list when `data` is
 --- not an array.
-function M.models(body, parse_row)
+function M.models(body: unknown, parse_row: (unknown) -> Row?): { Row }
 ```
 
 ### `require("maki.scroll")`
 
 ```lua
+--!strict
 -- Relative scrolling on top of maki.fn.winsaveview / winrestview.
 -- Positive {delta} scrolls down, negative up. Returns (true, nil) or (nil, err).
-local function scroll(delta)
+local function scroll(delta: number): (boolean?, string?)
   local view, err = maki.fn.winsaveview()
   if not view then
     return nil, err
@@ -9547,11 +9947,12 @@ return scroll
 ### `require("maki.shorten_path")`
 
 ```lua
-local function normalize_sep(s)
-  return s:gsub("\\", "/")
+--!strict
+local function normalize_sep(s: string): string
+  return (s:gsub("\\", "/"))
 end
 
-local function shorten_path(path)
+local function shorten_path(path: string): string
   local p = normalize_sep(path)
   local cwd = maki.uv.cwd()
   if cwd then
@@ -9578,22 +9979,24 @@ return shorten_path
 ### `require("maki.test_helpers")`
 
 ```lua
+--!strict
 -- Shared test helpers for Lua plugin specs.
 --
 -- Provides a lightweight test harness: `case` wraps each block in pcall so a
 -- single failure does not abort the rest of the suite. Failures are collected
 -- and surfaced by `report()` at the end.
-function M.case(name, fn)
-function M.eq(actual, expected, msg)
-function M.has(s, substr, msg)
-function M.mktmpdir(prefix)
-function M.rmtree(dir)
+function M.case(name: string, fn: () -> ())
+function M.eq(actual: unknown, expected: unknown, msg: string?)
+function M.has(s: string, substr: string, msg: string?)
+function M.mktmpdir(prefix: string?): string
+function M.rmtree(dir: string)
 function M.report()
 ```
 
 ### `require("maki.text_input")`
 
 ```lua
+--!strict
 -- TextInput: multi-line editable buffer with a byte-offset cursor.
 --
 -- Invariants enforced everywhere:
@@ -9619,43 +10022,44 @@ function M.report()
 -- Parity cases live in plugins/lib/tests/spec.lua (TRACE_CASES). Add one
 -- whenever you change handle_key semantics.
 TextInput.Result = R
-function TextInput.new()
-function TextInput:value()
-function TextInput:is_empty()
-function TextInput:line_count()
-function TextInput:clear()
+function TextInput.new(): TextInput
+function TextInput.value(self: TextInput): string
+function TextInput.is_empty(self: TextInput): boolean
+function TextInput.line_count(self: TextInput): number
+function TextInput.clear(self: TextInput)
 
 -- Returns the codepoint right before the cursor as a string, or nil at the
 -- start of a line. Lets callers peek backwards (e.g. "is the previous char
 -- a backslash?") without touching internal indices.
-function TextInput:char_before_cursor()
-function TextInput:insert_text(text)
-function TextInput:insert_char(c)
-function TextInput:insert_space()
-function TextInput:split_line()
-function TextInput:remove_char()
-function TextInput:delete_char()
-function TextInput:remove_word_before()
-function TextInput:delete_word_after()
-function TextInput:kill_to_end_of_line()
-function TextInput:move_left()
-function TextInput:move_right()
-function TextInput:move_up()
-function TextInput:move_down()
-function TextInput:move_home()
-function TextInput:move_end()
-function TextInput:move_word_left()
-function TextInput:move_word_right()
-function TextInput:handle_key(key)
+function TextInput.char_before_cursor(self: TextInput): string?
+function TextInput.insert_text(self: TextInput, text: string)
+function TextInput.insert_char(self: TextInput, c: string)
+function TextInput.insert_space(self: TextInput)
+function TextInput.split_line(self: TextInput)
+function TextInput.remove_char(self: TextInput)
+function TextInput.delete_char(self: TextInput)
+function TextInput.remove_word_before(self: TextInput)
+function TextInput.delete_word_after(self: TextInput)
+function TextInput.kill_to_end_of_line(self: TextInput)
+function TextInput.move_left(self: TextInput)
+function TextInput.move_right(self: TextInput)
+function TextInput.move_up(self: TextInput)
+function TextInput.move_down(self: TextInput)
+function TextInput.move_home(self: TextInput)
+function TextInput.move_end(self: TextInput)
+function TextInput.move_word_left(self: TextInput)
+function TextInput.move_word_right(self: TextInput)
+function TextInput.handle_key(self: TextInput, key: string): Result
 
 -- Wrap lines to {width} with {prefix} before the first row. Returns
 -- { lines = styled lines, cursor_row = 1-based row holding the cursor }.
-function TextInput:render(prefix, prefix_width, width)
+function TextInput.render(self: TextInput, prefix: string, prefix_width: number?, width: number?)
 ```
 
 ### `require("maki.toast")`
 
 ```lua
+--!strict
 -- Corner toast notifications built on floating windows. `maki.ui.flash` gives
 -- you one line in the status area. A toast stays up long enough to read, can
 -- carry a title, and stacks under the toasts already on screen.
@@ -9663,12 +10067,13 @@ function TextInput:render(prefix, prefix_width, width)
 -- Show {text} as a toast, up to 5 lines of it. {opts}: title (string),
 -- timeout_secs (integer, default 4). Returns right away and the toast
 -- dismisses itself when the time is up.
-function Toast.show(text, opts)
+function Toast.show(text: unknown, opts: Opts?)
 ```
 
 ### `require("maki.tool_view")`
 
 ```lua
+--!strict
 -- The shared truncate/expand body that tool plugins render through.
 --
 -- Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
@@ -9682,7 +10087,7 @@ function Toast.show(text, opts)
 
 -- Right aligned, so the content column stays put when a number gains a digit.
 -- Formats the number alone, callers add their own separator.
-function ToolView.line_nr_fmt(max_line_nr)
+function ToolView.line_nr_fmt(max_line_nr: number): string
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
@@ -9691,42 +10096,43 @@ function ToolView.line_nr_fmt(max_line_nr)
 -- With max_lines 0 only the set_header lines show until a click expands the
 -- view. The UI puts the line count in the tool header, so the row still says
 -- how much is hidden.
-function ToolView.new(buf, opts)
-function ToolView:set_header(lines)
-function ToolView:clear()
-function ToolView:append(line)
-function ToolView:append_text(text)
+function ToolView.new(buf: Buf, opts: Opts?): ToolView
+function ToolView.set_header(self: ToolView, lines: { Line })
+function ToolView.clear(self: ToolView)
+function ToolView.append(self: ToolView, line: Line)
+function ToolView.append_text(self: ToolView, text: string)
 
 -- Append {content} with line numbers, then syntax-highlight it for {ext}
 -- asynchronously. Returns false when {content} is empty.
-function ToolView:set_highlight(content: string, ext)
+function ToolView.set_highlight(self: ToolView, content: string, ext: string?): boolean
 
 -- Content rows on screen, for callers with their own per-row click targets. A
 -- single hidden line is drawn as itself instead of a notice, so it counts as
 -- content too. Rows line up with `all_lines` under keep = "head"; keep = "tail"
 -- prints its notice first and shifts them.
-function ToolView:visible_count()
-function ToolView:toggle()
-function ToolView:flush()
-function ToolView:update_line(all_idx, line)
+function ToolView.visible_count(self: ToolView): number
+function ToolView.toggle(self: ToolView)
+function ToolView.flush(self: ToolView)
+function ToolView.update_line(self: ToolView, all_idx: number, line: Line)
 
 -- Call once after the last append so the collapsed notice renders.
-function ToolView:finish()
-function ToolView.restore_lines(lines, opts)
+function ToolView.finish(self: ToolView)
+function ToolView.restore_lines(lines: { Line }, opts: Opts?): Buf
 
 -- Rebuild a collapsed view from a tool's saved llm_output, click-to-toggle
 -- wired. For `restore` hooks.
-function ToolView.restore(output, opts)
+function ToolView.restore(output: string, opts: Opts?): Buf
 
 -- Same, for tools whose live output goes through markdown (`format =
 -- "markdown"`). {opts.width} is the wrap width and defaults to the body
 -- column of the current terminal. Errors stay plain, as they do live.
-function ToolView.restore_markdown(output, is_error, opts)
+function ToolView.restore_markdown(output: string, is_error: boolean?, opts: Opts): Buf
 ```
 
 ### `require("maki.truncate")`
 
 ```lua
+--!strict
 --- require("maki.truncate")(text, max_lines, max_bytes)
 --- Cuts {text} to the limits and notes how many bytes it dropped. A nil limit
 --- is unlimited.

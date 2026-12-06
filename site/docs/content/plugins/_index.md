@@ -8,9 +8,10 @@ group = "Guides"
 # Writing maki plugins
 
 Maki plugins are plain Lua files (Luau) that run inside maki. A plugin can
-register tools the LLM calls, slash commands, keymaps, prompt hints, and
-custom UI. Everything lives under the global `maki` table. The full API
-reference is at the end of this document.
+register tools the LLM calls, slash commands, keymaps, prompt hints,
+[LLM providers](/docs/providers/#plugin-providers), and custom UI. Everything
+lives under the global `maki` table. The full API reference is at the end of
+this document.
 
 ## Where plugin code goes
 
@@ -129,7 +130,7 @@ maki.api.register_tool({
   kind = "search",
   description = [[Find files by glob pattern.
 
-- Respects .gitignore.
+- Respects .gitignore. Matches dotfiles.
 - Returns absolute paths sorted by modification time (newest first).
 - Prefer speculative parallel searches over sequential rounds of glob+grep.]],
 

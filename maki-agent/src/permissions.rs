@@ -7,6 +7,7 @@ use maki_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionRule, PermissionTarget, PermissionsConfig,
     ProjectConfig, ToolKey, append_permission_rule,
 };
+use maki_storage::blocking;
 use maki_storage::id::SessionRef;
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
@@ -36,6 +37,9 @@ const TASK_TOOL: &str = "task";
 const BASH_TOOL: &str = "bash";
 /// The bash plugin's directory under a session's plugin data dir.
 const BASH_PLUGIN_DIR: &str = "bash";
+const WEBFETCH_PLUGIN_DIR: &str = "webfetch";
+/// Plugins whose replies point the model at a file in their session data dir.
+const OUTPUT_PLUGIN_DIRS: [&str; 2] = [BASH_PLUGIN_DIR, WEBFETCH_PLUGIN_DIR];
 const READ_TOOL: &str = "read";
 
 /// Splits the ask id from the encoded answer on the answer channel. A control
@@ -384,7 +388,7 @@ pub struct PermissionManager {
     plugin_rules: Arc<PluginRuleStore>,
     /// Canonical root of the per-session plugin data dirs. It usually does
     /// not exist yet, so a plain canonicalize would keep a symlinked state
-    /// dir as spelled. See [`Self::bash_logs_rule`].
+    /// dir as spelled. See [`Self::plugin_output_rules`].
     plugin_data: Option<PathBuf>,
 }
 
@@ -459,29 +463,32 @@ impl PermissionManager {
         }
     }
 
-    /// Lets `read` into the calling session's own bash logs, which its
-    /// receipts point the model at. A subagent shares its parent's session,
-    /// so either side reads what the other started. Other sessions' logs,
-    /// from this project or any other, get the usual outside-project
-    /// handling.
-    fn bash_logs_rule(
+    /// Lets `read` into the calling session's own bash logs and fetched
+    /// pages, which those tools' replies point the model at. A subagent
+    /// shares its parent's session, so either side reads what the other
+    /// started. Other sessions' files, from this project or any other, get
+    /// the usual outside-project handling.
+    fn plugin_output_rules(
         &self,
         tool: &ToolKey,
         session: Option<&SessionRef>,
-    ) -> Option<PermissionRule> {
-        if !matches!(tool, ToolKey::Native(name) if name.as_ref() == READ_TOOL) {
-            return None;
+    ) -> Vec<PermissionRule> {
+        let (ToolKey::Native(name), Some(data), Some(session)) = (tool, &self.plugin_data, session)
+        else {
+            return Vec::new();
+        };
+        if name.as_ref() != READ_TOOL {
+            return Vec::new();
         }
-        let dir = self
-            .plugin_data
-            .as_ref()?
-            .join(session?.id().to_string())
-            .join(BASH_PLUGIN_DIR);
-        Some(PermissionRule {
-            tool: tool.clone(),
-            scope: Some(format!("{}/**", dir.display())),
-            effect: Effect::Allow,
-        })
+        let session_dir = data.join(session.id().to_string());
+        OUTPUT_PLUGIN_DIRS
+            .iter()
+            .map(|plugin| PermissionRule {
+                tool: tool.clone(),
+                scope: Some(format!("{}/**", session_dir.join(plugin).display())),
+                effect: Effect::Allow,
+            })
+            .collect()
     }
 
     fn session_rules(&self) -> std::sync::MutexGuard<'_, Vec<PermissionRule>> {
@@ -506,7 +513,7 @@ impl PermissionManager {
     ) -> PermissionCheck {
         let session = self.session_rules();
         let plugin = self.plugin_rules.snapshot();
-        let bash_logs = self.bash_logs_rule(tool, session_id);
+        let plugin_outputs = self.plugin_output_rules(tool, session_id);
 
         let gate = ApprovalGate::new(tool, plan_path);
 
@@ -528,7 +535,7 @@ impl PermissionManager {
                 .chain(
                     self.builtin_rules
                         .iter()
-                        .chain(&bash_logs)
+                        .chain(&plugin_outputs)
                         .map(|r| (ORIGIN_BUILTIN, r)),
                 )
                 .chain(plugin.iter().map(|r| (ORIGIN_PLUGIN, r)))
@@ -717,7 +724,14 @@ impl PermissionManager {
         }
     }
 
-    pub fn apply_decision(&self, tool: &ToolKey, scopes: &[String], answer: &PermissionAnswer) {
+    /// Adds the answer's session rules and hands back what an always-answer
+    /// still has to write, so the caller can do that off the async workers.
+    fn apply_decision(
+        &self,
+        tool: &ToolKey,
+        scopes: &[String],
+        answer: &PermissionAnswer,
+    ) -> Option<PendingRules> {
         let resolved = if answer.is_allow() || tool.is_mcp() {
             // MCP scopes are always wildcarded — both allow and deny generalize to "*".
             // This makes session and persisted rules consistent: a deny on an MCP tool
@@ -731,7 +745,7 @@ impl PermissionManager {
             PermissionAnswer::AllowOnce
             | PermissionAnswer::Deny
             | PermissionAnswer::DenyWithGuidance(_)
-            | PermissionAnswer::Unattended => {}
+            | PermissionAnswer::Unattended => None,
             PermissionAnswer::AllowSession => {
                 for s in &resolved {
                     self.add_session_rule(PermissionRule {
@@ -740,6 +754,7 @@ impl PermissionManager {
                         effect: Effect::Allow,
                     });
                 }
+                None
             }
             PermissionAnswer::AllowAlwaysProject
             | PermissionAnswer::AllowAlwaysGlobal
@@ -750,25 +765,26 @@ impl PermissionManager {
                 } else {
                     Effect::Deny
                 };
-                let target = self.persist_target(answer);
-                if target.is_none() {
-                    info!(
-                        tool = %tool,
-                        "project answer stays in this session because the folder is not trusted, the global answer is the one that lasts"
-                    );
-                }
                 for s in &resolved {
                     self.add_session_rule(PermissionRule {
                         tool: tool.clone(),
                         scope: Some(s.clone()),
                         effect,
                     });
-                    if let Some(target) = &target
-                        && let Err(e) = append_permission_rule(tool, Some(s), effect, target)
-                    {
-                        tracing::warn!(error = %e, "failed to persist permission rule");
-                    }
                 }
+                let Some(target) = self.persist_target(answer) else {
+                    info!(
+                        tool = %tool,
+                        "project answer stays in this session because the folder is not trusted, the global answer is the one that lasts"
+                    );
+                    return None;
+                };
+                Some(PendingRules {
+                    tool: tool.clone(),
+                    scopes: resolved,
+                    effect,
+                    target,
+                })
             }
         }
     }
@@ -956,7 +972,6 @@ impl PermissionManager {
                 }
             }
         };
-        drop(guard);
 
         if answer == PermissionAnswer::Unattended {
             return Err(deny(
@@ -966,7 +981,13 @@ impl PermissionManager {
                 None,
             ));
         }
-        self.apply_decision(&t2, &s2, &answer);
+        // The session rules go in before the next ask can take the channel,
+        // so its re-check already sees them.
+        let saved = self.apply_decision(&t2, &s2, &answer);
+        drop(guard);
+        if let Some(saved) = saved {
+            saved.write().await;
+        }
         let source = answer.decision_source();
         if answer.is_allow() {
             allowed(source)
@@ -978,6 +999,36 @@ impl PermissionManager {
                 None,
             ))
         }
+    }
+}
+
+/// The rules an always-answer still has to save to a permissions file.
+struct PendingRules {
+    tool: ToolKey,
+    scopes: Vec<String>,
+    effect: Effect,
+    target: PermissionTarget,
+}
+
+impl PendingRules {
+    async fn write(self) {
+        blocking(move || {
+            for scope in &self.scopes {
+                if let Err(e) =
+                    append_permission_rule(&self.tool, Some(scope), self.effect, &self.target)
+                {
+                    warn!(
+                        error = %e,
+                        tool = %self.tool,
+                        scope = %scope,
+                        effect = ?self.effect,
+                        target = ?self.target,
+                        "failed to persist permission rule"
+                    );
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -1172,6 +1223,7 @@ fn write_rule_dir(scope: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Envelope;
     use maki_config::project::{self, TrustMode};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1198,7 +1250,13 @@ mod tests {
     const OTHER_SESSION: &str = "{other}";
     #[cfg(unix)]
     const OUTSIDE_WRITES: [&str; 2] = ["/etc/passwd", "~/.bashrc"];
+    #[cfg(unix)]
+    const NESTED_DIR: &str = "nested/";
     const OUTSIDE_SCOPES: [&str; 3] = ["/etc/passwd", "~/.bashrc", "cargo test"];
+    const BACK_TO_BACK_ASKS: [(&str, &str, &str); 2] = [
+        ("toolu_cargo", "cargo test", "cargo *"),
+        ("toolu_git", "git status", "git *"),
+    ];
 
     fn outcome(check: PermissionCheck) -> &'static str {
         match check {
@@ -1407,14 +1465,17 @@ mod tests {
         assert_universal_invariant(pattern);
     }
 
-    /// `link` points four levels deeper, so the `..` that reach the root
-    /// lexically stop inside the tempdir once the symlink is followed. Allowing
-    /// it grants only that subtree, denying it still denies everything.
+    /// `link` points deeper than the tempdir sits below the root, so the `..`
+    /// that reach the root lexically stop inside the tempdir once the symlink
+    /// is followed, however deep the platform's tempdir is. Allowing it grants
+    /// only that subtree, denying it still denies everything.
     #[test]
     #[cfg(unix)]
     fn lexical_root_through_symlink_is_refused_but_grants_only_its_subtree() {
         let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("a/b/c/d");
+        let real = dir
+            .path()
+            .join(NESTED_DIR.repeat(normal_depth(dir.path()) + 2));
         std::fs::create_dir_all(&real).unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
@@ -1564,6 +1625,8 @@ mod tests {
 
     #[test_case("{own}/bash/call.log" => true ; "own_log")]
     #[test_case("{own}/bash/call.log.1" => true ; "own_rotated_log")]
+    #[test_case("{own}/webfetch/page.md" => true ; "own_fetched_page")]
+    #[test_case("{other}/webfetch/page.md" => false ; "another_sessions_page")]
     #[test_case("{own}/notes/scratch.md" => false ; "another_plugin_dir")]
     #[test_case("{other}/bash/call.log" => false ; "another_sessions_log")]
     #[test_case("{own}/../{other}/bash/call.log" => false ; "dotdot_into_another_session")]
@@ -1597,7 +1660,7 @@ mod tests {
     #[test_case(false ; "read_through_the_target")]
     #[cfg(unix)]
     #[tokio::test]
-    async fn bash_logs_rule_resolves_a_symlinked_state_dir(through_link: bool) {
+    async fn plugin_output_rules_resolve_a_symlinked_state_dir(through_link: bool) {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("state");
         let link = tmp.path().join("state_link");
@@ -1756,7 +1819,8 @@ mod tests {
     #[test_case(PermissionAnswer::DenyAlwaysProject, false, true ; "deny_is_written_when_trusted")]
     #[test_case(PermissionAnswer::AllowAlwaysProject, true, false ; "allow_stays_in_the_session_when_untrusted")]
     #[test_case(PermissionAnswer::DenyAlwaysProject, false, false ; "deny_stays_in_the_session_when_untrusted")]
-    fn project_answer_is_written_only_in_a_trusted_folder(
+    #[tokio::test]
+    async fn project_answer_is_written_only_in_a_trusted_folder(
         answer: PermissionAnswer,
         allowed: bool,
         trusted: bool,
@@ -1773,7 +1837,11 @@ mod tests {
             Arc::default(),
         );
 
-        mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer);
+        if let Some(saved) =
+            mgr.apply_decision(&ToolKey::native("bash"), &["cargo test".into()], &answer)
+        {
+            saved.write().await;
+        }
 
         assert_eq!(mgr.session_rules_snapshot().len(), 1);
         assert_eq!(project.path().join(PROJECT_DIR).exists(), trusted);
@@ -1985,11 +2053,14 @@ mod tests {
     #[test]
     fn apply_decision_multi_scope_generalizes_all() {
         let mgr = default_mgr();
-        mgr.apply_decision(
-            &ToolKey::native("bash"),
-            &["cargo test".into(), "git status".into()],
-            &PermissionAnswer::AllowSession,
-        );
+        let saved = mgr
+            .apply_decision(
+                &ToolKey::native("bash"),
+                &["cargo test".into(), "git status".into()],
+                &PermissionAnswer::AllowAlwaysGlobal,
+            )
+            .expect("an always answer is saved");
+        assert_eq!(saved.scopes, ["cargo *", "git *"]);
         assert!(matches!(
             mgr.check(&ToolKey::native("bash"), "cargo build", None),
             PermissionCheck::Allowed
@@ -1998,6 +2069,69 @@ mod tests {
             mgr.check(&ToolKey::native("bash"), "git push", None),
             PermissionCheck::Allowed
         ));
+    }
+
+    async fn ask_bash(
+        mgr: &PermissionManager,
+        scope: &str,
+        request_id: &str,
+        event_tx: &EventSender,
+        answers: &AsyncMutex<UnboundedReceiver<String>>,
+    ) -> Result<Option<Arc<str>>, PermissionError> {
+        mgr.enforce(
+            &ToolKey::native(BASH_TOOL),
+            &PermissionScopes::single(scope.to_owned()),
+            None,
+            event_tx,
+            Some(answers),
+            request_id,
+            &CancelToken::none(),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// An auto-approving client answers the next ask while the first answer's
+    /// write can still be running, so the two writes overlap and both rules
+    /// must still land.
+    #[tokio::test]
+    async fn always_answers_given_back_to_back_all_land_in_the_file() {
+        let project = tempfile::tempdir().unwrap();
+        let mgr = mgr_with(PermissionsConfig::default(), project.path().to_path_buf());
+        let (event_tx, mut events) = unbounded_channel();
+        let event_tx = EventSender::new(event_tx, 0);
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        let [(cargo_id, cargo_scope, _), (git_id, git_scope, _)] = BACK_TO_BACK_ASKS;
+        let approve = async {
+            for _ in BACK_TO_BACK_ASKS {
+                let Some(Envelope {
+                    event: AgentEvent::PermissionRequest { id, .. },
+                    ..
+                }) = events.recv().await
+                else {
+                    panic!("expected a permission request");
+                };
+                answer_tx
+                    .send(TaggedAnswer::new(id, PermissionAnswer::AllowAlwaysProject).encode())
+                    .unwrap();
+            }
+        };
+
+        let (cargo, git, ()) = tokio::join!(
+            ask_bash(&mgr, cargo_scope, cargo_id, &event_tx, &answers),
+            ask_bash(&mgr, git_scope, git_id, &event_tx, &answers),
+            approve,
+        );
+
+        cargo.unwrap();
+        git.unwrap();
+        let saved = std::fs::read_to_string(project.path().join(PROJECT_PERMISSIONS)).unwrap();
+        for (_, _, rule) in BACK_TO_BACK_ASKS {
+            assert!(saved.contains(rule), "{rule} is missing from {saved}");
+        }
     }
 
     #[test]

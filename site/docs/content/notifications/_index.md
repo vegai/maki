@@ -24,6 +24,7 @@ Maki uses these messages:
 - `Authentication required` when authentication needs attention.
 - `Question requested` for a question prompt.
 - `Plan ready` when a plan is ready.
+- `Package changes to review` when a package review waits on you.
 
 Response previews can appear in your operating system's notification history.
 Maki does not include tool arguments, permission scopes, question bodies, plan
@@ -73,7 +74,7 @@ waits on you. Other terminals ignore it.
 | --- | --- |
 | `idle` | Nothing runs or waits. |
 | `working` | A turn or a background task runs. |
-| `blocked` | A permission prompt, question, plan, or login waits on you. |
+| `blocked` | A permission prompt, question, plan, package review, or login waits on you. |
 | `done` | The last turn finished. |
 | `error` | The last turn stopped with an error. |
 
@@ -114,6 +115,19 @@ focus events to Maki, so Maki does not suppress notifications there. A notificat
 can appear while the GNU screen window has focus.
 
 Maki sends OSC 9 and OSC 7501 directly through Zellij.
+
+## Herdr
+
+[Herdr](https://herdr.dev) forwards BEL to the terminal you attach from, so
+`auto` uses BEL there. Herdr does not show OSC 9, so `osc9` shows nothing
+inside Herdr.
+
+Herdr tracks Maki panes and plays its own sound when one is blocked or done.
+With both on you can hear two alerts. Set `off` to leave alerts to Herdr, or
+keep `bell` if you want the terminal window flagged too.
+
+Maki detects Herdr from `TERM_PROGRAM=herdr`. Inside tmux or GNU screen started
+in a Herdr pane, Maki talks to that multiplexer instead.
 
 ## Focus on Windows
 

@@ -15,7 +15,7 @@ const SKILL_MODULE: &str = "plugin_dev";
 const REFERENCE_MODULE: &str = "plugin_dev_reference";
 
 const NAME: &str = "maki-plugin-dev";
-const DESCRIPTION: &str = "Write or modify maki plugins or init.lua config in Lua: custom tools, slash commands, keymaps, UI. Authoring guide, real example, indexed maki Lua API reference. Load before any maki plugin work.";
+const DESCRIPTION: &str = "Write or modify maki plugins or init.lua config in Lua: custom tools, slash commands, keymaps, UI, providers. Authoring guide, real example, indexed maki Lua API reference. Load before any maki plugin work.";
 const REFERENCE_PLACEHOLDER: &str = "__MAKI_REFERENCE_PATH__";
 
 const EXAMPLE: &str = include_str!("../../plugins/glob/init.lua");
@@ -90,9 +90,10 @@ The rules:
 const GUIDE: &str = r#"# Writing maki plugins
 
 Maki plugins are plain Lua files (Luau) that run inside maki. A plugin can
-register tools the LLM calls, slash commands, keymaps, prompt hints, and
-custom UI. Everything lives under the global `maki` table. The full API
-reference is at the end of this document.
+register tools the LLM calls, slash commands, keymaps, prompt hints,
+[LLM providers](/docs/providers/#plugin-providers), and custom UI. Everything
+lives under the global `maki` table. The full API reference is at the end of
+this document.
 
 ## Where plugin code goes
 
@@ -200,6 +201,8 @@ const AGENT_NOTES: &str = r#"## Notes for the agent
   create files there with the normal write and edit tools.
 - You cannot run slash commands or restart maki, so ask the user to run
   `/reload` and to reproduce the problem, then read the log yourself.
+- MCP servers are set up in `mcp.toml`, not in Lua, and this skill does not
+  cover that file. Fetch https://maki.sh/docs/mcp/ for its keys.
 
 "#;
 
