@@ -45,6 +45,21 @@ pub struct FnDoc {
     pub value: bool,
 }
 
+impl FnDoc {
+    pub(crate) const fn value(name: &'static str, desc: &'static str) -> Self {
+        Self {
+            name,
+            desc,
+            args: "",
+            params: &[],
+            returns: "",
+            example: "",
+            guard: None,
+            value: true,
+        }
+    }
+}
+
 pub struct ParamDoc {
     /// E.g. "{path}".
     pub name: &'static str,
@@ -70,6 +85,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::r#async::PERMIT_DOCS,
         &api::r#async::TASK_DOCS,
         &api::base64::DOCS,
+        &api::claude::DOCS,
         &api::env::DOCS,
         &api::r#fn::DOCS,
         &api::fs::DOCS,
@@ -78,6 +94,7 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::interpreter::DOCS,
         &api::json::DOCS,
         &api::json::VALIDATOR_DOCS,
+        &api::toml::DOCS,
         &api::keymap::DOCS,
         &api::log::DOCS,
         &api::model::DOCS,
@@ -106,6 +123,9 @@ pub fn api_docs() -> Vec<&'static ModuleDoc> {
         &api::ui::buf::DOCS,
         &api::uv::DOCS,
         &api::version::DOCS,
+        &api::workspace::DOCS,
+        #[cfg(target_os = "linux")]
+        &api::workspace::private_dir::PRIVATE_DIR_DOCS,
         &api::yaml::DOCS,
     ]
 }

@@ -1,11 +1,15 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, FileType, ReadDir};
+#[cfg(unix)]
+use std::fs::Permissions;
+use std::fs::{File, FileType, ReadDir, TryLockError};
 use std::io::{
     BufRead, BufReader, Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom,
 };
 use std::mem;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,13 +18,21 @@ use std::time::UNIX_EPOCH;
 use maki_agent::tools::grep::{GrepParams, GrepResults, grep_count, grep_search};
 use maki_agent::{FileQuery, FileReader, Ranked};
 use maki_lua_macro::{lua_fn, lua_table};
-use mlua::{Buffer, Lua, Result as LuaResult, Table, Value};
+use maki_storage::paths::canonicalize_strict;
+#[cfg(unix)]
+use maki_storage::permissions::{PRIVATE_DIR_MODE, PRIVATE_FILE_MODE};
+use mlua::{
+    Buffer, Error as LuaError, Lua, Result as LuaResult, Table, UserData, UserDataMethods, Value,
+};
+#[cfg(unix)]
+use rustix::fs::OFlags;
 use tokio::task::spawn_blocking;
 use tracing::warn;
 
 use crate::agent_autocmd::HostEvent;
 use crate::api::util::convert::{TableExt, bytes_arg, parse_string_or_seq};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
+use crate::docs::FnDoc;
 use crate::loader::EventHandle;
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::LUA_MEMORY_LIMIT;
@@ -36,6 +48,120 @@ const _: () = assert!(
 const NON_UTF8_CONTENT_ERR: &str = "non-utf8 content; use read_bytes";
 const SCAN_CHUNK: usize = 64 * 1024;
 pub(crate) const LINE_CUT_MARKER: &str = "...";
+const LOCK_BUSY: &str = "lock is held";
+const INVALID_UTF8_PATH: &str = "path is not valid UTF-8";
+const INVALID_TEMPLATE: &str = "temporary directory template must end in XXXXXX";
+const TEMP_SUFFIX: &str = "XXXXXX";
+
+pub(crate) fn path_text(path: PathBuf) -> IoResult<String> {
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| IoError::new(ErrorKind::InvalidData, INVALID_UTF8_PATH))
+}
+
+/// Resolve a path to its canonical absolute name.
+/// @param path string Existing path.
+/// @return (string?, string?) Physical path, or nil and the error.
+#[lua_fn(guard = FsRead)]
+async fn realpath(_lua: Lua, path: String) -> LuaResult<Pair<String>> {
+    Ok(pair(canonical_path(expand_tilde(&path)).await))
+}
+
+pub(super) async fn canonical_path(path: PathBuf) -> IoResult<String> {
+    spawn_blocking(move || {
+        let canonical = canonicalize_strict(&path)
+            .map_err(|error| IoError::new(error.kind(), format!("{}: {error}", path.display())))?;
+        path_text(canonical)
+    })
+    .await?
+}
+
+pub(super) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> LuaResult<T> {
+    spawn_blocking(work).await.map_err(LuaError::external)
+}
+
+/// Create a temporary directory, mode 0700 on Unix. The caller owns its cleanup.
+/// @param template string Path ending in XXXXXX.
+/// @return (string?, string?) Created directory, or nil and the error.
+#[lua_fn(guard = FsWrite)]
+async fn mkdtemp(_lua: Lua, template: String) -> LuaResult<Pair<String>> {
+    if !template.ends_with(TEMP_SUFFIX) {
+        return Ok(err_pair(INVALID_TEMPLATE));
+    }
+    let path = try_pair!(make_absolute(&template));
+    let created = blocking(move || -> IoResult<(PathBuf, String)> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let prefix = name.strip_suffix(TEMP_SUFFIX).unwrap_or_default();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        builder.rand_bytes(TEMP_SUFFIX.len());
+        #[cfg(unix)]
+        builder.permissions(Permissions::from_mode(PRIVATE_DIR_MODE));
+        let dir = builder.tempdir_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        let name = path_text(dir.path().to_owned())?;
+        Ok((dir.keep(), name))
+    })
+    .await?;
+    let (dir, name) = try_pair!(created);
+    let _ = touched(dir, IoResult::Ok(())).await;
+    Ok((Some(name), None))
+}
+
+/// Releases the OS lock when closed or dropped, which needs no Lua call.
+pub(crate) struct FileLock(Option<File>);
+
+impl FileLock {
+    pub(crate) fn try_lock(file: File) -> IoResult<Self> {
+        file.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => IoError::new(ErrorKind::WouldBlock, LOCK_BUSY),
+            TryLockError::Error(error) => error,
+        })?;
+        Ok(Self(Some(file)))
+    }
+}
+
+impl UserData for FileLock {
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method_mut("close", |_, this, ()| {
+            this.0.take();
+            Ok(())
+        });
+    }
+}
+
+/// Try to hold an exclusive file lock. `close()` releases it, and so does the
+/// garbage collection of a handle nothing refers to any more. An existing lock
+/// file is used whoever owns it, so keep it in a directory only you can write.
+/// @param path string Lock file, created with mode 0600 on Unix if absent. On Unix a symlink as its last component is refused.
+/// @return (userdata?, string?) Lock with close(), nil and `maki.fs.lock_busy` if busy, or nil and an I/O error.
+#[lua_fn(guard = FsWrite)]
+async fn try_lock(_lua: Lua, path: String) -> LuaResult<Pair<FileLock>> {
+    let path = try_pair!(make_absolute(&path));
+    let locked = blocking(move || {
+        let mut options = File::options();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        options
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32);
+        let (file, created) = match options.open(&path) {
+            Ok(file) => (file, true),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                (options.create_new(false).open(&path)?, false)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((FileLock::try_lock(file)?, created.then_some(path)))
+    })
+    .await?;
+    let (lock, created) = try_pair!(locked);
+    if let Some(path) = created {
+        let _ = touched(path, IoResult::Ok(())).await;
+    }
+    Ok((Some(lock), None))
+}
 
 pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     maki_storage::paths::expand_tilde(Path::new(path))
@@ -50,12 +176,6 @@ pub(super) fn make_absolute(path: &str) -> Result<PathBuf, String> {
             .map(|cwd| cwd.join(&p))
             .map_err(|e| format!("cannot resolve cwd: {e}"))
     }
-}
-
-fn path_to_string(p: &Path) -> LuaResult<String> {
-    p.to_str()
-        .map(|s| s.to_owned())
-        .ok_or_else(|| mlua::Error::runtime("non-utf8 path"))
 }
 
 fn filetype_str(ft: &FileType) -> &'static str {
@@ -577,10 +697,11 @@ async fn read_lines(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pa
 /// Get metadata for the file or directory at {path}.
 /// Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
 /// and `mtime` (number, fractional seconds since the Unix epoch; absent when the
-/// filesystem does not report a modification time).
+/// filesystem does not report a modification time). `is_symlink` is true for an unfollowed link.
 /// If {path} does not exist, returns nil with no error.
 ///
 /// @param path string Absolute or relative path.
+/// @param opts table? `follow` (boolean, default true): follow symlinks.
 /// @return (table?, string?) Metadata table, nil if missing, or nil plus an error message.
 /// @example
 /// local meta = maki.fs.metadata("src/main.rs")
@@ -588,14 +709,21 @@ async fn read_lines(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pa
 ///   print("size: " .. meta.size)
 /// end
 #[lua_fn(guard = FsRead)]
-async fn metadata(lua: Lua, path: String) -> LuaResult<Pair<Table>> {
+async fn metadata(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
     let abs = try_pair!(make_absolute(&path));
-    match tokio::fs::metadata(&abs).await {
+    let follow = opts.as_ref().opt_bool("follow").unwrap_or(true);
+    let metadata = if follow {
+        tokio::fs::metadata(&abs).await
+    } else {
+        tokio::fs::symlink_metadata(&abs).await
+    };
+    match metadata {
         Ok(meta) => {
             let tbl = lua.create_table()?;
             tbl.set("size", meta.len())?;
             tbl.set("is_file", meta.is_file())?;
             tbl.set("is_dir", meta.is_dir())?;
+            tbl.set("is_symlink", meta.is_symlink())?;
             if let Ok(modified) = meta.modified()
                 && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
             {
@@ -648,7 +776,7 @@ fn joinpath(_lua: &Lua, parts: mlua::Variadic<String>) -> LuaResult<String> {
     for part in parts.iter() {
         buf.push(part);
     }
-    path_to_string(&buf)
+    Ok(path_text(buf)?)
 }
 
 /// Clean up `.` and `..` segments and make {path} absolute. Like `vim.fs.normalize`.
@@ -672,7 +800,7 @@ fn normalize(_lua: &Lua, path: String) -> LuaResult<String> {
         }
     }
     let result: PathBuf = components.iter().collect();
-    path_to_string(&result)
+    Ok(path_text(result)?)
 }
 
 /// Make {path} absolute by prepending the current working directory when needed.
@@ -684,7 +812,9 @@ fn normalize(_lua: &Lua, path: String) -> LuaResult<String> {
 /// maki.fs.abspath("src/main.rs") -- "/home/user/project/src/main.rs"
 #[lua_fn]
 fn abspath(_lua: &Lua, path: String) -> LuaResult<String> {
-    path_to_string(&make_absolute(&path).map_err(mlua::Error::runtime)?)
+    Ok(path_text(
+        make_absolute(&path).map_err(mlua::Error::runtime)?,
+    )?)
 }
 
 /// Return all ancestor directories of {path}, from the immediate parent up to the root.
@@ -742,7 +872,7 @@ async fn root(_lua: Lua, source: String, marker: Value) -> LuaResult<Option<Stri
         loop {
             for m in &markers {
                 if dir.join(m).exists() {
-                    return Ok(Some(path_to_string(&dir)?));
+                    return Ok(Some(path_text(dir)?));
                 }
             }
             if !dir.pop() {
@@ -779,7 +909,7 @@ fn relpath(_lua: &Lua, base: String, target: String) -> LuaResult<String> {
     for comp in &target_comps[common..] {
         result.push(comp);
     }
-    path_to_string(&result)
+    Ok(path_text(result)?)
 }
 
 /// Return the file extension of {path}, without the leading dot.
@@ -1558,6 +1688,12 @@ async fn fuzzy_files(
     Ok((Some(tbl), None))
 }
 
+#[allow(non_upper_case_globals)]
+const lock_busy__doc: FnDoc = FnDoc::value(
+    "lock_busy",
+    "The error string returned by `try_lock` while another caller holds the lock.",
+);
+
 lua_table! {
     /// File-system utilities, modelled after `vim.fs` and `vim.uv`.
     ///
@@ -1568,28 +1704,45 @@ lua_table! {
     /// local text, err = maki.fs.read("init.lua")
     /// if err then return end
     /// ```
-    "maki.fs" => pub(crate) fn create_fs_table(perms: &PluginPermissions, plugin: Arc<str>), DOCS [
-        read(perms), read_bytes(perms), read_lines(perms), metadata(perms), dirname, basename,
-        joinpath, normalize, abspath, parents, root(perms), relpath, ext,
-        dir(perms), write(perms), append(perms), atomic_write(perms), rename(perms),
-        rm(perms), mkdir(perms), glob(perms), grep(perms), grep_counts(perms), fuzzy_files(perms, plugin),
+    "maki.fs" => fn create_fs_fns(perms: &PluginPermissions, plugin: Arc<str>), DOCS [
+        read(perms), read_bytes(perms), read_lines(perms), metadata(perms), realpath(perms),
+        mkdtemp(perms), dirname, basename, joinpath, normalize, abspath, parents, root(perms),
+        relpath, ext, dir(perms), try_lock(perms), manual lock_busy, write(perms), append(perms),
+        atomic_write(perms), rename(perms), rm(perms), mkdir(perms), glob(perms), grep(perms),
+        grep_counts(perms), fuzzy_files(perms, plugin),
     ]
+}
+
+pub(crate) fn create_fs_table(
+    lua: &Lua,
+    perms: &PluginPermissions,
+    plugin: Arc<str>,
+) -> LuaResult<Table> {
+    let tbl = create_fs_fns(lua, perms, plugin)?;
+    tbl.set(lock_busy__doc.name, LOCK_BUSY)?;
+    Ok(tbl)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::fs::OpenOptions;
+    #[cfg(unix)]
+    use maki_storage::permissions::PERMISSION_BITS;
+    #[cfg(unix)]
+    use std::ffi::OsStr;
+    use std::fs::{self, OpenOptions};
     #[cfg(unix)]
     use std::io::Write;
     use std::io::repeat;
     use std::iter;
+    #[cfg(unix)]
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime};
 
     use super::*;
     use crate::plugin_permissions::PluginPermissions;
     use futures::FutureExt;
-    use mlua::{Integer, Lua};
+    use mlua::{AnyUserData, FromLuaMulti, Function, Integer, IntoLuaMulti, Lua, ObjectLike};
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::runtime::Builder;
@@ -3228,6 +3381,12 @@ mod tests {
             .collect()
     }
 
+    fn block_on_call<R: FromLuaMulti>(function: &Function, args: impl IntoLuaMulti) -> R {
+        crate::test_support::runtime()
+            .block_on(function.call_async(args))
+            .unwrap()
+    }
+
     /// A tree with one path the highlight query reaches and one it cannot, so
     /// the rows a query draws are the ranking as well as the highlighting.
     fn small_tree(base: &Path) -> TempDir {
@@ -3762,5 +3921,162 @@ mod tests {
                 .any(|p| p == NEW_FILE),
             "the plugin's own call finds it too"
         );
+    }
+
+    #[cfg(unix)]
+    #[test_case(true ; "followed_link")]
+    #[test_case(false ; "unfollowed_link")]
+    fn metadata_can_classify_a_link_without_following_it(follow: bool) {
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("target");
+        let link = dir.path().join("link");
+        fs::write(&target, "content").unwrap();
+        symlink(&target, &link).unwrap();
+        let lua = Lua::new();
+        let table = fs_table(&lua);
+        let metadata: Function = table.get("metadata").unwrap();
+        let options = lua.create_table().unwrap();
+        options.set("follow", follow).unwrap();
+        let (value, error): (Option<Table>, Option<String>) =
+            block_on_call(&metadata, (link.to_str().unwrap(), options.clone()));
+        assert_eq!(error, None);
+        let value = value.unwrap();
+        assert_eq!(value.get::<bool>("is_file").unwrap(), follow);
+        assert_eq!(value.get::<bool>("is_symlink").unwrap(), !follow);
+        if !follow {
+            fs::remove_file(target).unwrap();
+            let (value, error): (Option<Table>, Option<String>) =
+                block_on_call(&metadata, (link.to_str().unwrap(), options));
+            assert_eq!(error, None);
+            assert!(value.unwrap().get::<bool>("is_symlink").unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_lock_is_private_and_refuses_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("private.lock");
+        let link = dir.path().join("link.lock");
+        let lua = Lua::new();
+        let table = fs_table(&lua);
+        let lock: Function = table.get("try_lock").unwrap();
+        let (held, error): (Option<AnyUserData>, Option<String>) =
+            block_on_call(&lock, path.to_str().unwrap());
+        assert_eq!(error, None);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & PERMISSION_BITS,
+            PRIVATE_FILE_MODE
+        );
+        held.unwrap().call_method::<()>("close", ()).unwrap();
+        symlink(&path, &link).unwrap();
+        let (held, error): (Option<AnyUserData>, Option<String>) =
+            block_on_call(&lock, link.to_str().unwrap());
+        assert!(held.is_none());
+        assert!(error.is_some());
+    }
+
+    #[test]
+    fn file_lock_reports_contention_and_releases_on_close() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("import.lock");
+        let lua = Lua::new();
+        let table = fs_table(&lua);
+        let lock: Function = table.get("try_lock").unwrap();
+        let (first, error): (Option<AnyUserData>, Option<String>) =
+            block_on_call(&lock, path.to_str().unwrap());
+        assert_eq!(error, None);
+        let (second, error): (Option<AnyUserData>, Option<String>) =
+            block_on_call(&lock, path.to_str().unwrap());
+        assert!(second.is_none());
+        assert_eq!(error, Some(table.get::<String>("lock_busy").unwrap()));
+        let first = first.unwrap();
+        first.call_method::<()>("close", ()).unwrap();
+        let (third, error): (Option<AnyUserData>, Option<String>) =
+            block_on_call(&lock, path.to_str().unwrap());
+        assert!(third.is_some());
+        assert_eq!(error, None);
+        let missing = dir.path().join("absent/import.lock");
+        let (lock, error): (Option<AnyUserData>, Option<String>) =
+            block_on_call(&lock, missing.to_str().unwrap());
+        assert!(lock.is_none());
+        assert!(error.is_some_and(|error| error != LOCK_BUSY));
+    }
+
+    #[cfg(unix)]
+    #[test_case(false ; "utf8_target")]
+    // APFS refuses file names that are not UTF-8.
+    #[cfg_attr(not(target_os = "macos"), test_case(true ; "non_utf8_target"))]
+    fn realpath_resolves_links_without_lossy_names(non_utf8: bool) {
+        let root = TempDir::new().unwrap();
+        let target = root.path().join(if non_utf8 {
+            OsStr::from_bytes(b"invalid\xff")
+        } else {
+            OsStr::new("target")
+        });
+        fs::create_dir(&target).unwrap();
+        let link = root.path().join("alias");
+        symlink(&target, &link).unwrap();
+        let lua = Lua::new();
+        let table = fs_table(&lua);
+        let resolve: Function = table.get("realpath").unwrap();
+        let (path, error): (Option<String>, Option<String>) =
+            block_on_call(&resolve, link.to_str().unwrap());
+        if non_utf8 {
+            assert_eq!(path, None);
+            assert_eq!(error.as_deref(), Some(INVALID_UTF8_PATH));
+        } else {
+            assert_eq!(path.as_deref(), target.canonicalize().unwrap().to_str());
+            assert_eq!(error, None);
+        }
+    }
+
+    #[test]
+    fn realpath_names_a_missing_path() {
+        const ABSENT: &str = "absent";
+        let root = TempDir::new().unwrap();
+        let missing = root.path().join(ABSENT);
+        let lua = Lua::new();
+        let resolve: Function = fs_table(&lua).get("realpath").unwrap();
+        let (path, error): (Option<String>, Option<String>) =
+            block_on_call(&resolve, missing.to_str().unwrap());
+        assert_eq!(path, None);
+        let error = error.unwrap();
+        assert!(error.contains(&missing.display().to_string()), "{error}");
+    }
+
+    #[test_case("" ; "unprefixed_template")]
+    #[test_case("artifact." ; "prefixed_template")]
+    fn mkdtemp_creates_inside_the_template_directory(prefix: &str) {
+        let root = TempDir::new().unwrap();
+        let lua = Lua::new();
+        let table = fs_table(&lua);
+        let create: Function = table.get("mkdtemp").unwrap();
+        let template = root.path().join(format!("{prefix}{TEMP_SUFFIX}"));
+        let (path, error): (Option<String>, Option<String>) =
+            block_on_call(&create, template.to_str().unwrap());
+        assert_eq!(error, None);
+        let path = Path::new(path.as_ref().unwrap());
+        assert_eq!(path.parent(), Some(root.path()));
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(prefix));
+        assert_eq!(name.len(), prefix.len() + TEMP_SUFFIX.len());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & PERMISSION_BITS,
+            PRIVATE_DIR_MODE
+        );
+        fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn mkdtemp_rejects_a_template_without_the_suffix() {
+        let root = TempDir::new().unwrap();
+        let lua = Lua::new();
+        let create: Function = fs_table(&lua).get("mkdtemp").unwrap();
+        let (path, error): (Option<String>, Option<String>) =
+            block_on_call(&create, root.path().join("plain").to_str().unwrap());
+        assert_eq!(path, None);
+        assert_eq!(error.as_deref(), Some(INVALID_TEMPLATE));
     }
 }

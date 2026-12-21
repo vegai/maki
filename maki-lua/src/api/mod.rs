@@ -5,6 +5,7 @@ pub(crate) mod autocmd;
 pub(crate) mod base64;
 pub(crate) mod card;
 pub(crate) mod checkpoint_file;
+pub(crate) mod claude;
 pub(crate) mod env;
 pub(crate) mod r#fn;
 pub(crate) mod fs;
@@ -24,6 +25,7 @@ pub(crate) mod slot;
 pub(crate) mod split;
 pub(crate) mod task;
 pub(crate) mod text;
+pub(crate) mod toml;
 pub(crate) mod tool;
 pub(crate) mod top;
 pub(crate) mod treesitter;
@@ -31,6 +33,7 @@ pub(crate) mod ui;
 pub(crate) mod util;
 pub(crate) mod uv;
 pub(crate) mod version;
+pub(crate) mod workspace;
 pub(crate) mod yaml;
 
 use std::sync::Arc;
@@ -98,9 +101,15 @@ pub(crate) fn create_maki_global(
         treesitter::create_treesitter_table(lua, permissions)?,
     )?;
     maki.set("uv", uv::create_uv_table(lua, permissions)?)?;
+    maki.set(
+        "workspace",
+        workspace::create_workspace_table(lua, permissions)?,
+    )?;
+    maki.set("claude", claude::create_claude_table(lua, permissions)?)?;
     maki.set("base64", base64::create_base64_table(lua)?)?;
     maki.set("image", image::create_image_table(lua)?)?;
     maki.set("json", json::create_json_table(lua)?)?;
+    maki.set("toml", toml::create_toml_table(lua)?)?;
     maki.set("yaml", yaml::create_yaml_table(lua)?)?;
     maki.set("version", version::create_version_table(lua)?)?;
     warn_invalid_net_hosts(&plugin, reach.egress().declared());

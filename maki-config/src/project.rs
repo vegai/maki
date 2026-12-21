@@ -124,6 +124,20 @@ impl ProjectConfig {
         self.trusted
     }
 
+    pub fn still_trusted(&self, cwd: &Path) -> bool {
+        if !self.trusted || !cwd.canonicalize().is_ok_and(|path| path == cwd) {
+            return false;
+        }
+        let current = Self::discover(cwd);
+        current.config_root == self.config_root
+            && !current.at_home
+            && self.trust_store.as_ref().is_none_or(|storage| {
+                resolve_recorded(storage, current)
+                    .project_config
+                    .is_trusted()
+            })
+    }
+
     /// The only route to a gated project file. `None` unless the folder is
     /// trusted, so a consumer cannot read one by forgetting a check.
     pub fn gated_path(&self, file: GatedFile) -> Option<PathBuf> {
@@ -241,7 +255,7 @@ impl TrustState {
     /// out, because [`grant`] would overwrite a rejection given on purpose.
     /// [`policy_grant`] and [`apply_answer`] check this themselves, so no
     /// caller can forget.
-    fn unrecorded(&self) -> Option<&TrustQuestion> {
+    pub fn unrecorded(&self) -> Option<&TrustQuestion> {
         match self {
             TrustState::Unanswered(question) | TrustState::Vacant(question) => Some(question),
             TrustState::Trusted | TrustState::Inert | TrustState::Declined(_) => None,

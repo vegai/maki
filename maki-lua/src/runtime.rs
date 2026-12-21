@@ -6498,10 +6498,13 @@ mod tests {
     use super::*;
     use crate::api::card::OwedPaints;
     use crate::api::card::test_support::busy_painter;
+    use crate::api::fs::FileLock;
     use crate::api::tool::ToolCallReply;
     use crate::api::ui::buf::{click_fn, default_click};
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
-    use crate::jobs::JobSpec;
+    #[cfg(target_os = "linux")]
+    use crate::api::workspace::private_dir::create_private_dir;
+    use crate::jobs::{JobSpec, STDIN_QUEUE_BYTES};
     use crate::loader::HOST_RUNTIME;
     use futures::FutureExt;
     use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
@@ -6509,6 +6512,9 @@ mod tests {
     use std::future::poll_fn;
     use std::iter;
     use std::task::{Context, Poll, Wake, Waker};
+    use tempfile::NamedTempFile;
+    #[cfg(target_os = "linux")]
+    use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::Notify;
 
@@ -6619,6 +6625,8 @@ mod tests {
     const SLEEPING_JOB: &str = "sleep 600";
     const TEST_PLUGIN: &str = "test-plugin";
     const DEPTH_SEAM: &str = "seam";
+    #[cfg(target_os = "linux")]
+    const REMOVAL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
     /// Every type Lua can own whose `Drop` gives something back.
     enum LuaOwned {
@@ -6630,6 +6638,10 @@ mod tests {
         HighlightWait,
         Painter,
         CompactState,
+        WaitingSend,
+        FileLock,
+        #[cfg(target_os = "linux")]
+        PrivateDir,
     }
 
     const TEST_MODULE: &str = "slow";
@@ -6657,6 +6669,9 @@ mod tests {
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
     #[test_case(LuaOwned::Painter ; "painter")]
     #[test_case(LuaOwned::CompactState ; "compact_state")]
+    #[test_case(LuaOwned::WaitingSend ; "waiting_send")]
+    #[test_case(LuaOwned::FileLock ; "file_lock")]
+    #[cfg_attr(target_os = "linux", test_case(LuaOwned::PrivateDir ; "private_dir"))]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
         let _runtime = HOST_RUNTIME.enter();
         let lua = Lua::new();
@@ -6760,6 +6775,63 @@ mod tests {
                 );
                 owed.paint();
                 assert_eq!(changes.load(Ordering::SeqCst), 1, "the frame still lands");
+            }
+            LuaOwned::WaitingSend => {
+                let id = with_jobs(&lua, |store| {
+                    store.start(JobSpec {
+                        pipe_stdin: true,
+                        ..JobSpec::new(JobOwner::Task(1), SLEEPING_JOB)
+                    })
+                })
+                .unwrap();
+                let writer = || {
+                    with_jobs(&lua, |store| store.stdin_writer(id, Some(1), TEST_PLUGIN)).unwrap()
+                };
+                let room_for_one_empty_send = vec![0; STDIN_QUEUE_BYTES - 2 * size_of::<Vec<u8>>()];
+                assert!(
+                    HOST_RUNTIME
+                        .block_on(writer().send(room_for_one_empty_send))
+                        .is_ok()
+                );
+                let blocked = writer();
+                let mut sending = Box::pin(async move { blocked.send(vec![1]).await });
+                assert!(
+                    sending.as_mut().now_or_never().is_none(),
+                    "the send must wait for room before the collector drops it"
+                );
+
+                drop_in_collector(&lua, sending);
+
+                assert_eq!(
+                    writer().send(Vec::new()).now_or_never(),
+                    Some(Ok(0)),
+                    "the dropped send must hand back its place and the room it held"
+                );
+            }
+            LuaOwned::FileLock => {
+                let file = NamedTempFile::new().unwrap();
+                let lock = || FileLock::try_lock(file.reopen().unwrap());
+                let held = lock().unwrap();
+                assert!(lock().is_err(), "a second handle must see the lock held");
+
+                drop_in_collector(&lua, held);
+
+                assert!(lock().is_ok(), "the lock must be free to take again");
+            }
+            #[cfg(target_os = "linux")]
+            LuaOwned::PrivateDir => {
+                let (base, project) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+                let dir = create_private_dir(base.path(), project.path(), &[]).unwrap();
+                let path = PathBuf::from(&dir.path);
+                assert!(path.is_dir());
+
+                drop_in_collector(&lua, dir);
+
+                let deadline = Instant::now() + TEST_WAKE_TIMEOUT;
+                while path.exists() {
+                    assert!(Instant::now() < deadline, "the directory must be removed");
+                    thread::sleep(REMOVAL_POLL_INTERVAL);
+                }
             }
             LuaOwned::HighlightWait => {
                 let mut cell = TaskCell::new(CancelToken::none(), Some(Instant::now()), None);
