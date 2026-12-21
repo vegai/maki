@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use maki_agent::permissions::PermissionManager;
 use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle};
-use maki_config::{PermissionsConfig, ProjectConfig, UiConfig};
+use maki_config::{PermissionsConfig, ProjectConfig};
 use maki_lua::{
-    EventHandle, HintReader, InputEdit, InputRule, InputRulesReader, KeymapReader,
-    LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal, SyntaxRule, TextEdit,
+    InputEdit, InputRule, LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal,
+    SyntaxRule, TextEdit,
 };
 use maki_providers::{Model, ModelTier};
 use maki_storage::StateDir;
@@ -19,14 +19,13 @@ use ratatui::layout::Rect;
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::OpenSession;
-use crate::app::App;
+use crate::app::{App, AppServices, SessionState};
 use crate::components::streaming_content::StreamingContent;
 use crate::components::tool_display::{RoleStyle, assistant_style, thinking_style};
 use crate::storage_writer::StorageWriter;
 use crate::text_buffer::{Decoration, Mark, RuleSet, VirtTextPos};
 
 const CWD: &str = "/tmp";
-const INPUT_HISTORY_SIZE: usize = 100;
 const PLUGIN: &str = "bench";
 const PROVIDER: &str = "anthropic";
 const MARK_LEN: usize = 6;
@@ -67,23 +66,13 @@ pub fn app(storage: StateDir) -> App {
         Arc::default(),
     ));
     App::new(
-        &model,
-        tab,
-        storage,
+        SessionState::from_session(tab, &model, &storage),
         Arc::default(),
         Arc::default(),
         McpSnapshotReader::empty(),
         McpConfigErrors::new(PathBuf::new()),
-        LuaCommandReader::empty(),
-        KeymapReader::empty(),
-        HintReader::empty(),
-        InputRulesReader::empty(),
-        writer,
-        UiConfig::default(),
-        INPUT_HISTORY_SIZE,
+        &AppServices::disconnected(storage, writer, LuaCommandReader::empty()),
         permissions,
-        Arc::from([]),
-        EventHandle::disconnected_for_test(),
     )
 }
 

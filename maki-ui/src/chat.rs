@@ -17,6 +17,7 @@ use crate::components::{
 use crate::markdown::truncate_output;
 
 use crate::selection::{DocPos, RowPos, Selection};
+use crossterm::event::KeyEvent;
 use jiff::Timestamp;
 use maki_agent::tools::{MAIN_TASK_ID, ToolInvocation, ToolRegistry};
 use maki_agent::types::ALLOWED_BY;
@@ -101,7 +102,7 @@ pub struct Chat {
     /// Parked while another chat is in front, see `App::set_active_chat`.
     pub(crate) draft: Draft,
     pending_turn_usage: Option<String>,
-    messages_panel: MessagesPanel,
+    pub(crate) messages_panel: MessagesPanel,
     /// The ending and the index of the bubble announcing it, so a later, better
     /// informed outcome can fix that bubble instead of appending a second one.
     finish: Option<(TaskOutcome, usize)>,
@@ -388,12 +389,8 @@ impl Chat {
         self.messages_panel.scroll_to_row(doc_row);
     }
 
-    pub fn half_page(&self) -> i32 {
-        self.messages_panel.half_page()
-    }
-
-    pub fn page(&self) -> i32 {
-        self.messages_panel.page()
+    pub fn scroll_key(&mut self, key: KeyEvent) -> bool {
+        self.messages_panel.scroll_key(key)
     }
 
     pub fn win_view(&self) -> WinView {
@@ -404,6 +401,7 @@ impl Chat {
         self.messages_panel.auto_scroll()
     }
 
+    #[cfg(test)]
     pub fn scroll_to_top(&mut self) {
         self.messages_panel.scroll_to_top();
     }

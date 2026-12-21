@@ -114,6 +114,14 @@ local function press(state, keys)
   return Picker.value(state)
 end
 
+case("external_choices_exclude_custom_budgets", function()
+  local model = model_with(HIGH, { { name = MEDIUM }, { name = HIGH } })
+  model.external = true
+  local state = Picker.new(model)
+  eq(state.custom_row, nil)
+  eq(press(state, { "8", "<Up>", "<CR>" }), MEDIUM)
+end)
+
 case("the_picker_opens_on_the_row_the_session_runs", function()
   eq(press(picker_on(MEDIUM), { "<CR>" }), MEDIUM)
 end)

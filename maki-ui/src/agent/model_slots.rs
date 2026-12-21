@@ -37,7 +37,7 @@ pub(crate) struct ModelSlots {
     in_flight: HashMap<Id, (String, u64)>,
 }
 
-type Built = Result<Arc<ModelSlot>, String>;
+pub(crate) type Built = Result<Arc<ModelSlot>, String>;
 
 /// What [`ModelSlots::next_built`] hands to [`ModelSlots::land`].
 pub(crate) type Landed = Result<(Id, Built), JoinError>;
@@ -58,6 +58,12 @@ fn into_slot(
         model,
         provider: Arc::from(provider),
     }))
+}
+
+pub(crate) async fn build_slot(policy: &ModelPolicy, spec: &str, timeouts: Timeouts) -> Built {
+    let mut model = model(policy, spec)?;
+    let provider = from_model_async(&mut model, timeouts).await;
+    into_slot(model, provider)
 }
 
 impl ModelSlots {
@@ -125,11 +131,9 @@ impl ModelSlots {
         }
         let (policy, timeouts) = (Arc::clone(&self.policy), self.timeouts);
         let requested = spec.to_owned();
-        let task = self.building.spawn(async move {
-            let mut model = model(&policy, &requested)?;
-            let provider = from_model_async(&mut model, timeouts).await;
-            into_slot(model, provider)
-        });
+        let task = self
+            .building
+            .spawn(async move { build_slot(&policy, &requested, timeouts).await });
         self.in_flight
             .insert(task.id(), (spec.to_owned(), self.epoch));
     }

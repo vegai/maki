@@ -31,6 +31,7 @@ const RESTRICTED_LABEL: &str = " [restricted]";
 const YOLO_LABEL: &str = " [yolo]";
 const YOLO_DIM_FACTOR: f32 = 0.15;
 
+#[derive(Default)]
 pub struct UsageStats {
     /// The whole session's bill, drawn next to the focused chat's own once
     /// subagents make the two differ.
@@ -94,13 +95,21 @@ impl StatusBar {
     pub fn new(flash_duration: Duration) -> Self {
         let (branch_update_rx, branch_watcher) = watch_branch().unzip();
         Self {
+            branch_update_rx,
+            _branch_watcher: branch_watcher,
+            ..Self::fixed(cwd_branch_label(), flash_duration)
+        }
+    }
+
+    pub(crate) fn fixed(cwd_branch: String, flash_duration: Duration) -> Self {
+        Self {
             flash: None,
             queued: VecDeque::new(),
             started_at: Instant::now(),
-            cwd_branch: cwd_branch_label(),
+            cwd_branch,
             flash_duration,
-            branch_update_rx,
-            _branch_watcher: branch_watcher,
+            branch_update_rx: None,
+            _branch_watcher: None,
         }
     }
 
@@ -287,12 +296,16 @@ impl StatusBar {
                 }
                 rest_spans.extend(yolo_span);
 
-                let context_text = format!(
-                    "  {}/{} ({}%)",
-                    format_tokens(ctx.stats.context_size),
-                    format_tokens(ctx.stats.context_window),
-                    pct,
-                );
+                let context_text = if ctx.stats.context_window == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "  {}/{} ({}%)",
+                        format_tokens(ctx.stats.context_size),
+                        format_tokens(ctx.stats.context_window),
+                        pct,
+                    )
+                };
                 let rest_text = match (
                     ctx.stats.cost,
                     ctx.stats.list_cost,

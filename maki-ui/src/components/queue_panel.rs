@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use crate::components::keybindings::key;
 use crate::theme;
 
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -18,6 +19,26 @@ pub struct QueueEntry<'a> {
     pub color: ratatui::style::Color,
 }
 
+pub(crate) fn handle_key(focus: &mut Option<usize>, len: usize, event: KeyEvent) -> Option<usize> {
+    let selected = focus.as_mut()?;
+    match event.code {
+        KeyCode::Up => *selected = selected.saturating_sub(1),
+        KeyCode::Down if *selected + 1 < len => *selected += 1,
+        KeyCode::Enter => return Some(*selected),
+        KeyCode::Esc => *focus = None,
+        _ if key::QUIT.matches(event) => *focus = None,
+        _ if key::POP_QUEUE.matches(event) => return Some(0),
+        _ => {}
+    }
+    None
+}
+
+pub(crate) fn clamp(focus: &mut Option<usize>, len: usize) {
+    *focus = focus
+        .zip(len.checked_sub(1))
+        .map(|(index, last)| index.min(last));
+}
+
 pub fn height(queue_len: usize) -> u16 {
     if queue_len == 0 {
         0
@@ -31,9 +52,13 @@ pub fn view(frame: &mut Frame, area: Rect, entries: &[QueueEntry], focus: Option
         return;
     }
     let content_width = area.width.saturating_sub(2) as usize;
+    let rows = area.height.saturating_sub(2) as usize;
+    let skip = focus.map_or(0, |index| (index + 1).saturating_sub(rows));
     let lines: Vec<Line> = entries
         .iter()
         .enumerate()
+        .skip(skip)
+        .take(rows)
         .map(|(i, entry)| {
             let flat = entry.text.replace('\n', " ");
             let (style, hint_parts) = if focus == Some(i) {

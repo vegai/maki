@@ -63,6 +63,21 @@ pub struct StorageWriter {
     task: JoinHandle<Vec<MakiId>>,
 }
 
+pub(crate) fn delete_session(
+    dir: &StateDir,
+    id: MakiId,
+    claim: Option<SessionClaim>,
+) -> Result<(), SessionError> {
+    let claim = match claim {
+        Some(claim) => claim,
+        None => SessionClaim::acquire(id, dir)?,
+    };
+    match AppSession::delete(&claim, dir) {
+        Err(e) if e.is_not_found() => Ok(()),
+        result => result,
+    }
+}
+
 impl StorageWriter {
     /// Spawns the writer task, so it needs a runtime.
     pub fn new(dir: StateDir, warn_tx: UnboundedSender<String>) -> Self {
@@ -210,20 +225,9 @@ impl Writer {
                 }
                 Entry::Delete(claim, done) => {
                     self.failing.remove(&id);
-                    done(self.remove(id, claim));
+                    done(delete_session(&self.dir, id, claim));
                 }
             }
-        }
-    }
-
-    fn remove(&self, id: MakiId, claim: Option<SessionClaim>) -> Result<(), SessionError> {
-        let claim = match claim {
-            Some(claim) => claim,
-            None => SessionClaim::acquire(id, &self.dir)?,
-        };
-        match AppSession::delete(&claim, &self.dir) {
-            Err(e) if e.is_not_found() => Ok(()),
-            result => result,
         }
     }
 

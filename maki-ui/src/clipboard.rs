@@ -3,7 +3,9 @@ use arboard::Clipboard;
 #[cfg(target_os = "linux")]
 use arboard::{GetExtLinux, LinuxClipboardKind, SetExtLinux};
 
-pub(crate) enum CopyResult {
+pub(crate) const FLASH_COPIED: &str = "Copied selection";
+
+enum CopyResult {
     Copied,
     Noop,
 }
@@ -56,14 +58,18 @@ impl ClipboardState {
         }
     }
 
-    pub(crate) fn copy_text(&mut self, text: &str) -> Result<CopyResult, String> {
+    pub(crate) fn copy_message(&mut self, text: &str) -> Option<String> {
         let route = self.route;
-        Self::copy_text_impl(
+        match Self::copy_text_impl(
             text,
             route,
             |t| self.copy_native(t),
             terminal::copy_to_clipboard,
-        )
+        ) {
+            Ok(CopyResult::Noop) => None,
+            Ok(CopyResult::Copied) => Some(FLASH_COPIED.into()),
+            Err(e) => Some(format!("Copy failed: {e}")),
+        }
     }
 
     fn copy_text_impl<F, G>(

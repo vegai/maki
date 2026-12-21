@@ -19,7 +19,8 @@ use super::tool_display::{
 };
 use super::{
     BackgroundBadge, BackgroundOutcome, DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER,
-    NoticeDetail, PluginItemRole, ToolRole, ToolStatus, code_view::SectionFlags,
+    NoticeDetail, PluginItemRole, ToolRole, ToolStatus,
+    code_view::{SectionFlags, unified_diff},
 };
 use crate::animation::spinner_str;
 use crate::components::keybindings::key;
@@ -30,6 +31,7 @@ use crate::splash::{ColorTransition, Splash};
 use crate::terminal_image;
 use crate::theme;
 use crate::update;
+use crossterm::event::KeyEvent;
 use maki_config::{ClockFormat, ThinkingLines, ToolOutputLines, UiConfig};
 use ratatui_image::picker::Picker;
 
@@ -187,6 +189,10 @@ impl MessagesPanel {
             task_id: None,
             live_start: 0,
         }
+    }
+
+    pub(crate) fn use_cli_tips(&mut self) {
+        self.idle_splash.use_cli_tips();
     }
 
     pub fn set_restore_channel(&mut self, event_tx: Option<EventSender>) {
@@ -506,6 +512,64 @@ impl MessagesPanel {
             .map(|watch| Arc::clone(watch.buf()))
     }
 
+    pub(crate) fn report_tool(
+        &mut self,
+        id: &str,
+        summary: &str,
+        status: ToolStatus,
+        body: Option<&str>,
+    ) {
+        self.update_tool(id, |msg| {
+            if let DisplayRole::Tool(tool) = &mut msg.role {
+                tool.status = status;
+            }
+            if let Some(body) = body {
+                summary.clone_into(&mut msg.text);
+                if !body.is_empty() {
+                    msg.text.push('\n');
+                    msg.text.push_str(body);
+                }
+            } else {
+                let end = msg.text.find('\n').unwrap_or(msg.text.len());
+                msg.text.replace_range(..end, summary);
+            }
+        });
+    }
+
+    pub(crate) fn scroll_to_tool(&mut self, id: &str) {
+        if let Some(index) = self.cache.find_by_tool_id(id) {
+            self.scroll_to_segment(index);
+        }
+    }
+
+    /// A tool start flushes the preceding preview into the transcript. The
+    /// final answer covers the whole turn, and deltas can have been dropped.
+    pub(crate) fn finish_external_text(&mut self, answer: &str) {
+        self.stream_reset();
+        let start = self
+            .messages
+            .iter()
+            .rposition(|msg| msg.role == DisplayRole::User)
+            .map_or(0, |i| i + 1);
+        let suffix = self.messages[start..]
+            .iter()
+            .filter(|msg| msg.role == DisplayRole::Assistant)
+            .try_fold(answer, |rest, msg| rest.strip_prefix(&msg.text));
+        let remaining = suffix.unwrap_or_else(|| {
+            self.messages
+                .extract_if(start.., |msg| msg.role == DisplayRole::Assistant)
+                .for_each(drop);
+            self.cache.clear();
+            answer
+        });
+        if !remaining.is_empty() {
+            self.push(DisplayMessage::new(
+                DisplayRole::Assistant,
+                remaining.to_owned(),
+            ));
+        }
+    }
+
     pub fn update_tool_summary(&mut self, tool_id: &str, summary: &str) {
         self.update_tool(tool_id, |msg| msg.text = summary.to_owned());
     }
@@ -804,12 +868,18 @@ impl MessagesPanel {
         self.highlight_segment = idx;
     }
 
-    pub fn half_page(&self) -> i32 {
-        self.viewport_height as i32 / 2
-    }
-
-    pub fn page(&self) -> i32 {
-        self.viewport_height.max(1) as i32
+    pub(crate) fn scroll_key(&mut self, event: KeyEvent) -> bool {
+        let page = self.viewport_height.max(1) as i32;
+        match event {
+            _ if key::SCROLL_HALF_UP.matches(event) => self.scroll(page / 2),
+            _ if key::SCROLL_HALF_DOWN.matches(event) => self.scroll(-page / 2),
+            _ if key::SCROLL_PAGE_UP.matches(event) => self.scroll(page),
+            _ if key::SCROLL_PAGE_DOWN.matches(event) => self.scroll(-page),
+            _ if key::SCROLL_TOP.matches(event) => self.scroll_to_top(),
+            _ if key::SCROLL_BOTTOM.matches(event) => self.enable_auto_scroll(),
+            _ => return false,
+        }
+        true
     }
 
     pub fn set_accent(&mut self, color: ratatui::style::Color) {
@@ -1816,7 +1886,7 @@ fn message_style(role: &DisplayRole) -> RoleStyle {
         DisplayRole::Thinking => thinking_style(),
         DisplayRole::Error => error_style(),
         DisplayRole::Done => done_style(),
-        DisplayRole::Notice => notice_style(),
+        DisplayRole::Notice | DisplayRole::Diff => notice_style(),
         DisplayRole::PluginItem(item) => plugin_item_style(item.status),
         DisplayRole::Tool(_) => unreachable!(),
     }
@@ -1966,6 +2036,9 @@ fn build_message_lines(
     body: u16,
     width: u16,
 ) -> Vec<Line<'static>> {
+    if msg.role == DisplayRole::Diff {
+        return unified_diff(&msg.text);
+    }
     let prefix = message_label(msg, style);
     let text = if !msg.images.is_empty() && msg.text == IMAGE_PLACEHOLDER {
         ""

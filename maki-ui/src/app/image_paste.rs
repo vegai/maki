@@ -72,7 +72,7 @@ pub(super) fn take_ready<T>(receivers: &mut Vec<Receiver<T>>) -> Option<T> {
 
 impl App {
     pub(super) fn start_file_image_paste(&mut self, path: PathBuf, media_type: ImageMediaType) {
-        if !self.state.model.supports_vision() {
+        if !self.state.supports_vision() {
             self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
             return;
         }
@@ -88,7 +88,7 @@ impl App {
     /// We only get `Ctrl+V` or an empty paste when the terminal could not
     /// paste for us, so we read the clipboard ourselves.
     pub(super) fn start_clipboard_paste(&mut self) {
-        let vision = self.state.model.supports_vision();
+        let vision = self.state.supports_vision();
         self.paste_rx.push(spawn_read(move || {
             pick_paste(vision, image::load_clipboard_image, clipboard::read_text)
         }));
@@ -106,7 +106,7 @@ impl App {
                     self.pending_actions.extend(actions);
                 }
                 Ok(PastedContent::Image(source)) => {
-                    if !self.state.model.supports_vision() {
+                    if !self.state.supports_vision() {
                         self.status_bar.flash(IMAGE_NOT_SUPPORTED_MSG.into());
                     } else {
                         self.input_box.attach_image(source);

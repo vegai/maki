@@ -7,17 +7,27 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use maki_agent::external::Decision;
 use maki_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
 use maki_config::ToolKey;
 use maki_config::project::TrustState;
+use tokio::sync::oneshot;
 
 use crate::components::Overlay;
 use crate::components::form::{FORM_WRAP, render_form};
 use crate::components::hint_line;
 use crate::components::is_ctrl;
+use crate::components::keybindings::key;
 use crate::components::{Caret, field_line, painted_caret};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
+
+const PERMISSION_TITLE: &str = " Permission Required ";
+const EXTERNAL_HINTS: &[(&str, &str)] = &[
+    (key::CONFIRM_EXTERNAL.label, "Allow once"),
+    ("n", "Reject"),
+    ("Esc", "Cancel"),
+];
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -147,13 +157,18 @@ impl ProjectAnswers {
 struct Request {
     id: String,
     tool: ToolKey,
-    scopes: Vec<String>,
     subagent_id: Option<String>,
-    allow_scopes: Vec<String>,
-    project_answers: ProjectAnswers,
-    /// Set when a plugin escalated the call, so the user sees why they are
-    /// asked about a call their rules might have let through.
-    reason: Option<String>,
+    kind: RequestKind,
+}
+
+enum RequestKind {
+    Tool {
+        scopes: Vec<String>,
+        allow_scopes: Vec<String>,
+        project_answers: ProjectAnswers,
+        reason: Option<String>,
+    },
+    External(ExternalPermission),
 }
 
 /// An answer carries the ask it settles: the agent only accepts one naming the
@@ -169,6 +184,68 @@ pub struct AnsweredRequest {
 struct FieldCaret {
     row: usize,
     caret: Caret,
+}
+
+pub(crate) struct ExternalPermission {
+    question: String,
+    visible: bool,
+    reply: oneshot::Sender<Decision>,
+}
+
+impl ExternalPermission {
+    fn new(action: &str, target: &str, reply: oneshot::Sender<Decision>) -> Self {
+        Self {
+            question: format!("Allow once? {action:?} {target:?}"),
+            visible: false,
+            reply,
+        }
+    }
+
+    fn lines(&self) -> Vec<Line<'static>> {
+        vec![Line::raw(self.question.clone()), hint_line(EXTERNAL_HINTS)]
+    }
+
+    pub fn view(&mut self, frame: &mut Frame, mut area: Rect, ready: bool) -> Rect {
+        let mut lines = self.lines();
+        let rows = Paragraph::new(lines.clone())
+            .wrap(FORM_WRAP)
+            .line_count(area.width.saturating_sub(2))
+            .saturating_add(2);
+        let fits = area.width > 2 && rows <= usize::from(area.height);
+        self.visible = fits && ready;
+        let height = if fits {
+            rows as u16
+        } else {
+            lines = vec![Line::raw(
+                "Resize to review the request or press Esc to cancel",
+            )];
+            area.height
+        };
+        area.height -= height;
+        let prompt = Rect::new(area.x, area.bottom(), area.width, height);
+        render_form(
+            &theme::current(),
+            PERMISSION_TITLE,
+            frame,
+            prompt,
+            lines,
+            (0, 0),
+        );
+        area
+    }
+
+    pub(crate) fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    fn answer(self, key: KeyEvent) {
+        let decision = match key.code {
+            _ if self.visible && key::CONFIRM_EXTERNAL.pressed(key) => Decision::AllowOnce,
+            KeyCode::Char('n') => Decision::RejectOnce,
+            _ => Decision::Cancelled,
+        };
+        let _ = self.reply.send(decision);
+    }
 }
 
 /// Every request parks a tool call until it is answered, so asks that arrive
@@ -230,12 +307,50 @@ impl PermissionPrompt {
         self.queue.push_back(Request {
             id,
             tool,
-            scopes,
             subagent_id,
-            allow_scopes,
-            project_answers,
-            reason,
+            kind: RequestKind::Tool {
+                scopes,
+                allow_scopes,
+                project_answers,
+                reason,
+            },
         });
+    }
+
+    pub(crate) fn push_external(
+        &mut self,
+        id: String,
+        tool: ToolKey,
+        subagent_id: Option<String>,
+        action: &str,
+        target: &str,
+        reply: oneshot::Sender<Decision>,
+    ) {
+        self.queue.push_back(Request {
+            kind: RequestKind::External(ExternalPermission::new(action, target, reply)),
+            id,
+            tool,
+            subagent_id,
+        });
+    }
+
+    pub(crate) fn discard_expired(&mut self) {
+        self.queue.retain(|request| {
+            !matches!(&request.kind, RequestKind::External(prompt) if prompt.reply.is_closed())
+        });
+    }
+
+    pub(crate) fn external_request(&mut self) -> Option<&mut ExternalPermission> {
+        match &mut self.queue.front_mut()?.kind {
+            RequestKind::External(check) => Some(check),
+            RequestKind::Tool { .. } => None,
+        }
+    }
+
+    pub(crate) fn hide_external(&mut self) {
+        if let Some(check) = self.external_request() {
+            check.hide();
+        }
     }
 
     fn reset_entry(&mut self) {
@@ -262,6 +377,17 @@ impl PermissionPrompt {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AnsweredRequest> {
+        if matches!(self.queue.front()?.kind, RequestKind::External(_)) {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('n'))
+                || (is_ctrl(&key) && matches!(key.code, KeyCode::Char('y' | 'c')))
+            {
+                if let RequestKind::External(prompt) = self.queue.pop_front()?.kind {
+                    prompt.answer(key);
+                }
+                self.reset_entry();
+            }
+            return None;
+        }
         let answer = self.key_answer(key)?;
         let request = self.queue.pop_front()?;
         self.reset_entry();
@@ -369,15 +495,21 @@ impl PermissionPrompt {
     fn build_lines_with_caret(&self) -> (Vec<Line<'static>>, Option<FieldCaret>) {
         let Some(Request {
             tool,
-            scopes,
             subagent_id,
-            allow_scopes,
-            project_answers,
-            reason,
+            kind,
             ..
         }) = self.queue.front()
         else {
             return (vec![], None);
+        };
+        let (scopes, allow_scopes, project_answers, reason) = match kind {
+            RequestKind::External(prompt) => return (prompt.lines(), None),
+            RequestKind::Tool {
+                scopes,
+                allow_scopes,
+                project_answers,
+                reason,
+            } => (scopes, allow_scopes, project_answers, reason),
         };
         let (state, buffer) = (&self.state, &self.buffer);
         let t = theme::current();
@@ -500,8 +632,9 @@ impl PermissionPrompt {
     /// Returns the cell the deny field painted its caret in. The row comes
     /// from how far the lines above it wrap, and the cell is reported only if
     /// the frame really holds the caret there.
-    pub fn view(&self, frame: &mut Frame, area: Rect) -> Option<Position> {
-        if !self.is_open() {
+    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Option<Position> {
+        if let Some(check) = self.external_request() {
+            check.hide();
             return None;
         }
         let (lines, field) = self.build_lines_with_caret();
@@ -510,7 +643,7 @@ impl PermissionPrompt {
             .map(|field| lines[..field.row].to_vec())
             .unwrap_or_default();
         let t = theme::current();
-        let inner = render_form(&t, " Permission Required ", frame, area, lines, (0, 0));
+        let inner = render_form(&t, PERMISSION_TITLE, frame, area, lines, (0, 0));
         let field = field?;
         let rows_above = Paragraph::new(lines_above)
             .wrap(FORM_WRAP)
@@ -530,18 +663,22 @@ impl PermissionPrompt {
 mod tests {
     use std::env;
 
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+    use maki_agent::external::Decision;
     use maki_agent::permissions::PermissionAnswer;
     use maki_config::ToolKey;
     use maki_config::project::{TrustQuestion, TrustState};
     use maki_storage::trusted_folders::CanonicalFolder;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use test_case::test_case;
+    use tokio::sync::oneshot;
 
     use super::{
         CONFIRM_ALLOW_PROJECT_HINTS, CONFIRM_ALLOW_PROJECT_SESSION_HINTS,
-        CONFIRM_DENY_PROJECT_HINTS, CONFIRM_DENY_PROJECT_SESSION_HINTS, Overlay, PermissionPrompt,
-        ProjectAnswers, PromptState, QUEUED_NOTICE, TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER,
-        UNTRUSTED_NOTICE,
+        CONFIRM_DENY_PROJECT_HINTS, CONFIRM_DENY_PROJECT_SESSION_HINTS, ExternalPermission,
+        Overlay, PermissionPrompt, ProjectAnswers, PromptState, QUEUED_NOTICE,
+        TRUST_TO_SAVE_NOTICE, UNTRUSTED_DURABLE_ANSWER, UNTRUSTED_NOTICE,
     };
 
     const MAIN_ID: &str = "id";
@@ -588,6 +725,80 @@ mod tests {
             .flat_map(|line| line.spans.iter())
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test_case(None, KeyEventKind::Press, false; "before_first_paint")]
+    #[test_case(Some(1), KeyEventKind::Press, false; "clipped_prompt")]
+    #[test_case(Some(8), KeyEventKind::Repeat, false; "held_key")]
+    #[test_case(Some(8), KeyEventKind::Press, true; "visible_prompt")]
+    fn allow_once_requires_visible_target(height: Option<u16>, kind: KeyEventKind, allowed: bool) {
+        let (reply, mut decision) = oneshot::channel();
+        let mut prompt = ExternalPermission::new("edit", "file.txt", reply);
+        if let Some(height) = height {
+            let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    prompt.view(frame, frame.area(), true);
+                })
+                .unwrap();
+        }
+        prompt.answer(KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+            kind,
+        ));
+        assert_eq!(
+            matches!(decision.try_recv().unwrap(), Decision::AllowOnce),
+            allowed
+        );
+    }
+
+    #[test_case(Some(true); "active_check")]
+    #[test_case(Some(false); "left_tab")]
+    #[test_case(None; "expired_check")]
+    fn worker_check_does_not_consume_or_save_a_native_answer(visible: Option<bool>) {
+        let mut prompt = PermissionPrompt::new();
+        let (reply, mut decision) = oneshot::channel();
+        prompt.push_external(
+            MAIN_ID.into(),
+            ToolKey::native("worker"),
+            None,
+            "check",
+            "cargo test",
+            reply,
+        );
+        push_subagent_ask(&mut prompt);
+        let mut terminal = Terminal::new(TestBackend::new(80, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                prompt
+                    .external_request()
+                    .unwrap()
+                    .view(frame, frame.area(), true);
+            })
+            .unwrap();
+        for letter in ['y', 's', 'a', 'A'] {
+            assert!(prompt.handle_key(key(KeyCode::Char(letter))).is_none());
+            assert!(prompt.is_asking(MAIN_ID));
+        }
+        if let Some(visible) = visible {
+            if !visible {
+                prompt.hide_external();
+            }
+            let approve = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+            assert!(prompt.handle_key(approve).is_none());
+            assert_eq!(
+                matches!(decision.try_recv().unwrap(), Decision::AllowOnce),
+                visible
+            );
+        } else {
+            drop(decision);
+            prompt.discard_expired();
+        }
+        let native = prompt.handle_key(key(KeyCode::Char('y'))).unwrap();
+        assert_eq!(native.id, SUB_ID);
+        assert_eq!(native.answer, PermissionAnswer::AllowOnce);
+        assert!(!prompt.is_open());
     }
 
     fn ctrl_c() -> KeyEvent {

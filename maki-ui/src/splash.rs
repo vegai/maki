@@ -45,6 +45,20 @@ const TIPS: &[Tip] = &[
         "to write your prompt in $EDITOR",
         None,
     ),
+    (
+        "/memory",
+        "to view, edit, and delete persistent notes",
+        Some("/memory"),
+    ),
+    (
+        key::SESSIONS.label,
+        "to pick up where you left off",
+        Some("/sessions"),
+    ),
+    ("/reload", "to apply plugin and config changes", None),
+];
+
+const NATIVE_TIPS: &[Tip] = &[
     ("Tab", "to toggle plan mode", None),
     ("Esc Esc", "to rewind to an earlier prompt", None),
     ("!cmd", "to run a shell command and share its output", None),
@@ -63,17 +77,7 @@ const TIPS: &[Tip] = &[
         "to ask something without interrupting the session",
         None,
     ),
-    (
-        "/memory",
-        "to view, edit, and delete persistent notes",
-        Some("/memory"),
-    ),
     ("/cd", "to switch to a different directory", None),
-    (
-        key::SESSIONS.label,
-        "to pick up where you left off",
-        Some("/sessions"),
-    ),
     ("/compact", "with a hint to steer what gets kept", None),
     (
         "/thinking",
@@ -85,7 +89,6 @@ const TIPS: &[Tip] = &[
         "to let code_execution spawn subagents",
         Some("/tasks"),
     ),
-    ("/reload", "to apply plugin and config changes", None),
 ];
 
 const COLOR_TRANSITION_SECS: f32 = 0.4;
@@ -189,6 +192,7 @@ pub struct Splash {
     field_offset: f32,
     animate: bool,
     tip_seed: usize,
+    extra_tips: &'static [Tip],
     latest_version: Option<&'static str>,
 }
 
@@ -208,8 +212,13 @@ impl Splash {
             field_offset: (u64::from_le_bytes(rng) % 10_000) as f32,
             animate,
             tip_seed,
+            extra_tips: NATIVE_TIPS,
             latest_version: None,
         }
+    }
+
+    pub(crate) fn use_cli_tips(&mut self) {
+        self.extra_tips = &[];
     }
 
     /// The update check answers long after the splash is first painted, and
@@ -456,7 +465,7 @@ impl Splash {
         if tip_y >= area.y + area.height {
             return;
         }
-        let Some(&(label, desc, _)) = pick_tip(self.tip_seed, lua_commands) else {
+        let Some(&(label, desc, _)) = pick_tip(self.tip_seed, self.extra_tips, lua_commands) else {
             return;
         };
         let theme = theme::current();
@@ -484,9 +493,13 @@ fn centred_x(area: Rect, width: u16) -> u16 {
     area.x + area.width.saturating_sub(width) / 2
 }
 
-fn pick_tip(seed: usize, lua_commands: &[LuaCommandInfo]) -> Option<&'static Tip> {
+fn pick_tip(
+    seed: usize,
+    extra: &'static [Tip],
+    lua_commands: &[LuaCommandInfo],
+) -> Option<&'static Tip> {
     let available = || {
-        TIPS.iter().filter(|(_, _, needs)| {
+        TIPS.iter().chain(extra).filter(|(_, _, needs)| {
             needs.is_none_or(|name| lua_commands.iter().any(|c| c.name.as_ref() == name))
         })
     };
@@ -644,8 +657,9 @@ mod tests {
             max_args: 0,
         }];
         let lua_commands: &[LuaCommandInfo] = if loaded { &thinking } else { &[] };
-        let shown = (0..TIPS.len()).any(|seed| {
-            pick_tip(seed, lua_commands).is_some_and(|(label, ..)| *label == THINKING_COMMAND)
+        let shown = (0..TIPS.len() + NATIVE_TIPS.len()).any(|seed| {
+            pick_tip(seed, NATIVE_TIPS, lua_commands)
+                .is_some_and(|(label, ..)| *label == THINKING_COMMAND)
         });
         assert_eq!(shown, loaded);
     }

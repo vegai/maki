@@ -70,6 +70,42 @@ pub struct BuiltinCommand {
     pub plugin_access: PluginAccess,
 }
 
+pub(crate) type BuiltinGroups = &'static [&'static [BuiltinCommand]];
+
+pub(crate) const EXIT_COMMAND: &str = "/exit";
+pub(crate) const HELP_COMMAND: &str = "/help";
+pub(crate) const THEME_COMMAND: &str = "/theme";
+pub(crate) const EXIT: BuiltinCommand = view_command(EXIT_COMMAND, "Exit the application");
+pub(crate) const HELP: BuiltinCommand = view_command(HELP_COMMAND, "Show keybindings");
+pub(crate) const THEME: BuiltinCommand = view_command(THEME_COMMAND, "Switch color theme");
+
+const fn view_command(name: &'static str, description: &'static str) -> BuiltinCommand {
+    BuiltinCommand {
+        name,
+        description,
+        max_args: 0,
+        bang: false,
+        plugin_access: PluginAccess::Open,
+    }
+}
+
+pub(crate) const LEGACY_AGENT: BuiltinCommand = BuiltinCommand {
+    name: "/agent",
+    description: "Use /model to choose a model",
+    max_args: 2,
+    bang: false,
+    plugin_access: PluginAccess::UserOnly,
+};
+pub(crate) const MODEL_PICKER: BuiltinCommand = BuiltinCommand {
+    name: "/model",
+    description: "Switch model",
+    max_args: 1,
+    bang: false,
+    plugin_access: CHANGES_SETTINGS,
+};
+pub(crate) const USAGE: BuiltinCommand = view_command("/usage", "Show token usage breakdown");
+pub(crate) const QUEUE: BuiltinCommand = view_command("/queue", "Remove items from queue");
+
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
         name: "/compact",
@@ -92,41 +128,11 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         bang: false,
         plugin_access: WRITES_SESSION,
     },
-    BuiltinCommand {
-        name: "/help",
-        description: "Show keybindings",
-        max_args: 0,
-        bang: false,
-        plugin_access: PluginAccess::Open,
-    },
-    BuiltinCommand {
-        name: "/usage",
-        description: "Show token usage breakdown",
-        max_args: 0,
-        bang: false,
-        plugin_access: PluginAccess::Open,
-    },
-    BuiltinCommand {
-        name: "/queue",
-        description: "Remove items from queue",
-        max_args: 0,
-        bang: false,
-        plugin_access: PluginAccess::Open,
-    },
-    BuiltinCommand {
-        name: "/model",
-        description: "Switch model",
-        max_args: 0,
-        bang: false,
-        plugin_access: CHANGES_SETTINGS,
-    },
-    BuiltinCommand {
-        name: "/theme",
-        description: "Switch color theme",
-        max_args: 0,
-        bang: false,
-        plugin_access: PluginAccess::Open,
-    },
+    HELP,
+    USAGE,
+    QUEUE,
+    MODEL_PICKER,
+    THEME,
     BuiltinCommand {
         name: "/mcp",
         description: "Configure MCP servers",
@@ -157,7 +163,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     },
     BuiltinCommand {
         name: "/yolo",
-        description: "Toggle YOLO mode (skip all permission prompts)",
+        description: "Toggle YOLO mode for this session",
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,
@@ -183,13 +189,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         bang: false,
         plugin_access: CHANGES_SETTINGS,
     },
-    BuiltinCommand {
-        name: "/exit",
-        description: "Exit the application",
-        max_args: 0,
-        bang: false,
-        plugin_access: PluginAccess::Open,
-    },
+    EXIT,
     BuiltinCommand {
         name: "/reload",
         description: "Reload plugins and config (! stops background tasks)",
@@ -272,6 +272,7 @@ pub struct CommandPalette {
     selected: usize,
     scroll_offset: usize,
     filtered: Vec<Match>,
+    builtins: BuiltinGroups,
     custom: Arc<[CustomCommand]>,
     mcp_reader: McpSnapshotReader,
     mcp_prompts: Vec<McpPromptInfo>,
@@ -286,7 +287,22 @@ pub struct CommandPalette {
 }
 
 impl CommandPalette {
+    #[cfg(test)]
     pub fn new(
+        custom_commands: Arc<[CustomCommand]>,
+        mcp_reader: McpSnapshotReader,
+        lua_reader: LuaCommandReader,
+    ) -> Self {
+        Self::with_builtins(
+            &[BUILTIN_COMMANDS, &[LEGACY_AGENT]],
+            custom_commands,
+            mcp_reader,
+            lua_reader,
+        )
+    }
+
+    pub(crate) fn with_builtins(
+        builtins: BuiltinGroups,
         custom_commands: Arc<[CustomCommand]>,
         mcp_reader: McpSnapshotReader,
         lua_reader: LuaCommandReader,
@@ -299,12 +315,13 @@ impl CommandPalette {
         let lua_generation = lua_snap.generation;
         let lua_commands = lua_snap.commands.clone();
 
-        let nucleo = Self::build_nucleo(&custom_commands, &prompts, &lua_commands);
+        let nucleo = Self::build_nucleo(builtins, &custom_commands, &prompts, &lua_commands);
         Self {
             synced_version: None,
             selected: 0,
             scroll_offset: 0,
             filtered: Vec::new(),
+            builtins,
             custom: custom_commands,
             mcp_reader,
             mcp_prompts: prompts,
@@ -322,15 +339,19 @@ impl CommandPalette {
     /// Every command the palette knows, in display order. The one place that
     /// enumerates the four sources: matching and name lookup both read it.
     fn items<'a>(
+        builtins: BuiltinGroups,
         custom_commands: &'a [CustomCommand],
         mcp_prompts: &'a [McpPromptInfo],
         lua_commands: &'a [LuaCommandInfo],
     ) -> impl Iterator<Item = CommandItem> + 'a {
-        let builtins = BUILTIN_COMMANDS.iter().map(|cmd| CommandItem {
-            name: cmd.name.to_string(),
-            max_args: cmd.max_args,
-            command_type: CommandType::Builtin(cmd),
-        });
+        let builtins = builtins
+            .iter()
+            .flat_map(|group| group.iter())
+            .map(|cmd| CommandItem {
+                name: cmd.name.to_string(),
+                max_args: cmd.max_args,
+                command_type: CommandType::Builtin(cmd),
+            });
         let prompt_commands =
             PromptCommand::catalog(custom_commands, mcp_prompts).map(|(i, command)| CommandItem {
                 name: command.slash_name(),
@@ -349,6 +370,7 @@ impl CommandPalette {
     }
 
     fn build_nucleo(
+        builtins: BuiltinGroups,
         custom_commands: &[CustomCommand],
         mcp_prompts: &[McpPromptInfo],
         lua_commands: &[LuaCommandInfo],
@@ -356,7 +378,7 @@ impl CommandPalette {
         let nucleo = Nucleo::new(Config::DEFAULT, Arc::new(|| {}), None, 1);
         let injector = nucleo.injector();
 
-        for item in Self::items(custom_commands, mcp_prompts, lua_commands) {
+        for item in Self::items(builtins, custom_commands, mcp_prompts, lua_commands) {
             injector.push(item, |item, cols| {
                 cols[0] = Utf32String::from(item.name.as_str());
             });
@@ -384,6 +406,24 @@ impl CommandPalette {
             }
             KeyCode::Enter => match self.confirm(input.value()) {
                 Some(cmd) => {
+                    if matches!(
+                        cmd.name.as_str(),
+                        "/yolo"
+                            | "/usage"
+                            | "/close"
+                            | EXIT_COMMAND
+                            | "/compact"
+                            | "/apply"
+                            | "/discard"
+                    ) && input.value().split_whitespace().next() != Some(&cmd.name)
+                    {
+                        let mut text = cmd.name;
+                        if !cmd.args.is_empty() {
+                            text.push(' ');
+                            text.push_str(&cmd.args);
+                        }
+                        return CommandAction::Complete(text);
+                    }
                     self.close();
                     CommandAction::Execute(cmd)
                 }
@@ -452,7 +492,12 @@ impl CommandPalette {
             self.mcp_prompts = mcp_snap.prompts.clone();
             self.lua_generation = lua_snap.generation;
             self.lua_commands = lua_snap.commands.clone();
-            self.nucleo = Self::build_nucleo(&self.custom, &self.mcp_prompts, &self.lua_commands);
+            self.nucleo = Self::build_nucleo(
+                self.builtins,
+                &self.custom,
+                &self.mcp_prompts,
+                &self.lua_commands,
+            );
         }
         let Some(stripped) = sent_text(input).strip_prefix(COMMAND_PREFIX) else {
             self.filtered.clear();
@@ -479,9 +524,8 @@ impl CommandPalette {
             false,
         );
 
-        self.tick();
-
         let typed = format!("/{cmd_word}");
+        self.tick(&typed);
         match self
             .filtered
             .iter()
@@ -502,11 +546,11 @@ impl CommandPalette {
         }
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self, typed: &str) {
         loop {
             let status = self.nucleo.tick(TICK_TIMEOUT_MS);
             if status.changed {
-                self.refresh_matches();
+                self.refresh_matches(typed);
             }
             if !status.running {
                 break;
@@ -514,7 +558,7 @@ impl CommandPalette {
         }
     }
 
-    fn refresh_matches(&mut self) {
+    fn refresh_matches(&mut self, typed: &str) {
         let snapshot = self.nucleo.snapshot();
         let pattern = snapshot.pattern();
         let has_pattern = !pattern.column_pattern(0).atoms.is_empty();
@@ -525,6 +569,10 @@ impl CommandPalette {
             let cmd_item = &item.data;
             let col = &item.matcher_columns[0];
 
+            if cmd_item.name == LEGACY_AGENT.name && !typed.eq_ignore_ascii_case(LEGACY_AGENT.name)
+            {
+                continue;
+            }
             if self.current_arg_count > cmd_item.max_args {
                 continue;
             }
@@ -643,8 +691,13 @@ impl CommandPalette {
     /// alias names one command on purpose, and a typo should report itself
     /// instead of running the closest neighbor.
     fn find_item(&self, name: &str) -> Option<CommandItem> {
-        Self::items(&self.custom, &self.mcp_prompts, &self.lua_commands)
-            .find(|item| item.name.eq_ignore_ascii_case(name))
+        Self::items(
+            self.builtins,
+            &self.custom,
+            &self.mcp_prompts,
+            &self.lua_commands,
+        )
+        .find(|item| item.name.eq_ignore_ascii_case(name))
     }
 
     /// Hands back the registered spelling, because that is the only one

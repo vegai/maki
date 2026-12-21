@@ -69,7 +69,19 @@ const DEFAULT_CHOICE: usize = 1;
 /// Asks, and answers `NotNow` if anything at all goes wrong. There is no path
 /// through this module that yields `Trust` without a keypress that says so.
 pub fn ask_trust(question: &TrustQuestion) -> TrustAnswer {
+    ask(TrustCard::new(question))
+}
+
+pub fn ask_agent_trust(question: &TrustQuestion, model: &str) -> TrustAnswer {
     let mut card = TrustCard::new(question);
+    card.body.insert(
+        0,
+        format!("{model} can read project files and send their contents to its service."),
+    );
+    ask(card)
+}
+
+fn ask(mut card: TrustCard) -> TrustAnswer {
     match draw_and_read(&mut card) {
         Ok(answer) => answer,
         Err(error) => {

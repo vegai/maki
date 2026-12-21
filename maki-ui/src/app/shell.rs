@@ -92,6 +92,10 @@ impl ShellState {
         &self.active_ids
     }
 
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.active_ids.is_empty() || !self.pending_results.is_empty()
+    }
+
     pub fn release_id(&mut self, id: &str) {
         self.active_ids.remove(id);
     }

@@ -1,7 +1,9 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use color_eyre::Result;
+use color_eyre::eyre::{Context, bail};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
 use maki_storage::input_history::InputHistory;
@@ -9,17 +11,42 @@ use maki_storage::paths;
 
 use super::{
     AGENT_BUSY_MSG, App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
-    FAST_PENDING_MSG, MAX_COMMAND_DEPTH, QueuedMessage, UNKNOWN_COMMAND_PREFIX, WORKFLOW_OFF_MSG,
-    WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
+    FAST_PENDING_MSG, MAIN_CHAT, MAX_COMMAND_DEPTH, QueuedMessage, UNKNOWN_COMMAND_PREFIX,
+    WORKFLOW_OFF_MSG, WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
 };
-use crate::components::command::ParsedCommand;
+use crate::components::command::{HELP_COMMAND, ParsedCommand, THEME_COMMAND, USER_ONLY_SUFFIX};
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::{Action, ExitRequest, Status};
+use crate::external::{Command as ExternalCommand, HISTORY_ONLY};
 use maki_config::{PermissionRule, PermissionTarget, RuleOrigin};
 
 const PERMISSION_RULE_GONE_MSG: &str = "Permission rule not found";
 
 impl App {
+    pub(super) fn resolve_command(
+        &self,
+        name: &str,
+        caller: &PluginReach,
+    ) -> Result<String, String> {
+        let resolved = self.command_palette.resolve_for_plugin(name, caller)?;
+        if self.is_cli() {
+            if matches!(
+                resolved.as_str(),
+                EXIT_COMMAND | "/usage" | "/compact" | "/new" | "/model"
+            ) {
+                return Err(format!("{resolved}{USER_ONLY_SUFFIX}"));
+            }
+            if self
+                .command_palette
+                .find_custom_command(&resolved)
+                .is_some()
+            {
+                self.check_cli_plugin_prompt()?;
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Entry point for `maki.api.run_command`: splits a command line into the
     /// name and args the input bar would hand over, leading slash optional.
     /// `Err` means nothing ran at all, so the Lua caller can say why.
@@ -36,17 +63,59 @@ impl App {
         let (name, args) = trimmed
             .split_once(char::is_whitespace)
             .unwrap_or((trimmed, ""));
-        let resolved = self
-            .command_palette
-            .resolve_for_plugin(&format!("/{}", name.trim_start_matches('/')), caller)?;
-        Ok(self.execute_command(
-            ParsedCommand {
-                name: resolved,
-                args: args.trim().to_string(),
-                bang: false,
-            },
-            depth,
-        ))
+        let resolved =
+            self.resolve_command(&format!("/{}", name.trim_start_matches('/')), caller)?;
+        let cmd = ParsedCommand {
+            name: resolved,
+            args: args.trim().to_string(),
+            bang: false,
+        };
+        self.dispatch_command(cmd, Some((depth, caller)))
+    }
+
+    pub(super) fn dispatch_command(
+        &mut self,
+        cmd: ParsedCommand,
+        lua: Option<(u8, &PluginReach)>,
+    ) -> Result<Vec<Action>, String> {
+        if cmd.name.starts_with("/project:") || cmd.name.starts_with("/user:") {
+            let Some(template) = self.command_palette.find_custom_command(&cmd.name) else {
+                return Err(format!("{UNKNOWN_COMMAND_PREFIX} {}", cmd.name));
+            };
+            let text = template.render(&cmd.args);
+            if self.is_cli() {
+                if let Some((_, caller)) = lua {
+                    return self.prompt_cli(text, caller).map(|_| Vec::new());
+                }
+                let writers = self.input_box.buffer.writers().clone();
+                self.clear_command();
+                return self
+                    .send_cli_custom(text, writers)
+                    .map_err(|error| error.to_string());
+            }
+            if lua.is_none() {
+                self.clear_command();
+            }
+            return Ok(self.submit_or_queue(QueuedMessage {
+                text,
+                images: Vec::new(),
+            }));
+        }
+        let actions = if self.is_cli() {
+            self.cli_command(&cmd).map_err(|error| error.to_string())?
+        } else {
+            None
+        };
+        if lua.is_none() {
+            self.clear_command();
+        }
+        Ok(actions.unwrap_or_else(|| self.execute_command(cmd, lua.map_or(0, |(depth, _)| depth))))
+    }
+
+    fn clear_command(&mut self) {
+        // Clear first, or the command becomes the subagent chat's draft.
+        self.input_box.discard();
+        self.set_active_chat(MAIN_CHAT);
     }
 
     /// {depth} is the `maki.api.run_command` hop count, forwarded to a Lua
@@ -62,7 +131,7 @@ impl App {
                 self.mark_compacting();
                 vec![Action::Compact(instructions)]
             }
-            "/help" => self.run_builtin(BuiltinAction::Help),
+            HELP_COMMAND => self.run_builtin(BuiltinAction::Help),
             "/usage" => {
                 self.toggle_prompt(self.usage_modal.is_open(), |app| app.usage_modal.toggle());
                 if self.usage_modal.is_open() {
@@ -86,8 +155,19 @@ impl App {
                 self.queue.set_focus();
                 vec![]
             }
+            "/agent" if cmd.args.trim() == "native" => vec![],
+            "/agent" => match ExternalCommand::agent(&cmd.args) {
+                Ok(command) => vec![Action::External(command)],
+                Err(error) => {
+                    self.flash(error.to_string());
+                    Vec::new()
+                }
+            },
+            "/model" if cmd.args.trim().contains('/') => {
+                vec![Action::ChangeModel(cmd.args.trim().into())]
+            }
             "/model" => self.run_builtin(BuiltinAction::ModelPicker),
-            "/theme" => {
+            THEME_COMMAND => {
                 self.theme_picker.open();
                 vec![]
             }
@@ -102,6 +182,7 @@ impl App {
             "/cd" => self.cmd_cd(&cmd.args),
             "/yolo" => {
                 let enabled = self.permissions.toggle_yolo();
+                self.checkpoint_now();
                 let msg = if enabled { YOLO_ON_MSG } else { YOLO_OFF_MSG };
                 self.flash(msg.into());
                 vec![]
@@ -149,9 +230,6 @@ impl App {
                         vec![]
                     }
                 }
-            }
-            name if name.starts_with("/project:") || name.starts_with("/user:") => {
-                self.execute_custom_command(name, &cmd.args)
             }
             name if self.command_palette.find_mcp_prompt(name).is_some() => {
                 self.execute_mcp_prompt(name, &cmd.args)
@@ -222,17 +300,6 @@ impl App {
         }
     }
 
-    fn execute_custom_command(&mut self, name: &str, args: &str) -> Vec<Action> {
-        let Some(cmd) = self.command_palette.find_custom_command(name) else {
-            self.flash(format!("{UNKNOWN_COMMAND_PREFIX} {name}"));
-            return vec![];
-        };
-        self.submit_or_queue(QueuedMessage {
-            text: cmd.render(args),
-            images: Vec::new(),
-        })
-    }
-
     fn cmd_cd(&mut self, args: &str) -> Vec<Action> {
         let path = if args.is_empty() {
             paths::home().unwrap_or_default()
@@ -249,32 +316,49 @@ impl App {
                 None => PathBuf::from(args),
             }
         };
-        self.save_input_history();
-        match env::set_current_dir(&path) {
-            Ok(()) => {
-                if let Ok(canonical) = env::current_dir() {
-                    let max_entries = self.input_box.history().max_entries();
-                    self.input_box.set_history(InputHistory::load(
-                        &self.storage,
-                        &canonical,
-                        max_entries,
-                    ));
-                    self.state
-                        .session_mut()
-                        .set_cwd(canonical.to_string_lossy().into_owned());
-                    if let Some(cell) = &self.usage_cwd {
-                        cell.store(Arc::new(canonical.to_string_lossy().into_owned()));
-                    }
-                    self.fire_session_event(HostEvent::SessionCwdChanged {
-                        cwd: &canonical.to_string_lossy(),
-                    });
+        match path.canonicalize() {
+            Ok(target) if target.is_dir() => {
+                if env::current_dir().ok().as_ref() != Some(&target) {
+                    return vec![Action::ChangeDirectory(target)];
                 }
-                self.status_bar.refresh_cwd();
-                self.flash(format!("cd {}", path.display()))
             }
-            Err(e) => self.flash(format!("cd: {e}")),
+            Ok(_) => self.flash(format!("cd: not a directory: {}", path.display())),
+            Err(err) => self.flash(format!("cd: {err}")),
         }
         vec![]
+    }
+
+    pub(crate) fn change_directory(&mut self, path: &Path) -> Result<()> {
+        self.save_input_history();
+        env::set_current_dir(path).wrap_err_with(|| format!("cd {}", path.display()))?;
+        let current = env::current_dir();
+        if self.is_cli()
+            && (current.as_deref().ok() != Some(path)
+                || !self.permissions.project_config().still_trusted(path))
+        {
+            env::set_current_dir(&*self.permissions.cwd())
+                .context("cd: restore previous directory")?;
+            bail!("The target directory changed. Select it again.");
+        }
+        let path = current.context("cd: resolve new directory")?;
+        if !self.is_cli() {
+            let max_entries = self.input_box.history().max_entries();
+            self.input_box
+                .set_history(InputHistory::load(&self.storage, &path, max_entries));
+            self.state
+                .session_mut()
+                .set_cwd(path.to_string_lossy().into_owned());
+        }
+        if let Some(cell) = &self.usage_cwd {
+            cell.store(Arc::new(path.to_string_lossy().into_owned()));
+        }
+        self.permissions.set_cwd(path.clone());
+        self.fire_session_event(HostEvent::SessionCwdChanged {
+            cwd: &path.to_string_lossy(),
+        });
+        self.status_bar.refresh_cwd();
+        self.flash(format!("cd {}", path.display()));
+        Ok(())
     }
 
     fn open_permissions(&mut self) -> Vec<Action> {
@@ -295,14 +379,11 @@ impl App {
         action: PermissionsPickerAction,
     ) -> Vec<Action> {
         match action {
-            PermissionsPickerAction::Delete(entry) => self.delete_permission_rule(entry),
-            PermissionsPickerAction::Consumed | PermissionsPickerAction::Close => vec![],
-        }
-    }
-
-    fn delete_permission_rule(&mut self, entry: PermissionEntry) -> Vec<Action> {
-        match entry.layer {
-            RuleLayer::Session => {
+            PermissionsPickerAction::Delete(_) if self.is_cli_history() => {
+                self.flash(HISTORY_ONLY.into());
+                vec![]
+            }
+            PermissionsPickerAction::Delete(entry) if entry.layer == RuleLayer::Session => {
                 if self.permissions.remove_session_rule(&entry.rule) {
                     self.checkpoint_now();
                     self.refresh_permissions_picker();
@@ -311,21 +392,25 @@ impl App {
                 }
                 vec![]
             }
-            RuleLayer::Global => {
-                self.remove_saved_permission(&entry.rule, PermissionTarget::Global)
+            PermissionsPickerAction::Delete(entry) => {
+                vec![Action::RemoveSavedPermission(Box::new(entry))]
             }
-            RuleLayer::Project => {
-                let target = PermissionTarget::Project(self.permissions.project_config().clone());
-                self.remove_saved_permission(&entry.rule, target)
-            }
+            PermissionsPickerAction::Consumed | PermissionsPickerAction::Close => vec![],
         }
     }
 
-    fn remove_saved_permission(
+    pub(crate) fn remove_saved_permission(
         &mut self,
-        rule: &PermissionRule,
-        target: PermissionTarget,
-    ) -> Vec<Action> {
+        entry: PermissionEntry,
+    ) -> Option<PermissionRule> {
+        let target = match entry.layer {
+            RuleLayer::Global => PermissionTarget::Global,
+            RuleLayer::Project => {
+                PermissionTarget::Project(self.permissions.project_config().clone())
+            }
+            RuleLayer::Session => return None,
+        };
+        let rule = entry.rule;
         match maki_config::remove_permission_rule(
             &rule.tool,
             rule.scope.as_deref(),
@@ -333,22 +418,13 @@ impl App {
             &target,
         ) {
             Ok(true) => {
-                // An "always" answer saved the rule here *and* for this
-                // session, and the reload hands the session over with its
-                // rules, so the copy has to go with the file entry.
-                self.permissions.remove_session_rule(rule);
-                self.saved_rule_removals.push(rule.clone());
-                self.quit_with(ExitRequest::Reload)
+                self.request_exit(ExitRequest::Reload);
+                return Some(rule);
             }
-            Ok(false) => {
-                self.flash(PERMISSION_RULE_GONE_MSG.into());
-                vec![]
-            }
-            Err(e) => {
-                self.flash(e);
-                vec![]
-            }
+            Ok(false) => self.flash(PERMISSION_RULE_GONE_MSG.into()),
+            Err(e) => self.flash(e),
         }
+        None
     }
 
     fn permission_entries(&self) -> (Vec<PermissionEntry>, Option<String>) {
@@ -417,8 +493,8 @@ impl App {
             self.flash(format!("context: {CONTEXT_USAGE}, got {arg:?}"));
             return vec![];
         };
-        let spec = self.state.model.spec();
-        if let Err(error) = maki_config::providers::set_model_context_window(&spec, window) {
+        let spec = &self.state.session.model;
+        if let Err(error) = maki_config::providers::set_model_context_window(spec, window) {
             self.flash(format!("context: {error}"));
             return vec![];
         }
@@ -430,8 +506,11 @@ impl App {
     }
 
     fn context_status(&self) -> String {
-        let effective = self.state.model.context_window;
-        let spec = self.state.model.spec();
+        let Some(model) = self.state.native_model() else {
+            return self.cli_context();
+        };
+        let effective = model.context_window;
+        let spec = &self.state.session.model;
         let catalog = self.state.catalog_context_window();
         match self.state.context_window {
             Some(_cap) if effective < catalog => {

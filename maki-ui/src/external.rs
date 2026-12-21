@@ -1,0 +1,3816 @@
+mod browser;
+mod commands;
+mod handoff;
+mod reload;
+mod review;
+pub use self::reload::{Reopen, session_owner};
+mod tools;
+
+use self::review::{Discard, Review, ReviewMode};
+use self::tools::ToolRow;
+use maki_agent::agent::load_instruction_text;
+use maki_agent::permissions::PermissionManager;
+use std::mem;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::agent::model_slots::build_slot;
+use crate::components::model_picker::{ModelPicker, ModelPickerAction, PickerMemory};
+use arc_swap::ArcSwapOption;
+use color_eyre::eyre::{bail, eyre};
+use color_eyre::{Report, Result};
+use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use maki_agent::external::{
+    CODE, Choices, Descriptor, Event, Open, Operation, Outcome, Progress, READ, RESEARCH, Session,
+    SessionError, SessionInfo, Status, Turn, Usage,
+};
+use maki_agent::{CancelToken, McpConfigErrors, McpSnapshotReader, ModelSlot, UiWaker};
+use maki_config::{InstructionsConfig, ModelPolicy, ToolKey, UiConfig};
+use maki_lua::session_snapshot::STATUS_IDLE;
+use maki_lua::{InputMode, PackPlan, PluginHost, PluginReach, SessionEndReason, UiAction, UiReply};
+
+pub(crate) use self::commands::Command;
+use maki_providers::model::EXTERNAL_PREFIX;
+use maki_providers::model_registry;
+use maki_providers::models_cache::ModelList;
+use maki_providers::provider::startup_model_specs;
+use maki_providers::{ContentBlock, Message, Model, Role, Timeouts};
+use maki_storage::StateDir;
+use maki_storage::id::MakiId;
+use maki_storage::input_history::InputHistory;
+use maki_storage::model::{read_expanded_providers, read_recents};
+use maki_storage::sessions::{ExternalIdentity, ExternalMeta, StoredMode};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Style};
+use ratatui::widgets::{Paragraph, Wrap};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
+use tracing::warn;
+
+use crate::OpenSession;
+use crate::app::session_state::rules_to_stored;
+use crate::app::{App, AppServices, Backend, Mode, SessionState};
+use crate::backend::Tui;
+use crate::components::input::{COMMAND_PREFIX, InputBox, Placeholder, sent_text};
+use crate::components::keybindings::key;
+use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::status_bar::UsageStats;
+use crate::components::{
+    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Status as UiStatus,
+};
+use crate::event_loop::{
+    PendingFocus, SessionRuntime, SessionStatus, Ui, UiDriver, UiState, Wake, Workspace, drive,
+    persist_pick,
+};
+use crate::input::InputReader;
+use crate::present::{Caret, present};
+use crate::repaint::Cadence;
+use crate::text_buffer::{Writers, sanitize};
+
+const EDIT_HINT: &str = "Ready   Tab for Build · private copy";
+const PLAN_HINT: &str = "Ready   Private copy · Tab for Plan";
+const TOOL_LIMIT: usize = 64;
+const TOOL_LABEL_LIMIT: usize = 256;
+const ALLOWANCE_UNAVAILABLE: &str = "Allowance unavailable";
+const COMPACT_UNAVAILABLE: &str = "Compaction unavailable for this session";
+const COMPACTING: &str = "Compacting context   Esc cancel";
+const COMPACTED: &str = "Context compacted";
+const CONTROL_BUSY: &str = "Wait for the current command or press Esc to cancel";
+const PREVIEW_LIMIT: usize = 65536;
+const QUEUE_LIMIT: usize = 16;
+pub(crate) const RELOAD_DRAFTS: &str = "Finish queued prompts and clear drafts before reloading";
+const TRUST_CHANGED: &str = "Project trust changed. Review the project and restart Maki.";
+const SHUTDOWN_FAILED: &str = "CLI shutdown unconfirmed. Restart Maki before changing directory.";
+const DISCONNECTED: &str = "Disconnected. Choose a model with /model.";
+
+pub(crate) const HISTORY_ONLY: &str = "Start a fresh session with /model.";
+const HISTORY_REVIEW: &str = "/review to inspect changes";
+
+pub enum Handoff {
+    Native {
+        tabs: Box<Tabs>,
+        native: Option<Box<OpenSession>>,
+    },
+    Reload {
+        tabs: Reopen,
+        pack: Option<PackPlan>,
+    },
+}
+
+pub enum Selection {
+    Start {
+        tab: Box<OpenSession>,
+        name: String,
+        profile: Option<String>,
+        picked: Option<InitialModel>,
+        initial: Option<String>,
+    },
+    Reload(Reopen),
+}
+
+pub struct InitialModel {
+    pub spec: String,
+    driver: Option<Box<UiDriver>>,
+}
+
+impl InitialModel {
+    /// The folder trust card takes over the TTY and may reload UI settings.
+    pub fn release_terminal(&mut self) {
+        self.driver = None;
+    }
+}
+
+pub struct Project<'a> {
+    pub services: &'a AppServices,
+    pub agents: Vec<Descriptor>,
+    pub permissions: Arc<PermissionManager>,
+    pub instructions: &'a InstructionsConfig,
+    pub max_log_bytes: u64,
+    pub timeouts: Timeouts,
+    pub policy: &'a ModelPolicy,
+}
+
+fn shutdown_unconfirmed(error: &Report) -> bool {
+    matches!(
+        error.downcast_ref::<SessionError>(),
+        Some(SessionError::ShutdownUnconfirmed)
+    )
+}
+
+struct Connection {
+    session: Session,
+    closed: oneshot::Receiver<()>,
+}
+
+impl Connection {
+    async fn reconnect(self, meta: &ExternalMeta) -> Result<Option<Self>> {
+        let info = self.session.info();
+        if info.remote_id != meta.remote_id
+            || info.choices.get("model").map(|choice| &choice.current)
+                != meta.identity.model.as_ref()
+            || info.choices.len() != meta.identity.options.len()
+            || info
+                .choices
+                .iter()
+                .any(|(id, choice)| meta.identity.options.get(id) != Some(&choice.current))
+        {
+            self.session.close();
+            self.closed
+                .await
+                .map_err(|_| SessionError::ShutdownUnconfirmed)?;
+            return Ok(None);
+        }
+        Ok(Some(self))
+    }
+}
+
+enum ConnectionState {
+    Blank,
+    Connected(Connection),
+    History,
+}
+
+impl ConnectionState {
+    fn connected(&self) -> Option<&Connection> {
+        match self {
+            Self::Connected(connection) => Some(connection),
+            _ => None,
+        }
+    }
+
+    fn take(&mut self) -> Option<Connection> {
+        match mem::replace(self, Self::History) {
+            Self::Connected(connection) => Some(connection),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct Cli {
+    agent: Option<Descriptor>,
+    review: Review,
+    alternate: Option<AlternateMode>,
+    discard: Option<Discard>,
+    connection: ConnectionState,
+    turn: Option<Turn>,
+    preview_bytes: usize,
+    tools: Vec<ToolRow>,
+    notice: String,
+    allowance: Option<String>,
+    name: String,
+}
+
+impl Cli {
+    fn partner(&self) -> Option<MakiId> {
+        self.alternate.as_ref()?.session
+    }
+
+    fn needs_approval(&self) -> bool {
+        self.discard.is_some() || self.review.awaiting_approval()
+    }
+
+    fn model_alias(&self) -> Option<&str> {
+        self.agent.as_ref()?.model_alias.as_deref()
+    }
+
+    fn tool_source(&self) -> &str {
+        self.model_alias().unwrap_or(&self.name)
+    }
+}
+
+impl SessionState {
+    fn cli_identity(&self) -> Option<&ExternalIdentity> {
+        self.session
+            .meta
+            .external
+            .as_ref()
+            .map(|meta| &meta.identity)
+    }
+
+    pub(crate) fn cli_history(&self, limit: usize) -> InputHistory {
+        let mut history = InputHistory::in_memory(limit);
+        let prompts = self
+            .session
+            .messages()
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .filter_map(Message::first_text_content)
+            .rev()
+            .take(limit)
+            .collect::<Vec<_>>();
+        for text in prompts.into_iter().rev() {
+            let text = sanitize(text);
+            if !sent_text(&text).starts_with(COMMAND_PREFIX) {
+                history.push(text);
+            }
+        }
+        history
+    }
+
+    fn as_cli(&self) -> Option<&Cli> {
+        match &self.backend {
+            Backend::Cli(cli) => Some(cli),
+            Backend::Native(_) => None,
+        }
+    }
+
+    fn cli(&self) -> &Cli {
+        self.as_cli()
+            .unwrap_or_else(|| unreachable!("external tab"))
+    }
+
+    fn cli_mut(&mut self) -> &mut Cli {
+        let Backend::Cli(cli) = &mut self.backend else {
+            unreachable!("external tab")
+        };
+        cli
+    }
+}
+
+struct AlternateMode {
+    profile: &'static str,
+    session: Option<MakiId>,
+    seen: usize,
+    pending: Option<String>,
+}
+
+impl AlternateMode {
+    fn available(
+        local: &OpenSession,
+        agent: &Descriptor,
+        permissions: &PermissionManager,
+        connection: &ConnectionState,
+    ) -> Option<Self> {
+        if !agent.selectable || matches!(connection, ConnectionState::History) {
+            return None;
+        }
+        let profile = match local
+            .session
+            .meta
+            .external
+            .as_ref()?
+            .identity
+            .profile
+            .as_str()
+        {
+            READ => CODE,
+            CODE => READ,
+            _ => return None,
+        };
+        agent.allows_profile(permissions, profile).then_some(Self {
+            profile,
+            session: None,
+            seen: 0,
+            pending: None,
+        })
+    }
+}
+
+fn same_registration(a: &Descriptor, b: &Descriptor) -> bool {
+    a.generation == b.generation && a.plugin == b.plugin && a.name == b.name
+}
+
+fn remember_choices(identity: &mut ExternalIdentity, choices: Choices) {
+    identity.options = choices.into_iter().map(|(id, c)| (id, c.current)).collect();
+    identity.model = identity.options.get("model").cloned();
+}
+
+fn fresh_meta(agent: &Descriptor, profile: &str, cwd: &str, info: SessionInfo) -> ExternalMeta {
+    let mut identity = ExternalIdentity {
+        agent: agent.name.clone(),
+        plugin: agent.plugin.clone(),
+        profile: profile.into(),
+        ..Default::default()
+    };
+    remember_choices(&mut identity, info.choices);
+    ExternalMeta {
+        identity,
+        project: cwd.into(),
+        remote_id: info.remote_id,
+        status: "idle".into(),
+        ..Default::default()
+    }
+}
+
+fn usage_summary(usage: &Usage) -> Option<String> {
+    let mut fields = Vec::new();
+    if let Some(total) = usage.total_tokens {
+        fields.push(format!("{total} tokens"));
+    }
+    if let Some(input) = usage.input_tokens {
+        fields.push(format!("{input} in"));
+    }
+    if let Some(output) = usage.output_tokens {
+        fields.push(format!("{output} out"));
+    }
+    if let Some(read) = usage.cached_read_tokens {
+        fields.push(format!("cache read {read}"));
+    }
+    if let Some(write) = usage.cached_write_tokens {
+        fields.push(format!("cache write {write}"));
+    }
+    if let (Some(used), Some(size)) = (usage.used, usage.size) {
+        fields.push(format!("context {used}/{size}"));
+    }
+    (!fields.is_empty()).then(|| fields.join("  "))
+}
+
+fn visible(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+fn completed(outcome: Outcome) -> Result<String> {
+    if outcome.status != Status::Completed {
+        bail!(
+            "external turn {:?} {}",
+            outcome.status,
+            visible(outcome.error.as_deref().unwrap_or_default())
+        );
+    }
+    Ok(outcome.text)
+}
+
+fn transcript(tab: &OpenSession) -> String {
+    tab.session
+        .messages()
+        .iter()
+        .filter_map(|m| {
+            let label = if m.role == Role::User { "You" } else { "Maki" };
+            Some(format!("{label}  {}\n\n", visible(m.first_text_content()?)))
+        })
+        .collect()
+}
+
+pub fn history(tab: &OpenSession) -> Result<()> {
+    let meta = tab
+        .session
+        .meta
+        .external
+        .as_ref()
+        .ok_or_else(|| eyre!("Missing external session metadata"))?;
+    println!(
+        "{}  {}  {}",
+        visible(&meta.identity.agent),
+        meta.identity.profile,
+        visible(&meta.status)
+    );
+    for tool in &meta.last_tools {
+        println!("{}", visible(tool));
+    }
+    if let Some(summary) = meta.last_usage.as_ref().and_then(usage_summary) {
+        println!("Last turn   {summary}");
+    }
+    for id in &meta.artifacts {
+        println!("Changes {}", visible(id));
+    }
+    println!(
+        "{}History only. Start a fresh session with -m to send a prompt.",
+        transcript(tab)
+    );
+    Ok(())
+}
+
+impl Project<'_> {
+    async fn open(
+        &self,
+        mut local: OpenSession,
+        name: &str,
+        profile: &str,
+        stop: CancelToken,
+        interactive: bool,
+    ) -> Result<App> {
+        let agent = self.agents.iter().find(|a| a.name == name).ok_or_else(|| {
+            eyre!("CLI model {name:?} unavailable. Check the plugin and its run permission")
+        })?;
+        if !agent.supports_profile(profile) {
+            let mode = if profile == CODE { "Build" } else { "Plan" };
+            bail!("This model does not support {mode}. Choose another model.");
+        }
+        if self.policy.is_restrictive() {
+            bail!("The CLI cannot confirm its model under this model policy");
+        }
+        let mut notice = String::new();
+        let saved = local.session.meta.external.as_ref();
+        if let Some(meta) = saved
+            && (meta.identity.agent != agent.name
+                || meta.identity.plugin != agent.plugin
+                || meta.identity.profile != profile
+                || meta.project != local.session.cwd
+                || meta.status == "imported")
+        {
+            bail!("This history cannot be attached to the selected model");
+        }
+        let permissions = Arc::new(self.permissions.fork());
+        App::restore_permissions(&permissions, &local.session.meta);
+        let connect = async {
+            if !permissions.project_still_trusted(Path::new(&local.session.cwd)) {
+                bail!(TRUST_CHANGED);
+            }
+            agent
+                .check_access(&permissions, profile)
+                .map_err(|reason| eyre!(reason))?;
+            let resume_id = match saved {
+                Some(meta) if !interactive || meta.status != "completed" => return Ok(None),
+                Some(meta) => Some(
+                    meta.remote_id
+                        .clone()
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| eyre!("Missing remote session ID"))?,
+                ),
+                None => None,
+            };
+            let (session, closed) = self
+                .services
+                .lua_event_handle
+                .open_external(Open {
+                    stop,
+                    interactive,
+                    resume_id,
+                    agent: agent.clone(),
+                    session: local.session.id,
+                    profile: profile.into(),
+                    cwd: PathBuf::from(&local.session.cwd),
+                    permissions: Arc::clone(&permissions),
+                    instructions: load_instruction_text(&local.session.cwd, self.instructions),
+                })
+                .await?;
+            Ok(Some(Connection { session, closed }))
+        };
+        let connection = match connect.await {
+            Ok(Some(connection)) => match saved {
+                Some(meta) => connection.reconnect(meta).await?,
+                None => Some(connection),
+            },
+            Ok(None) => None,
+            Err(err) if shutdown_unconfirmed(&err) => return Err(err),
+            Err(_) if saved.is_some() => None,
+            Err(err) => return Err(err),
+        };
+        if let Some(meta) = saved {
+            if connection.is_some() {
+                notice = if profile == CODE {
+                    "Reconnected to private copy".into()
+                } else {
+                    "Reconnected".into()
+                };
+            } else if profile == CODE {
+                notice = if meta.artifacts.is_empty() {
+                    HISTORY_ONLY.into()
+                } else {
+                    HISTORY_REVIEW.into()
+                };
+            } else {
+                notice = "Could not reconnect. Choose a model with /model.".into();
+            }
+        } else {
+            if let Some(spec) = agent.model_spec(self.policy) {
+                local.session.set_model(spec);
+            }
+            let info = connection
+                .as_ref()
+                .map(|c| c.session.info())
+                .unwrap_or_default();
+            local.session.meta.mode = Some(if profile == CODE {
+                StoredMode::Build
+            } else {
+                StoredMode::Plan
+            });
+            local.session.meta.external =
+                Some(fresh_meta(agent, profile, &local.session.cwd, info));
+        }
+        Ok(App::for_cli(
+            local,
+            self.services,
+            permissions,
+            Some(agent.clone()),
+            connection.map_or(ConnectionState::History, ConnectionState::Connected),
+            notice,
+        ))
+    }
+
+    pub async fn print(
+        &self,
+        local: OpenSession,
+        name: &str,
+        text: String,
+        stop: CancelToken,
+    ) -> Result<()> {
+        let mut tab = self.open(local, name, READ, stop.clone(), false).await?;
+        let result = async {
+            if stop.is_cancelled() {
+                bail!("external startup interrupted");
+            }
+            tab.send(text)?;
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => {
+                        tab.stop();
+                        bail!("external turn interrupted")
+                    }
+                    result = tab.next() => if let Some(outcome) = result? {
+                        return completed(outcome);
+                    }
+                }
+            }
+        }
+        .await;
+        tab.close().await?;
+        println!("{}", visible(&result?));
+        Ok(())
+    }
+
+    fn blank_tab(&self, open: OpenSession, agent: &Descriptor) -> App {
+        App::for_cli(
+            open,
+            self.services,
+            Arc::new(self.permissions.fork()),
+            Some(agent.clone()),
+            ConnectionState::Blank,
+            "New session".into(),
+        )
+    }
+
+    async fn open_interactive(
+        &self,
+        local: OpenSession,
+        name: &str,
+        profile: &str,
+        ui: &mut Startup<'_>,
+    ) -> Result<Option<App>> {
+        let Startup {
+            terminal,
+            input,
+            stop,
+        } = ui;
+        let (cancel, startup) = stop.child();
+        let selected = self.agents.iter().find(|agent| agent.name == name);
+        let model = selected
+            .and_then(|agent| agent.model_alias.as_deref())
+            .unwrap_or(name);
+        let mut heading = format!("Opening {model}…   Esc cancel");
+        if profile == CODE
+            && let Some(agent) = selected
+        {
+            heading.push('\n');
+            heading.push_str(&agent.display_name);
+        }
+        let mut opening = Box::pin(self.open(local, name, profile, startup, true));
+        let mut draft = InputBox::new(Default::default(), self.services.ui_config.max_input_lines);
+        let heading = Paragraph::new(heading).wrap(Wrap { trim: false });
+        let mut first = loop {
+            terminal.draw(|frame| {
+                let area = frame.area();
+                let [status, editor, _] = Layout::vertical([
+                    Constraint::Min(1),
+                    Constraint::Length(draft.height(area.width)),
+                    Constraint::Length(1),
+                ])
+                .areas(area);
+                frame.render_widget(&heading, status);
+                if let Some(cursor) = draft.view(
+                    frame,
+                    editor,
+                    Placeholder::Blank,
+                    Style::default().fg(Color::Cyan),
+                    None,
+                ) {
+                    frame.set_cursor_position(cursor);
+                }
+            })?;
+            tokio::select! {
+                result = &mut opening => break result?,
+                event = input.next() => {
+                    match event {
+                        Some(Input::Paste(text)) => {
+                            draft.handle_paste(&text);
+                            continue;
+                        }
+                        Some(Input::Key(key)) if key.kind != KeyEventKind::Release => match key.code {
+                            KeyCode::Esc => {}
+                            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
+                            _ => {
+                                draft.handle_key(key, InputMode::Insert);
+                                continue;
+                            }
+                        },
+                        Some(_) => continue,
+                        None => {}
+                    }
+                    cancel.cancel();
+                    match opening.await {
+                        Ok(tab) => tab.close().await?,
+                        Err(err) if shutdown_unconfirmed(&err) => return Err(err),
+                        Err(_) => {}
+                    }
+                    return Ok(None);
+                }
+            }
+        };
+        first
+            .input_box
+            .swap_draft(draft.swap_draft(Default::default()));
+        Ok(Some(first))
+    }
+
+    pub async fn interactive(
+        &self,
+        host: &mut PluginHost,
+        mut selection: Selection,
+        warnings: Vec<String>,
+        stop: CancelToken,
+        exit_on_done: bool,
+    ) -> Result<Option<Handoff>> {
+        let waker = host.ui_waker();
+        let actions = host
+            .ui_action_rx()
+            .ok_or_else(|| eyre!("Plugin UI already in use"))?;
+        let driver = match &mut selection {
+            Selection::Start {
+                picked: Some(pick), ..
+            } => pick.driver.take(),
+            _ => None,
+        };
+        let mut driver = match driver {
+            Some(driver) => driver,
+            None => Box::new(UiDriver::new(self.max_log_bytes, &self.services.ui_config).await?),
+        };
+        let UiDriver {
+            terminal,
+            input,
+            state,
+            ..
+        } = driver.as_mut();
+        let mut native = None;
+        let mut tabs = Tabs {
+            exit_after_cli: exit_on_done,
+            ..Tabs::default()
+        };
+        let result = async {
+            let initial = match selection {
+                Selection::Start {
+                    tab,
+                    name,
+                    profile,
+                    picked,
+                    initial,
+                } => {
+                    let profile = profile
+                        .as_deref()
+                        .or_else(|| {
+                            self.agents
+                                .iter()
+                                .find(|a| a.name == name)?
+                                .default_profile(&self.permissions)
+                        })
+                        .unwrap_or(READ);
+                    let mut ui = Startup {
+                        terminal,
+                        input,
+                        stop: &stop,
+                    };
+                    let Some(first) = self.open_interactive(*tab, &name, profile, &mut ui).await?
+                    else {
+                        return Ok(false);
+                    };
+                    if picked.is_some() {
+                        let spec = &first.state.session.model;
+                        persist_pick(&self.services.storage, spec, spec);
+                    }
+                    tabs.push_external(first);
+                    initial
+                }
+                Selection::Reload(saved) => {
+                    saved.restore(&mut tabs, self, &stop).await?;
+                    None
+                }
+            };
+            for warning in state.theme_warnings.drain(..).chain(warnings) {
+                tabs.focused_app().queue_flash(warning);
+            }
+            if stop.is_cancelled() {
+                return Ok(false);
+            }
+            if let Some(text) = initial.filter(|s| !s.trim().is_empty()) {
+                tabs.focused_app().send(text)?;
+            }
+            let mut workspace = Direct {
+                project: self,
+                ui: Startup {
+                    terminal,
+                    input,
+                    stop: &stop,
+                },
+                state,
+                tabs: &mut tabs,
+                actions,
+                waker,
+                native: &mut native,
+            };
+            workspace.next_focus();
+            drive(&mut workspace).await?;
+            Ok(tabs.present() && !tabs.focused())
+        }
+        .await;
+        if matches!(result, Ok(true)) {
+            tabs.driver = Some(driver);
+            return Ok(Some(Handoff::Native {
+                tabs: Box::new(tabs),
+                native: native.map(Box::new),
+            }));
+        }
+        state.clear_program_status();
+        state.finish_writes().await;
+        if let Some(open) = tabs.current_session()
+            && let Err(error) = open.claim.mark_latest(&open.session.cwd)
+        {
+            warn!(%error, "could not record the focused external session");
+        }
+        let next = tabs.focus.and_then(|i| {
+            let pack = match mem::take(&mut tabs.entries[i].app_mut().exit_request) {
+                ExitRequest::Reload => None,
+                ExitRequest::Pack(plan) => Some(plan),
+                _ => return None,
+            };
+            Some(Handoff::Reload {
+                tabs: Reopen::capture(&tabs),
+                pack,
+            })
+        });
+        let sessions: Vec<_> = tabs.entries.iter().map(Runtime::id).collect();
+        let closed = tabs.shutdown().await;
+        actions.close();
+        let reason = if next.is_some() && closed.is_ok() {
+            SessionEndReason::Reload
+        } else {
+            SessionEndReason::Shutdown
+        };
+        self.services
+            .lua_event_handle
+            .end_sessions(sessions, reason)
+            .await;
+        closed?;
+        result.map(|_| next)
+    }
+}
+
+struct Direct<'a, 'p> {
+    project: &'a Project<'p>,
+    ui: Startup<'a>,
+    state: &'a mut UiState,
+    tabs: &'a mut Tabs,
+    actions: &'a mut UnboundedReceiver<UiAction>,
+    waker: UiWaker,
+    native: &'a mut Option<OpenSession>,
+}
+
+impl Workspace for Direct<'_, '_> {
+    fn ui(&mut self) -> Ui<'_> {
+        Ui {
+            permissions: &self.project.permissions,
+            services: self.project.services,
+            tabs: self.tabs,
+            state: self.state,
+            input: self.ui.input,
+            terminal: self.ui.terminal,
+        }
+    }
+
+    fn backend_action(&mut self, _index: usize, action: Action) {
+        let overrides = match action {
+            Action::AssignTier(spec, tier) => model_registry::set(spec, tier),
+            Action::UnassignTier(spec, tier) => model_registry::unset(&spec, tier),
+            Action::RefreshProvider { .. } | Action::RefreshModels => return,
+            _ => unreachable!("handled by tab_action"),
+        };
+        model_registry::persist_overrides(&self.project.services.storage, &overrides);
+    }
+
+    async fn command(&mut self, command: &mut Command) -> Result<()> {
+        let project = self.project;
+        if self.tabs.run_local(command).await? {
+            return Ok(());
+        }
+        command.resolve_alias(|spec| Descriptor::resolve_alias(&project.agents, spec));
+        if let Command::Model { spec, reply } = command
+            && !spec.starts_with(EXTERNAL_PREFIX)
+        {
+            let (_, mode) = self.tabs.idle_session()?;
+            if !startup_model_specs(&project.services.storage, project.policy).contains(spec) {
+                bail!("Native model unavailable. Choose a listed model with /model");
+            }
+            let slot = build_slot(project.policy, spec, project.timeouts)
+                .await
+                .map_err(|err| eyre!(err))?;
+            persist_pick(&project.services.storage, spec, &slot.model.spec());
+            self.tabs.prepared = Some(PreparedModel {
+                slot,
+                mode,
+                reply: reply.take(),
+            });
+            self.tabs.focus_native();
+            return Ok(());
+        }
+        self.tabs
+            .command(
+                project,
+                &project.permissions.cwd().to_string_lossy(),
+                command,
+                &mut self.ui,
+                |spec| persist_pick(&project.services.storage, spec, spec),
+            )
+            .await
+    }
+
+    async fn wake(&mut self) -> Wake {
+        tokio::select! {
+            biased;
+            _ = self.ui.stop.cancelled() => Wake::Input(None),
+            wake = Wake::next(self.ui.input, self.actions, &self.waker) => wake,
+            event = self.state.activity(self.tabs) => event,
+        }
+    }
+
+    fn open_native(&mut self, focus: PendingFocus, open: OpenSession) -> bool {
+        self.tabs.focus_native();
+        *self.native = Some(open);
+        let _ = focus.reply_tx.send(Ok(json!(true)));
+        false
+    }
+
+    fn backend_wake(&mut self, event: Wake) -> Result<bool> {
+        match event {
+            Wake::Input(None) => return Ok(false),
+            Wake::Action(action) => self.tabs.direct_action(action, self.project),
+            _ => bail!("Received native event before native startup"),
+        }
+        Ok(true)
+    }
+}
+
+pub(crate) struct Startup<'a> {
+    pub terminal: &'a mut Tui,
+    pub input: &'a mut InputReader,
+    pub stop: &'a CancelToken,
+}
+
+struct AgentChoice {
+    label: String,
+    command: Command,
+}
+
+impl PickerItem for AgentChoice {
+    fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+fn agent_picker(names: Vec<AgentChoice>) -> ListPicker<AgentChoice> {
+    let mut picker = ListPicker::new();
+    picker.open(names, "Agent or open tab");
+    picker
+}
+
+pub(crate) struct PreparedModel {
+    pub slot: Arc<ModelSlot>,
+    pub mode: Mode,
+    pub reply: Option<oneshot::Sender<UiReply>>,
+}
+
+pub(crate) enum Runtime {
+    Native(Box<SessionRuntime>),
+    External(Box<App>),
+}
+
+impl Runtime {
+    pub(crate) fn app(&self) -> &App {
+        match self {
+            Self::Native(rt) => &rt.app,
+            Self::External(app) => app,
+        }
+    }
+
+    pub(crate) fn app_mut(&mut self) -> &mut App {
+        match self {
+            Self::Native(rt) => &mut rt.app,
+            Self::External(app) => app,
+        }
+    }
+
+    pub(crate) fn id(&self) -> MakiId {
+        self.app().state.session.id
+    }
+
+    fn as_external(&self) -> Option<&App> {
+        match self {
+            Self::External(tab) => Some(tab),
+            Self::Native(_) => None,
+        }
+    }
+
+    fn as_external_mut(&mut self) -> Option<&mut App> {
+        match self {
+            Self::External(tab) => Some(tab),
+            Self::Native(_) => None,
+        }
+    }
+}
+
+impl Tabs {
+    fn push_external(&mut self, tab: App) {
+        self.entries.push(Runtime::External(Box::new(tab)));
+        self.focus_tab(self.entries.len() - 1);
+    }
+
+    fn external_tabs(&self) -> impl Iterator<Item = &App> {
+        self.entries.iter().filter_map(Runtime::as_external)
+    }
+
+    fn external_tabs_mut(&mut self) -> impl Iterator<Item = &mut App> {
+        self.entries.iter_mut().filter_map(Runtime::as_external_mut)
+    }
+
+    pub(crate) fn live_position(&self, id: MakiId) -> Option<usize> {
+        self.entries.iter().position(|tab| tab.id() == id)
+    }
+
+    /// Entries share display order. Removing a tab of either kind can shift
+    /// both the focused external session and the native return target.
+    pub(crate) fn remove_tab(&mut self, index: usize) -> Runtime {
+        let removed = self.entries.remove(index);
+        if let Some(focus) = &mut self.focus
+            && *focus > index
+        {
+            *focus -= 1;
+        }
+        if self.last_native > index {
+            self.last_native -= 1;
+        } else if self.last_native == index && matches!(removed, Runtime::Native(_)) {
+            self.last_native = self
+                .entries
+                .iter()
+                .rposition(|tab| matches!(tab, Runtime::Native(_)))
+                .unwrap_or(0);
+        }
+        removed
+    }
+}
+
+#[derive(Default)]
+pub struct Tabs {
+    pub(crate) driver: Option<Box<UiDriver>>,
+    pub(crate) entries: Vec<Runtime>,
+    pub(crate) last_native: usize,
+    pub(crate) prepared: Option<PreparedModel>,
+    pub(crate) exit_after_cli: bool,
+    shutdown_failed: bool,
+    pub(crate) focus: Option<usize>,
+    previous: Option<MakiId>,
+    command: Option<Command>,
+    picker: Option<ListPicker<AgentChoice>>,
+}
+
+fn model_picker(
+    agents: &[Descriptor],
+    policy: &ModelPolicy,
+    permissions: &PermissionManager,
+    storage: &StateDir,
+    current: &str,
+    specs: Vec<String>,
+) -> ModelPicker {
+    let expanded = if specs.is_empty() {
+        agents
+            .iter()
+            .filter_map(|a| a.model_alias.as_deref()?.split_once('/'))
+            .map(|(slug, _)| slug.to_owned())
+            .collect()
+    } else {
+        read_expanded_providers(storage)
+    };
+    let recent = read_recents(storage)
+        .into_iter()
+        .filter(|spec| spec.starts_with(EXTERNAL_PREFIX) || specs.contains(spec))
+        .collect();
+    let mut memory = PickerMemory::new(recent, expanded);
+    memory.set_external(agents, policy, permissions);
+    let list = ModelList {
+        specs,
+        providers: Default::default(),
+        loading: false,
+    };
+    let mut picker =
+        ModelPicker::new(Arc::new(ArcSwapOption::from_pointee(list))).sharing(Arc::new(memory));
+    picker.open(current);
+    picker
+}
+
+fn picker_caret(position: Position) -> Caret {
+    Caret {
+        position,
+        shown: false,
+        style: None,
+    }
+}
+
+pub async fn choose_initial_model(
+    agents: &[Descriptor],
+    policy: &ModelPolicy,
+    permissions: &PermissionManager,
+    storage: &StateDir,
+    max_log_bytes: u64,
+    ui: &UiConfig,
+) -> Result<Option<InitialModel>> {
+    let mut driver = Box::new(UiDriver::new(max_log_bytes, ui).await?);
+    let mut picker = model_picker(agents, policy, permissions, storage, "", Vec::new());
+    loop {
+        present(&mut driver.terminal, |frame| {
+            let _ = picker.refresh();
+            picker.view(frame, frame.area()).1.map(picker_caret)
+        })?;
+        let Some(event) = driver.input.next().await else {
+            return Ok(None);
+        };
+        match event {
+            Input::Key(key)
+                if key.code == KeyCode::Char('c')
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                return Ok(None);
+            }
+            Input::Key(key) if key.kind != KeyEventKind::Release => match picker.handle_key(key) {
+                ModelPickerAction::Select(spec) => {
+                    return Ok(spec.starts_with(EXTERNAL_PREFIX).then_some(InitialModel {
+                        spec,
+                        driver: Some(driver),
+                    }));
+                }
+                ModelPickerAction::Close | ModelPickerAction::Login(_) => return Ok(None),
+                ModelPickerAction::AssignTier(spec, tier) => {
+                    model_registry::persist_overrides(storage, &model_registry::set(spec, tier));
+                    let _ = picker.refresh();
+                }
+                ModelPickerAction::UnassignTier(spec, tier) => {
+                    model_registry::persist_overrides(storage, &model_registry::unset(&spec, tier));
+                    let _ = picker.refresh();
+                }
+                _ => {}
+            },
+            Input::Paste(text) => picker.handle_paste(&text),
+            _ => {}
+        }
+    }
+}
+
+impl Tabs {
+    pub fn project_permissions(&self) -> Option<Arc<PermissionManager>> {
+        self.external_tabs().next().map(|tab| {
+            let permissions = tab.permissions.fork();
+            permissions.set_session_yolo(None);
+            Arc::new(permissions)
+        })
+    }
+
+    pub fn prepared_model(&self) -> Option<&Model> {
+        self.prepared.as_ref().map(|pick| &pick.slot.model)
+    }
+
+    pub(crate) fn idle_session(&self) -> Result<(MakiId, Mode)> {
+        let tab = self.idle_tab()?;
+        Ok((tab.state.session.id, tab.state.mode))
+    }
+
+    fn focused_index(&self) -> Result<usize> {
+        self.focus.ok_or_else(|| eyre!("No external session"))
+    }
+
+    fn idle_tab(&self) -> Result<&App> {
+        let tab = self.entries[self.focused_index()?].app();
+        if tab.cli_working() || tab.state.cli().discard.is_some() || !tab.queue.is_empty() {
+            bail!("Wait for the current turn before changing models");
+        }
+        Ok(tab)
+    }
+
+    pub(crate) fn show_picker(&mut self, mut picker: ModelPicker) -> Result<()> {
+        picker.open(&self.idle_tab()?.state.session.model);
+        self.focused_app().model_picker = picker;
+        Ok(())
+    }
+
+    pub(crate) fn current_session(&self) -> Option<&SessionState> {
+        self.focus.map(|i| &self.entries[i].app().state)
+    }
+
+    pub(crate) fn current_id(&self) -> Option<MakiId> {
+        self.current_session().map(|local| local.session.id)
+    }
+
+    pub(crate) fn position(&self, id: MakiId) -> Option<usize> {
+        self.live_position(id)
+            .filter(|&i| matches!(self.entries[i], Runtime::External(_)))
+    }
+
+    pub(crate) fn focus_tab(&mut self, index: usize) {
+        if self.focus != Some(index) {
+            self.previous = self
+                .current_id()
+                .or_else(|| self.last_native_tab().map(SessionRuntime::id));
+        }
+        self.set_focus(Some(index));
+    }
+
+    pub(crate) fn focus_native(&mut self) {
+        self.set_focus(None);
+    }
+
+    fn overlay_open(&mut self) -> bool {
+        self.picking_tab()
+            || self.focus.is_some_and(|i| {
+                let app = self.entries[i].app_mut();
+                let _ = app.float_mgr.drain_commands();
+                app.any_overlay_open()
+            })
+    }
+
+    fn set_focus(&mut self, next: Option<usize>) {
+        self.picker = None;
+        if self.focus == next {
+            return;
+        }
+        if let Some(index) = self.focus {
+            let app = self.entries[index].app_mut();
+            app.hide_confirmations();
+            app.abandon_typeahead();
+            if let Some(command) = self.requested() {
+                let _ = self.finish_command(command, Err(eyre!("External session lost focus")));
+            }
+        }
+
+        self.focus = next;
+    }
+
+    pub(crate) fn cadence(&self) -> Cadence {
+        self.entries
+            .get(self.current_index())
+            .map_or(Cadence::IDLE, |entry| entry.app().cadence())
+    }
+
+    pub(crate) fn draw(&mut self, frame: &mut Frame<'_>) -> Option<Caret> {
+        for tab in self.external_tabs_mut() {
+            tab.hide_confirmations();
+        }
+        if let Some(picker) = &mut self.picker {
+            return picker.view(frame, frame.area()).1.map(picker_caret);
+        }
+        let i = self.current_index();
+        self.entries.get_mut(i)?.app_mut().paint(frame)
+    }
+
+    fn model_state(&self) -> Option<Value> {
+        self.entries.get(self.focus?)?.app().cli_model_state()
+    }
+
+    pub(crate) fn focused(&self) -> bool {
+        self.focus.is_some() || self.picker.is_some()
+    }
+
+    pub(crate) fn current_index(&self) -> usize {
+        self.focus.unwrap_or(self.last_native)
+    }
+
+    pub(crate) fn focused_app(&mut self) -> &mut App {
+        let index = self.current_index();
+        self.entries[index].app_mut()
+    }
+
+    pub(crate) fn picking_tab(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    pub(crate) fn picker_input(&mut self, event: Input) -> Option<Input> {
+        let Some(picker) = &mut self.picker else {
+            return Some(event);
+        };
+        match event {
+            Input::Key(key) if key.kind != KeyEventKind::Release => match picker.handle_key(key) {
+                PickerAction::Select(choice) => {
+                    self.command = Some(choice.command);
+                    self.picker = None;
+                }
+                PickerAction::Close => self.picker = None,
+                _ => {}
+            },
+            Input::Paste(text) => picker.handle_paste(&text),
+            _ => {}
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn input(&mut self, event: Input) -> bool {
+        let Some(event) = self.picker_input(event) else {
+            return false;
+        };
+        let Some(index) = self.focus else {
+            return false;
+        };
+        let actions = self.entries[index].app_mut().input_event(event, || None).0;
+        for action in actions {
+            assert!(self.tab_action(index, action).is_none());
+        }
+        self.entries[index].app().exit_request != ExitRequest::None
+    }
+
+    pub(crate) fn tab_action(&mut self, index: usize, action: Action) -> Option<Action> {
+        let app = self.entries[index].app_mut();
+        match action {
+            Action::ManualExit | Action::RemoveSavedPermission(_) => {
+                self.handle_exit(index, action)
+            }
+            Action::External(Command::Cycle(backwards)) if app.is_cli() => {
+                let count = self.entries.len();
+                let next = if backwards {
+                    index + count - 1
+                } else {
+                    index + 1
+                };
+                self.focus_index(next % count);
+            }
+            Action::External(command) => self.request(command),
+            Action::RefreshModels
+            | Action::RefreshProvider { .. }
+            | Action::AssignTier(..)
+            | Action::UnassignTier(..) => return Some(action),
+            _ if !app.is_cli() => return Some(action),
+            Action::RefreshUsage => app.show_usage(),
+            Action::ChangeModel(spec) => self.request(Command::model(spec)),
+            _ => app.flash("Action unavailable for this model".into()),
+        }
+        None
+    }
+
+    pub(crate) fn should_exit(&self, progress: Result<bool>) -> Result<bool> {
+        Ok(self.exit_after_cli
+            && progress?
+            && self
+                .external_tabs()
+                .all(|tab| tab.state.cli().turn.is_none()))
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.external_tabs()
+            .filter(|tab| tab.status() != STATUS_IDLE)
+            .count()
+    }
+
+    pub(crate) fn has_unsent_input(&self) -> bool {
+        self.external_tabs()
+            .any(|tab| !tab.input_box.is_empty() || !tab.queue.is_empty())
+    }
+
+    pub(crate) fn present(&self) -> bool {
+        self.external_tabs().next().is_some()
+    }
+
+    pub(crate) fn request(&mut self, command: Command) {
+        self.command = Some(command);
+    }
+
+    pub(crate) fn finish_command(&mut self, command: Command, result: Result<()>) -> Result<()> {
+        if result.as_ref().is_err_and(shutdown_unconfirmed) {
+            self.shutdown_failed = true;
+        }
+        let (field, expected, reply) = match command {
+            Command::Model {
+                spec,
+                reply: Some(reply),
+            } => ("spec", spec, reply),
+            Command::Configure {
+                id,
+                value,
+                reply: Some(reply),
+            } => (id, value, reply),
+            _ => return result,
+        };
+        let _ = reply.send(result.map_err(|err| err.to_string()).and_then(|()| {
+            self.model_state()
+                .filter(|state| match field {
+                    "spec" => self
+                        .current_session()
+                        .is_some_and(|state| state.session.model == expected),
+                    _ => state[field] == expected,
+                })
+                .ok_or_else(|| "External model selection cancelled".to_owned())
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn command_pending(&self) -> bool {
+        self.command.is_some()
+    }
+
+    pub(crate) fn requested(&mut self) -> Option<Command> {
+        self.command.take()
+    }
+
+    fn blank(&self, project: &Project<'_>, cwd: &str) -> Result<App> {
+        let source = self.idle_tab()?;
+        let agent = source.check_trust()?;
+        let spec = &source.state.session.model;
+        if source.is_cli_history()
+            || !agent.matches_model(project.policy, spec)
+            || !project.agents.iter().any(|a| same_registration(a, agent))
+        {
+            bail!("Choose a model with /model to start a new session");
+        }
+        let mut local = OpenSession::fresh(spec, cwd, &project.services.storage);
+        local.session.meta.mode = source.state.session.meta.mode;
+        local.session.meta.yolo = source.permissions.persisted_yolo();
+        local.session.meta.external = Some(fresh_meta(
+            agent,
+            source.profile(),
+            cwd,
+            SessionInfo::default(),
+        ));
+        Ok(project.blank_tab(local, agent))
+    }
+
+    async fn enter_directory(&mut self, project: &Project<'_>, path: &Path) -> Result<()> {
+        if !project.permissions.project_config().still_trusted(path) {
+            bail!("Start Maki in the new project to use a CLI model there");
+        }
+        let cwd = path
+            .to_str()
+            .ok_or_else(|| eyre!("The CLI requires a UTF-8 path"))?;
+        let mut next = self.blank(project, cwd)?;
+        self.disconnect().await?;
+        next.change_directory(path)?;
+        self.push_external(next);
+        Ok(())
+    }
+
+    async fn first_prompt(
+        &mut self,
+        index: usize,
+        project: &Project<'_>,
+        cwd: &str,
+        ui: &mut Startup<'_>,
+    ) -> Result<()> {
+        let tab = self.entries[index].app();
+        let agent = tab.check_trust()?;
+        if sent_text(tab.input_box.buffer.value()).is_empty()
+            || !matches!(tab.state.cli().connection, ConnectionState::Blank)
+            || tab.state.session.cwd != cwd
+            || !project.agents.iter().any(|a| {
+                same_registration(a, agent)
+                    && a.matches_model(project.policy, &tab.state.session.model)
+            })
+        {
+            bail!("External model unavailable or blocked by policy");
+        }
+        let mut local = tab.open_session();
+        local.session.meta.external = None;
+        if let Some(started) = project
+            .open_interactive(local, &tab.state.cli().name, tab.profile(), ui)
+            .await?
+        {
+            self.entries[index].app_mut().activate(started)?;
+        }
+        Ok(())
+    }
+
+    fn open_agents(&mut self, agents: &[Descriptor]) {
+        let mut names = agents
+            .iter()
+            .flat_map(|agent| {
+                agent.profiles.iter().map(|profile| AgentChoice {
+                    label: format!("{} {profile}", agent.name),
+                    command: Command::Open {
+                        name: agent.name.clone(),
+                        profile: profile.clone(),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        names.push(AgentChoice {
+            label: "native".into(),
+            command: Command::Native,
+        });
+        names.extend(
+            self.external_tabs()
+                .enumerate()
+                .map(|(i, tab)| AgentChoice {
+                    label: format!("{}  ({})", i + 1, tab.state.cli().name),
+                    command: Command::Focus(tab.state.session.id),
+                }),
+        );
+        self.picker = Some(agent_picker(names));
+    }
+
+    async fn switch_mode(
+        &mut self,
+        project: &Project<'_>,
+        cwd: &str,
+        id: MakiId,
+        ui: &mut Startup<'_>,
+    ) -> Result<()> {
+        let source = self.idle_tab()?;
+        let agent = source.check_trust()?;
+        if source.state.session.id != id
+            || source.state.session.cwd != cwd
+            || !project
+                .agents
+                .iter()
+                .any(|current| same_registration(current, agent))
+        {
+            bail!("The session changed. Choose the model again.");
+        }
+        let alternate = source
+            .state
+            .cli()
+            .alternate
+            .as_ref()
+            .ok_or_else(|| eyre!("Mode unavailable"))?;
+        let profile = alternate.profile;
+        agent
+            .check_access(&project.permissions, profile)
+            .map_err(|reason| eyre!(reason))?;
+        let name = agent.name.clone();
+        let index = self.position(id).ok_or_else(|| eyre!(HISTORY_ONLY))?;
+        if let Some(partner) = alternate.session.and_then(|id| self.position(id)) {
+            let target = self.entries[partner].app();
+            if target.state.cli().partner() == Some(id)
+                && target.profile() == profile
+                && target.state.session.cwd == cwd
+                && target.check_trust()? == agent
+                && !target.is_cli_history()
+            {
+                self.link_modes(index, partner)?;
+                self.focus_tab(partner);
+                return Ok(());
+            }
+        }
+        if self.open_selected(project, cwd, &name, profile, ui).await?
+            && let Some(partner) = self.focus
+        {
+            self.link_modes(index, partner)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn command(
+        &mut self,
+        project: &Project<'_>,
+        cwd: &str,
+        command: &Command,
+        ui: &mut Startup<'_>,
+        remember: impl FnOnce(&str),
+    ) -> Result<()> {
+        match command {
+            Command::New => self.push_external(self.blank(project, cwd)?),
+            Command::ChangeDirectory(path) => return self.enter_directory(project, path).await,
+            Command::FirstPrompt { session, version } => {
+                let index = self.first_prompt_index(*session, *version)?;
+                return self.first_prompt(index, project, cwd, ui).await;
+            }
+            Command::Models => {
+                let current = &self.idle_tab()?.state.session.model;
+                let specs = startup_model_specs(&project.services.storage, project.policy);
+                self.focused_app().model_picker = model_picker(
+                    &project.agents,
+                    project.policy,
+                    &project.permissions,
+                    &project.services.storage,
+                    current,
+                    specs,
+                );
+            }
+            Command::Configure { id, value, .. } => {
+                let index = self.focused_index()?;
+                self.entries[index].app_mut().configure(id, value).await?;
+            }
+            Command::Agents => self.open_agents(&project.agents),
+            Command::Reviews => self.open_reviews()?,
+            Command::Discard(revision) => self.review_tab()?.request_discard(revision)?,
+            Command::Review {
+                revision,
+                paths,
+                mode,
+            } => {
+                let tab = self.review_tab()?;
+                if tab.state.session.cwd != cwd {
+                    bail!("Return to the tab's original directory before reviewing changes");
+                }
+                tab.review(revision, paths, mode)?;
+                tab.state.cli_mut().notice.clear();
+            }
+            Command::SwitchMode(id) => return self.switch_mode(project, cwd, *id, ui).await,
+            Command::Open { name, profile } => {
+                self.open_selected(project, cwd, name, profile, ui).await?;
+            }
+            Command::Model { spec, reply } => {
+                let planning = if self.focus.is_some() {
+                    self.idle_tab()?.state.mode == Mode::Plan
+                } else {
+                    self.last_native_tab()
+                        .is_some_and(|tab| tab.mode() == Mode::Plan)
+                };
+                let agent = project
+                    .agents
+                    .iter()
+                    .find(|agent| agent.matches_model(project.policy, spec))
+                    .ok_or_else(|| eyre!("External model unavailable or blocked by policy"))?;
+                let profile = if planning {
+                    READ
+                } else {
+                    agent.default_profile(&project.permissions).unwrap_or(READ)
+                };
+                if self
+                    .open_selected(project, cwd, &agent.name, profile, ui)
+                    .await?
+                {
+                    remember(spec);
+                } else if reply.is_some() {
+                    bail!("External model selection cancelled");
+                }
+            }
+            _ => bail!("Unexpected external session command"),
+        }
+        Ok(())
+    }
+
+    async fn open_selected(
+        &mut self,
+        project: &Project<'_>,
+        cwd: &str,
+        name: &str,
+        profile: &str,
+        ui: &mut Startup<'_>,
+    ) -> Result<bool> {
+        let Some(tab) = project
+            .open_interactive(
+                OpenSession::fresh("", cwd, &project.services.storage),
+                name,
+                profile,
+                ui,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        self.push_external(tab);
+        Ok(true)
+    }
+
+    pub(crate) fn notice(&mut self, message: String) {
+        if let Some(index) = self.focus {
+            self.entries[index].app_mut().state.cli_mut().notice = message;
+        }
+    }
+
+    async fn close_focused(&mut self) -> Result<()> {
+        let index = self.focused_index()?;
+        self.close_at(index).await
+    }
+
+    async fn close_at(&mut self, index: usize) -> Result<()> {
+        let focused = self.focus == Some(index);
+        if focused {
+            self.focus_native();
+        }
+        let Runtime::External(closing) = self.remove_tab(index) else {
+            unreachable!("closing an external tab")
+        };
+        if let Some(partner) = closing.state.cli().partner()
+            && let Some(other) = self.position(partner)
+            && let Some(mode) = &mut self.entries[other].app_mut().state.cli_mut().alternate
+            && mode.session == Some(closing.state.session.id)
+        {
+            mode.pair(None);
+        }
+        if focused && !self.entries.is_empty() {
+            let next = self
+                .previous
+                .take()
+                .and_then(|id| self.live_position(id))
+                .unwrap_or_else(|| index.min(self.entries.len() - 1));
+            self.focus_index(next);
+        }
+        closing
+            .lua_event_handle
+            .end_session(closing.state.session.id, SessionEndReason::Delete);
+        if let Err(err) = closing.close().await {
+            self.shutdown_failed = true;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn disconnect(&mut self) -> Result<()> {
+        if self.shutdown_failed {
+            bail!(SHUTDOWN_FAILED);
+        }
+        if self
+            .external_tabs()
+            .any(|tab| tab.cli_working() || tab.state.cli().discard.is_some())
+        {
+            bail!("Finish or cancel external work before changing directory");
+        }
+        for tab in self.entries.iter_mut().filter_map(Runtime::as_external_mut) {
+            if tab.is_cli_history() {
+                continue;
+            }
+            tab.state.cli_mut().alternate = None;
+            tab.state.cli_mut().notice = tab.state.session.cwd.clone();
+            if let Some(connection) = tab.state.cli_mut().connection.take() {
+                connection.session.close();
+                if connection.closed.await.is_err() {
+                    self.shutdown_failed = true;
+                    bail!(SHUTDOWN_FAILED);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn shutdown(&mut self) -> Result<()> {
+        self.focus = None;
+        for tab in self.external_tabs() {
+            tab.stop();
+        }
+        let mut result = if self.shutdown_failed {
+            Err(SessionError::ShutdownUnconfirmed.into())
+        } else {
+            Ok(())
+        };
+        self.last_native = self.entries[..self.last_native]
+            .iter()
+            .filter(|rt| matches!(rt, Runtime::Native(_)))
+            .count();
+        for rt in self
+            .entries
+            .extract_if(.., |rt| matches!(rt, Runtime::External(_)))
+        {
+            if let Runtime::External(tab) = rt {
+                result = result.and(tab.close().await);
+            }
+        }
+        result
+    }
+}
+
+impl App {
+    fn activate(&mut self, mut started: App) -> Result<()> {
+        if let Some(mode) = &mut started.state.cli_mut().alternate {
+            mode.pair(self.state.cli().partner());
+        }
+        self.state = started.state;
+        self.permissions = started.permissions;
+        let draft = &started.input_box.buffer;
+        let result = self.submit_cli_input(None);
+        self.input_box.handle_paste(draft.value());
+        result?;
+        self.input_box.buffer.set_cursor(draft.y(), draft.x());
+        Ok(())
+    }
+
+    pub(crate) async fn next_progress(&mut self) -> Result<bool> {
+        match self.next().await {
+            Ok(None) => Ok(false),
+            Ok(Some(outcome)) => completed(outcome).map(|_| true),
+            Err(err) => {
+                self.state.cli_mut().notice = visible(&err.to_string());
+                bail!("{}", self.state.cli().notice);
+            }
+        }
+    }
+
+    fn open_session(&self) -> OpenSession {
+        OpenSession {
+            session: (*self.state.session).clone(),
+            claim: self.state.claim.clone(),
+        }
+    }
+
+    fn profile(&self) -> &str {
+        self.state.cli_identity().map_or(READ, |id| &id.profile)
+    }
+
+    pub(crate) fn is_cli_history(&self) -> bool {
+        self.state
+            .as_cli()
+            .is_some_and(|cli| matches!(cli.connection, ConnectionState::History))
+    }
+
+    pub(crate) fn is_cli(&self) -> bool {
+        self.state.as_cli().is_some()
+    }
+
+    fn for_cli(
+        local: OpenSession,
+        services: &AppServices,
+        permissions: Arc<PermissionManager>,
+        agent: Option<Descriptor>,
+        connection: ConnectionState,
+        notice: String,
+    ) -> Self {
+        let mode = if local.session.meta.mode == Some(StoredMode::Build) {
+            Mode::Build
+        } else {
+            Mode::Plan
+        };
+        let name = local
+            .session
+            .meta
+            .external
+            .as_ref()
+            .map(|meta| visible(&meta.identity.agent))
+            .unwrap_or_default();
+        let cli = Cli {
+            alternate: agent.as_ref().and_then(|agent| {
+                AlternateMode::available(&local, agent, &permissions, &connection)
+            }),
+            discard: None,
+            review: Review::default(),
+            agent,
+            connection,
+            turn: None,
+            preview_bytes: 0,
+            tools: Vec::new(),
+            notice,
+            allowance: None,
+            name,
+        };
+        let mut app = Self::new(
+            SessionState::for_cli(local, cli, mode),
+            Arc::default(),
+            Arc::default(),
+            McpSnapshotReader::empty(),
+            McpConfigErrors::new(PathBuf::new()),
+            services,
+            permissions,
+        );
+        let messages = &mut app.chats[0].messages_panel;
+        messages.use_cli_tips();
+        let history = app.state.session.messages();
+        let last_user = history.iter().rposition(|m| m.role == Role::User);
+        let mut tools = Vec::new();
+        for (index, message) in history.iter().enumerate() {
+            if let Some(text) = message.first_text_content() {
+                let role = if message.role == Role::User {
+                    DisplayRole::User
+                } else {
+                    DisplayRole::Assistant
+                };
+                messages.push(DisplayMessage::new(role, visible(text)));
+            }
+            if last_user == Some(index)
+                && let Some(meta) = &app.state.session.meta.external
+            {
+                let cli = app.state.cli();
+                let source = cli.tool_source();
+                tools = ToolRow::restore(messages, source, &meta.last_tools);
+            }
+        }
+        app.state.cli_mut().tools = tools;
+        app
+    }
+
+    pub(crate) fn cli_can_switch(&self) -> bool {
+        self.state.cli().alternate.is_some()
+    }
+
+    pub(crate) fn cli_needs_approval(&self) -> bool {
+        self.state.as_cli().is_some_and(Cli::needs_approval)
+    }
+
+    pub(crate) fn cli_review_open(&self) -> bool {
+        self.state
+            .as_cli()
+            .is_some_and(|cli| cli.needs_approval() || !cli.review.text.is_empty())
+    }
+
+    pub(crate) fn scroll_cli_review(&mut self, delta: i32) -> bool {
+        if !self.cli_review_open() || self.any_overlay_open() {
+            return false;
+        }
+        let review = &mut self.state.cli_mut().review;
+        review.scroll = i32::from(review.scroll)
+            .saturating_sub(delta)
+            .clamp(0, i32::from(u16::MAX)) as u16;
+        true
+    }
+
+    pub(crate) fn cli_review_key(&mut self, key: KeyEvent) -> bool {
+        let quit = key::QUIT.matches(key);
+        if self.any_overlay_open() && !quit {
+            return false;
+        }
+        if quit && self.state.cli().review.busy() {
+            self.state.cli_mut().review.decide(false);
+            return true;
+        }
+        if self.confirm_key(key) || self.state.cli_mut().review.handle_key(key) {
+            return true;
+        }
+        if self.state.cli().review.preparing() && key.code == KeyCode::Enter {
+            self.flash("Finishing preview. Press Enter again when ready.".into());
+            return true;
+        }
+        if quit && self.cli_review_open() {
+            self.state.cli_mut().review.decide(false);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn cancel_cli(&mut self) {
+        if let Some(turn) = &self.state.cli().turn {
+            turn.cancel.cancel();
+        } else if self.pending_handoff().is_some() {
+            self.clear_handoff();
+        }
+    }
+
+    pub(crate) fn cli_chat_key(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
+        let command = match key.code {
+            KeyCode::Enter
+                if key.kind == KeyEventKind::Press
+                    && key.modifiers.is_empty()
+                    && self.input_box.is_empty() =>
+            {
+                self.state.cli_mut().review.offer.take()?
+            }
+            KeyCode::Esc
+                if self.input_box.is_empty()
+                    && self.state.cli_mut().review.offer.take().is_some() =>
+            {
+                self.state.cli_mut().notice = "Use /review to return to the changes".into();
+                return Some(Vec::new());
+            }
+            KeyCode::Tab if !self.confirming() && self.cli_can_switch() => {
+                if self.cli_working() || !self.queue.is_empty() {
+                    self.flash("Finish or cancel the current work before switching modes".into());
+                    return Some(Vec::new());
+                }
+                Command::SwitchMode(self.state.session.id)
+            }
+            KeyCode::Tab | KeyCode::BackTab => Command::Cycle(key.code == KeyCode::BackTab),
+            _ => return None,
+        };
+        Some(vec![Action::External(command)])
+    }
+
+    fn confirming(&self) -> bool {
+        self.permission_prompt.is_open() || self.state.cli().discard.is_some()
+    }
+
+    fn confirm_key(&mut self, key: KeyEvent) -> bool {
+        if let Some(discard) = self.state.cli_mut().discard.take() {
+            if let Some(id) = discard.confirm(key) {
+                if let Some(meta) = &mut self.state.session_mut().meta.external {
+                    meta.artifacts.retain(|candidate| candidate != &id);
+                }
+                self.state.cli_mut().review.text.clear();
+                self.state.cli_mut().notice = match self.state.claim.persist(&self.state.session) {
+                    Ok(_) => "Dismissed. Backups retained.".into(),
+                    Err(e) => e.to_string(),
+                };
+            } else {
+                self.state.cli_mut().notice.clear();
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn cli_working(&self) -> bool {
+        self.state
+            .as_cli()
+            .is_some_and(|cli| cli.turn.is_some() || cli.review.busy())
+    }
+
+    fn status(&self) -> &'static str {
+        SessionStatus::of(self).as_str()
+    }
+
+    fn check_trust(&self) -> Result<&Descriptor> {
+        let agent = self
+            .state
+            .cli()
+            .agent
+            .as_ref()
+            .ok_or_else(|| eyre!(HISTORY_ONLY))?;
+        if let Some(identity) = self.state.cli_identity()
+            && let Err(reason) = agent.check_access(&self.permissions, &identity.profile)
+        {
+            self.stop();
+            bail!(reason);
+        }
+        if !self
+            .permissions
+            .project_still_trusted(Path::new(&self.state.session.cwd))
+        {
+            self.stop();
+            bail!(TRUST_CHANGED);
+        }
+        Ok(agent)
+    }
+
+    fn live(&self) -> Result<&Session> {
+        self.state
+            .cli()
+            .connection
+            .connected()
+            .map(|c| &c.session)
+            .ok_or_else(|| eyre!(HISTORY_ONLY))
+    }
+
+    async fn configure(&mut self, id: &str, value: &str) -> Result<()> {
+        if self.cli_working() {
+            bail!("Wait for the current turn before changing options");
+        }
+
+        let session = self.live()?;
+        let info = session.info();
+        let choice = info
+            .choices
+            .get(id)
+            .ok_or_else(|| eyre!("{id} unavailable"))?;
+        if choice.values.is_empty() {
+            bail!("{id} is read-only for this model");
+        }
+        self.check_trust()?;
+        session.configure(id, value).await?;
+        if id == "model" && self.pending_handoff().is_some() {
+            self.clear_handoff();
+        }
+        self.save()?;
+        self.state.cli_mut().notice = format!("{id}  {value}");
+        Ok(())
+    }
+
+    fn stop(&self) {
+        if let ConnectionState::Connected(connection) = &self.state.cli().connection {
+            connection.session.close();
+        }
+    }
+
+    pub(crate) fn save_cli_permissions(&mut self) -> Result<()> {
+        let yolo = self.permissions.persisted_yolo();
+        let rules = rules_to_stored(&self.permissions.session_rules_snapshot());
+        let meta = &self.state.session.meta;
+        if meta.yolo == yolo && meta.session_rules == rules {
+            return Ok(());
+        }
+        let meta = &mut self.state.session_mut().meta;
+        meta.yolo = yolo;
+        meta.session_rules = rules;
+        if !self.state.session.messages().is_empty() {
+            self.state.claim.persist(&self.state.session)?;
+        }
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<()> {
+        if let Some(connection) = self.state.cli().connection.connected() {
+            let choices = connection.session.info().choices;
+            if let Some(meta) = &mut self.state.session_mut().meta.external {
+                remember_choices(&mut meta.identity, choices);
+            }
+        }
+        self.state.claim.persist(&self.state.session)?;
+        Ok(())
+    }
+
+    fn usage(&self) -> Option<&Usage> {
+        self.state
+            .session
+            .meta
+            .external
+            .as_ref()?
+            .last_usage
+            .as_ref()
+    }
+
+    pub(crate) fn usage_stats(&self) -> UsageStats {
+        let context = self.usage().and_then(|usage| {
+            let used = u32::try_from(usage.used?).ok()?;
+            let size = u32::try_from(usage.size?).ok()?;
+            Some((used, size))
+        });
+        let (context_size, context_window) = context.unwrap_or_default();
+        UsageStats {
+            context_size,
+            context_window,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn render_cli_usage(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+        let summary = self.cli_context();
+        let model = self.cli_label();
+        let allowance = self
+            .state
+            .cli()
+            .allowance
+            .as_deref()
+            .unwrap_or(ALLOWANCE_UNAVAILABLE);
+        self.usage_modal
+            .view_cli(frame, area, &model, &summary, allowance)
+    }
+
+    fn show_usage(&mut self) {
+        if self.cli_working() {
+            return;
+        }
+        if self.check_trust().is_ok()
+            && let Ok(session) = self.live()
+            && let Ok(query) = session.usage()
+        {
+            self.state.cli_mut().turn = Some(query);
+            self.status = UiStatus::Streaming;
+            self.state.cli_mut().allowance = Some("Checking allowance".into());
+        } else {
+            self.state.cli_mut().allowance = None;
+        }
+    }
+
+    fn compact(&mut self, instructions: String) -> Result<()> {
+        self.check_trust()?;
+        if self.cli_working() || !self.queue.is_empty() {
+            bail!("Finish the current turn or review before compacting");
+        }
+        if !self
+            .state
+            .session
+            .messages()
+            .iter()
+            .any(|m| m.role == Role::Assistant)
+        {
+            bail!("Send a prompt before compacting");
+        }
+        self.state.cli_mut().turn = Some(self.live()?.compact(instructions)?);
+        self.status = UiStatus::Streaming;
+        self.state.cli_mut().notice = COMPACTING.into();
+        Ok(())
+    }
+
+    fn finish_compact(&mut self, result: Option<Outcome>, cancelled: bool) -> Result<()> {
+        self.state.cli_mut().notice = match result {
+            Some(outcome) if outcome.status == Status::Completed && !cancelled => {
+                let gauge = outcome.usage.and_then(|usage| usage.used.zip(usage.size));
+                let before = self.usage().and_then(|usage| usage.used);
+                if let Some(meta) = &mut self.state.session_mut().meta.external {
+                    let usage = meta.last_usage.get_or_insert_default();
+                    usage.used = gauge.map(|(used, _)| used);
+                    usage.size = gauge.map(|(_, size)| size);
+                }
+                self.save()?;
+                match (before, gauge) {
+                    (Some(old), Some((new, _))) => format!("{COMPACTED}   {old} → {new} tokens"),
+                    (_, None) => format!("{COMPACTED}   Waiting for the next context count"),
+                    _ => COMPACTED.into(),
+                }
+            }
+            Some(outcome) if outcome.status == Status::Refused => COMPACT_UNAVAILABLE.into(),
+            Some(outcome) if cancelled || outcome.status == Status::Cancelled => {
+                "Compaction cancelled".into()
+            }
+            _ => "Compaction could not be confirmed".into(),
+        };
+        Ok(())
+    }
+
+    fn submit_cli_input(&mut self, caller: Option<&PluginReach>) -> Result<()> {
+        self.check_writers()?;
+        let mut writers = self.input_box.buffer.writers().clone();
+        if let Some(caller) = caller {
+            writers.add(caller);
+        }
+        self.send_as(sent_text(self.input_box.buffer.value()).to_owned(), writers)?;
+        self.input_box.submit();
+        Ok(())
+    }
+
+    fn send(&mut self, text: String) -> Result<()> {
+        self.send_as(text, Writers::default())
+    }
+
+    fn send_as(&mut self, text: String, writers: Writers) -> Result<()> {
+        if let Some(first) = text.split_whitespace().next()
+            && let Some(control) = ["/usage", commands::COMPACT]
+                .into_iter()
+                .find(|cmd| first.eq_ignore_ascii_case(cmd))
+        {
+            bail!("Run {control} from the external tab");
+        }
+        let session = self.live()?;
+        self.check_trust()?;
+        if session.is_closed() {
+            bail!(DISCONNECTED);
+        }
+        let cli = self.state.cli_mut();
+        if cli.review.busy() {
+            bail!("Finish the review first");
+        }
+        if cli
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.operation != Operation::Prompt)
+        {
+            bail!(CONTROL_BUSY);
+        }
+        cli.review.text.clear();
+        cli.review.offer = None;
+        if cli.turn.is_some() {
+            if self.queue.len() >= QUEUE_LIMIT {
+                bail!("external input queue is full");
+            }
+            self.queue.push(text, writers);
+            return Ok(());
+        }
+        let session = self.state.session_mut();
+        let previous = session.messages().len();
+        session.push_message(Message::user(text.clone()));
+        session.update_title_if_default(None);
+        if let Some(meta) = &mut session.meta.external {
+            meta.status = "interrupted".into();
+            meta.last_usage = None;
+            meta.last_tools.clear();
+        }
+        self.chats[0].messages_panel.enable_auto_scroll();
+        self.state.cli_mut().tools.clear();
+        if let Err(err) = self.save() {
+            self.state.session_mut().truncate_messages(previous);
+            return Err(err);
+        }
+        self.chats[0]
+            .messages_panel
+            .push(DisplayMessage::new(DisplayRole::User, visible(&text)));
+        let prompt = match self.pending_handoff() {
+            Some(context) => format!("{context}\n\nCurrent request\n{text}"),
+            None => text,
+        };
+        self.state.cli_mut().turn = Some(self.live()?.prompt(prompt)?);
+        self.notifications.on_queue_item_consumed();
+        self.state.cli_mut().allowance = None;
+        self.status = UiStatus::Streaming;
+        if let Some(mode) = &mut self.state.cli_mut().alternate {
+            mode.pending = None;
+        }
+        self.state.cli_mut().notice.clear();
+        Ok(())
+    }
+
+    fn progress(&mut self, event: Event) {
+        match event {
+            Event::Permission {
+                tool_id,
+                action,
+                target,
+                reply,
+            } if !reply.is_closed()
+                && !self.permission_prompt.is_open()
+                && (self.profile() == CODE || action == RESEARCH) =>
+            {
+                if let Ok(tool) = ToolKey::parse(&action) {
+                    self.open_prompt(|app| {
+                        app.permission_prompt
+                            .push_external(tool_id, tool, None, &action, &target, reply);
+                    });
+                }
+            }
+            Event::Progress(Progress::Text { delta }) => {
+                let remaining = PREVIEW_LIMIT.saturating_sub(self.state.cli().preview_bytes);
+                let text = visible(&delta[..delta.floor_char_boundary(remaining)]);
+                self.state.cli_mut().preview_bytes += text.len();
+                self.chats[0].messages_panel.text_delta(&text);
+            }
+            Event::Progress(Progress::Tool {
+                id,
+                title,
+                state,
+                locations,
+            }) => {
+                if matches!(state.as_str(), "completed" | "failed")
+                    && self.permission_prompt.is_asking(&id)
+                {
+                    self.permission_prompt.close();
+                }
+                self.report_tool(id, &title, &state, locations);
+            }
+            Event::Progress(Progress::Usage { usage }) => {
+                if let Some(meta) = &mut self.state.session_mut().meta.external {
+                    meta.last_usage.get_or_insert_default().update(&usage);
+                }
+            }
+            Event::Progress(Progress::Compaction { active }) => {
+                if active {
+                    self.state.cli_mut().notice = COMPACTING.into();
+                } else if self.state.cli().notice == COMPACTING {
+                    self.state.cli_mut().notice.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<Outcome>> {
+        let Some(turn) = self.state.cli_mut().turn.as_mut() else {
+            if let Some(notice) = self
+                .state
+                .cli_mut()
+                .review
+                .next(&mut self.chats[0].messages_panel)
+                .await
+            {
+                self.state.cli_mut().notice = notice;
+            }
+            return Ok(None);
+        };
+        let result = tokio::select! {
+            biased;
+            answer = &mut turn.result => answer,
+            Some(event) = turn.events.recv() => {
+                if turn.operation == Operation::Prompt { self.progress(event); }
+                return Ok(None);
+            }
+        };
+        self.status = UiStatus::Idle;
+        if turn.operation == Operation::Compact {
+            let cancelled = turn.cancel.is_cancelled();
+            self.state.cli_mut().turn = None;
+            self.finish_compact(result.ok().and_then(Result::ok), cancelled)?;
+            return Ok(None);
+        }
+        if turn.operation == Operation::Usage {
+            self.state.cli_mut().turn = None;
+            let summary = match &result {
+                Ok(Ok(outcome))
+                    if outcome.status == Status::Completed
+                        && !outcome.text.is_empty()
+                        && outcome.text.len() <= TOOL_LABEL_LIMIT =>
+                {
+                    &outcome.text
+                }
+                _ => ALLOWANCE_UNAVAILABLE,
+            };
+            self.state.cli_mut().allowance = Some(visible(summary));
+            return Ok(None);
+        }
+        let cancelled = turn.cancel.is_cancelled();
+        if let Some(mut settled) = self.state.cli_mut().turn.take() {
+            settled.events.close();
+            while let Ok(event) = settled.events.try_recv() {
+                self.progress(event);
+            }
+        }
+        self.permission_prompt.close();
+        for row in &mut self.state.cli_mut().tools {
+            row.finish(&mut self.chats[0].messages_panel);
+        }
+        self.state.cli_mut().preview_bytes = 0;
+        let outcome = match result {
+            Ok(Ok(outcome)) => outcome,
+            other => {
+                self.notifications.cli_done(None);
+                self.chats[0].messages_panel.finish_external_text("");
+                self.stop();
+                self.state.cli_mut().notice = match other {
+                    Ok(Err(err)) => err.to_string(),
+                    _ => DISCONNECTED.into(),
+                };
+                self.recover_queue(None);
+                bail!("{}", self.state.cli().notice);
+            }
+        };
+        let advance = outcome.status == Status::Completed && !cancelled;
+        let preview = self.record_outcome(&outcome, advance);
+        if let Err(err) = self.save() {
+            self.stop();
+            self.recover_queue(None);
+            return Err(err);
+        }
+        if advance {
+            self.notifications
+                .cli_done(self.state.session.messages().last());
+        } else if outcome.status != Status::Cancelled && !cancelled {
+            self.notifications.cli_done(None);
+        }
+        if outcome.status == Status::Failed {
+            self.stop();
+        }
+        if advance {
+            if let Some(id) = preview
+                && let Err(err) = self.review(id, &[], &ReviewMode::Inline)
+            {
+                self.state
+                    .cli_mut()
+                    .notice
+                    .push_str(&format!("   Preview unavailable: {err}"));
+            }
+            if let Some(next) = self.queue.take_next()
+                && let Err(err) = self.send_queued(&next)
+            {
+                self.recover_queue(Some(next));
+                return Err(err);
+            }
+        } else {
+            self.recover_queue(None);
+        }
+        Ok(Some(outcome))
+    }
+
+    fn record_outcome<'a>(&mut self, outcome: &'a Outcome, advance: bool) -> Option<&'a str> {
+        if outcome.status == Status::Completed {
+            let text = visible(&outcome.text);
+            self.chats[0].messages_panel.finish_external_text(&text);
+            self.state.session_mut().push_message(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text }],
+                ..Default::default()
+            });
+        } else {
+            self.chats[0].messages_panel.finish_external_text("");
+        }
+        let notice = &mut self.state.cli_mut().notice;
+        *notice = format!("{:?}", outcome.status);
+        if let Some(error) = &outcome.error {
+            notice.push(' ');
+            notice.push_str(&visible(error));
+        }
+        if let Some(tokens) = outcome.usage.as_ref().and_then(|u| u.total_tokens) {
+            notice.push_str(&format!("  {tokens} tokens"));
+        }
+        if let Some(summary) = &outcome.checks
+            && summary.len() <= TOOL_LABEL_LIMIT
+        {
+            notice.push_str("  ");
+            notice.push_str(&visible(summary));
+        }
+        let mut preview = None;
+        let Backend::Cli(cli) = &mut self.state.backend else {
+            return None;
+        };
+        let meta = Arc::make_mut(&mut self.state.session)
+            .meta
+            .external
+            .as_mut()?;
+        meta.status = format!("{:?}", outcome.status).to_lowercase();
+        if meta.identity.profile == CODE
+            && let Some(id) = &outcome.artifact
+            && !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+            && !meta.artifacts.contains(id)
+        {
+            meta.artifacts.push(id.clone());
+            if advance
+                && self.queue.is_empty()
+                && cli.agent.as_ref().is_some_and(|agent| agent.inline_review)
+            {
+                preview = Some(id.as_str());
+            } else {
+                cli.notice.push_str(&format!("  Changes   /review {id}"));
+            }
+        }
+        if let Some(usage) = &outcome.usage {
+            meta.last_usage.get_or_insert_default().update(usage);
+        }
+        meta.last_tools = cli.tools.iter().map(|row| row.label.clone()).collect();
+        preview
+    }
+
+    async fn close(mut self) -> Result<()> {
+        self.stop();
+        self.state.cli_mut().review.shutdown().await;
+        if let Some(connection) = self.state.cli_mut().connection.take() {
+            connection
+                .closed
+                .await
+                .map_err(|_| SessionError::ShutdownUnconfirmed)?;
+        }
+        Ok(())
+    }
+}
+
+impl App {
+    fn cli_thinking_levels(&self) -> Vec<String> {
+        self.live()
+            .ok()
+            .filter(|session| !session.is_closed())
+            .and_then(|session| session.info().choices.remove("thinking"))
+            .filter(|choice| choice.values.contains(&choice.current))
+            .map(|choice| choice.values)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn cli_model_state(&self) -> Option<Value> {
+        let identity = self.state.cli_identity()?;
+        let alias = self.state.cli().model_alias();
+        let (provider, id) = alias
+            .and_then(|s| s.split_once('/'))
+            .unwrap_or((&identity.plugin, &identity.agent));
+        let options: Vec<_> = self
+            .cli_thinking_levels()
+            .into_iter()
+            .map(|name| json!({"name": name, "sends": name}))
+            .collect();
+        Some(json!({
+            "spec": alias.unwrap_or(&self.state.session.model),
+            "provider": provider,
+            "id": id,
+            "external": true,
+            "thinking": identity.options.get("thinking"),
+            "thinking_shown": identity.options.get("thinking"),
+            "resolved_model": identity.model,
+            "context_window": self.usage().and_then(|usage| usage.size),
+            "profile": identity.profile,
+            "thinking_options": options,
+            "supports_thinking": !options.is_empty(),
+            "supports_fast": false,
+            "fast": false,
+        }))
+    }
+
+    pub(crate) fn cli_notice(&self) -> String {
+        let cli = self.state.cli();
+        let history = self.is_cli_history();
+        let reviewing = cli.review.busy();
+        let activity = if cli.review.preparing() {
+            "Checking changes   Esc cancel"
+        } else if reviewing {
+            if cli.review.awaiting_approval() {
+                "Review command"
+            } else {
+                "Review in progress"
+            }
+        } else if cli.review.offer.is_some() && self.input_box.is_empty() {
+            if history {
+                "History   Enter to review and apply · Esc later"
+            } else {
+                "Ready   Enter to review and apply · Esc later"
+            }
+        } else if history {
+            "History only"
+        } else if self.live().is_ok_and(Session::is_closed) {
+            "Disconnected"
+        } else if cli.turn.is_some() {
+            "Working"
+        } else if self.queue.is_empty() {
+            match cli.alternate.as_ref().map(|mode| mode.profile) {
+                Some(CODE) => EDIT_HINT,
+                Some(READ) => PLAN_HINT,
+                _ if self.profile() == READ => "Ready   Read only",
+                _ => "Ready",
+            }
+        } else {
+            "Ready"
+        };
+        let mut notice = activity.to_owned();
+        if self.pending_handoff().is_some() {
+            notice.push_str(if self.profile() == CODE {
+                "   Plan context attached"
+            } else {
+                "   Build context attached"
+            });
+            notice.push_str(" · /handoff to preview · Esc to clear");
+        }
+        if !self.queue.is_empty() {
+            notice.push_str(&format!("   {} queued", self.queue.len()));
+        }
+        if !reviewing && !cli.notice.is_empty() {
+            notice.push_str("   ");
+            notice.push_str(&visible(&cli.notice));
+        } else if !reviewing
+            && self.profile() == CODE
+            && let Some(meta) = &self.state.session.meta.external
+            && meta.status == "idle"
+        {
+            let options = &meta.identity.options;
+            if cli.agent.as_ref().is_some_and(|agent| agent.sandbox_checks) {
+                let approval = if self.permissions.is_yolo() {
+                    ""
+                } else {
+                    " with approval"
+                };
+                if options.contains_key("commands") {
+                    notice.push_str(&format!("   Offline commands{approval} · disposable copy"));
+                } else if let Some(checks) = options.get("checks") {
+                    notice.push_str(&format!(
+                        "   Offline checks{approval} · {}",
+                        visible(checks)
+                    ));
+                } else {
+                    notice.push_str("   File tools only · sandbox checks unavailable");
+                }
+            }
+            if let Some(workspace) = options.get("workspace") {
+                notice.push_str("   ");
+                notice.push_str(&visible(workspace));
+            }
+        }
+        notice
+    }
+
+    pub(crate) fn cli_label(&self) -> String {
+        let alias = self.state.cli().model_alias();
+        let resolved = self
+            .state
+            .cli_identity()
+            .and_then(|identity| identity.model.as_deref())
+            .filter(|s| !s.is_empty());
+        match (alias, resolved) {
+            (Some(alias), Some(id)) if alias.split_once('/').is_none_or(|(_, name)| name != id) => {
+                format!("{alias} · {}", visible(id))
+            }
+            (Some(alias), _) => alias.to_owned(),
+            (_, Some(id)) => visible(id),
+            _ => self.state.session.model.clone(),
+        }
+    }
+
+    pub(crate) fn cli_thinking_label(&self) -> Option<String> {
+        self.state
+            .cli_identity()?
+            .options
+            .get("thinking")
+            .map(|value| visible(value))
+    }
+
+    pub(crate) fn render_cli(
+        &mut self,
+        frame: &mut Frame<'_>,
+        chat: Rect,
+        ready: bool,
+    ) -> Option<Rect> {
+        let cli = self.state.cli_mut();
+        if let Some(discard) = &mut cli.discard {
+            discard.view(frame, chat, ready);
+        } else if !cli.review.text.is_empty() {
+            cli.review.view(frame, chat, ready);
+        } else {
+            return Some(chat);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ALLOWANCE_UNAVAILABLE, AgentChoice, App, AppServices, COMPACT_UNAVAILABLE, COMPACTING,
+        CONTROL_BUSY, Command, ConnectionState, DISCONNECTED, EDIT_HINT, Project, TOOL_LIMIT, Tabs,
+        Usage, agent_picker, model_picker, usage_summary,
+    };
+    use crate::components::permissions_picker::{PermissionEntry, RuleLayer};
+    use crate::components::status_bar::StatusBar;
+    use crate::components::{Action, DisplayRole, ExitRequest, ToolStatus};
+    use crate::{AppSession, OpenSession};
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use maki_agent::CancelToken;
+    use maki_agent::command::{CommandScope, CustomCommand};
+    use maki_agent::external::{Event as AgentEvent, Progress, SessionError};
+    use maki_agent::permissions::PermissionManager;
+    use maki_agent::tools::ToolRegistry;
+    use maki_config::project::{self, TrustMode};
+    use maki_config::{Effect, ModelPolicy, PermissionRule, ToolKey, UiConfig};
+    use maki_lua::{ModelRequest, PluginHost, UiAction};
+    use maki_providers::test_support::isolated_home;
+    use maki_storage::id::MakiId;
+    use maki_storage::sessions::ExternalMeta;
+    use maki_storage::{StateDir, paths};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::fs;
+    use std::mem;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::sync::oneshot;
+
+    const ECHO: &str = r#"
+maki.agent.register({
+  selectable = true, name = "echo", display_name = "Echo", profiles = {"read"},
+  open = function()
+    return {
+      options = { model = { current = "a", values = {"a", "b", "fail", "wrong", "moved"} } },
+      configure = function(self, id, value)
+        if value == "fail" then return nil, "rejected" end
+        if value == "wrong" then return self.options end
+        if value == "moved" then self.remote_id = "another" end
+        self.options.model.current = value
+        self.options.thinking = { current = "low", values = {"low"} }
+        return self.options
+      end,
+      prompt = function(_, _, text)
+        if text == "disconnect" then return nil, "connection lost" end
+        if text == "cancelled" then return { status = "cancelled", text = "" } end
+        if text == "failed" then return { status = "failed", error = "bad\27 reply", text = "" } end
+        return { status = "completed", text = text }
+      end,
+      close = function() return true end,
+      cancel = function() return true end,
+    }
+  end,
+})
+"#;
+
+    pub(super) fn paste_and_enter(tabs: &mut Tabs, text: &str) -> bool {
+        tabs.input(Event::Paste(text.into()));
+        tabs.input(Event::Key(KeyCode::Enter.into()))
+    }
+
+    fn editable_echo() -> String {
+        ECHO.replace(
+            r#"profiles = {"read"}"#,
+            r#"profiles = {"read", "code"}, review = function() end"#,
+        )
+    }
+
+    pub(super) async fn code_tabs() -> (PluginHost, TempDir, Tabs) {
+        fixture_tabs(&editable_echo(), &["code"]).await
+    }
+
+    pub(super) async fn echo_tabs() -> (PluginHost, TempDir, Tabs) {
+        fixture_tabs(ECHO, &["read"]).await
+    }
+
+    async fn fixture_tabs(source: &str, modes: &[&str]) -> (PluginHost, TempDir, Tabs) {
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let dir = TempDir::new().unwrap();
+        let cwd = dir.path();
+        let storage = StateDir::from_path(cwd.to_owned());
+        host.load_source("fixture", source).unwrap();
+        let handle = host.event_handle();
+        let project = Project {
+            services: &AppServices::from_host(
+                &host,
+                &storage,
+                &UiConfig::default(),
+                100,
+                vec![CustomCommand {
+                    name: "expand".into(),
+                    description: "Expand the prompt".into(),
+                    scope: CommandScope::User,
+                    content: "$ARGUMENTS".into(),
+                    accepts_args: true,
+                    argument_hint: None,
+                }],
+            ),
+            agents: handle.external_agents().await.unwrap(),
+            permissions: Arc::new(PermissionManager::new(
+                Default::default(),
+                cwd.to_owned(),
+                project::resolve_noninteractive(cwd, TrustMode::Session).project_config,
+                host.plugin_rules(),
+            )),
+            instructions: &Default::default(),
+            max_log_bytes: 0,
+            timeouts: Default::default(),
+            policy: &ModelPolicy::default(),
+        };
+        let mut tabs = Tabs::default();
+        for profile in modes {
+            let local = OpenSession::fresh("", cwd.to_str().unwrap(), &storage);
+            let tab = project
+                .open(local, "echo", profile, CancelToken::none(), true)
+                .await
+                .unwrap();
+            tabs.push_external(tab);
+        }
+        (host, dir, tabs)
+    }
+
+    impl App {
+        pub(super) fn test_meta(&mut self) -> &mut ExternalMeta {
+            self.state.session_mut().meta.external.as_mut().unwrap()
+        }
+    }
+
+    fn draw_tabs(tabs: &mut Tabs, width: u16, height: u16) -> Terminal<TestBackend> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                tabs.draw(frame);
+            })
+            .unwrap();
+        terminal
+    }
+
+    #[tokio::test]
+    async fn starting_a_blank_build_preserves_its_plan_partner() {
+        let (host, _dir, mut tabs) = fixture_tabs(&editable_echo(), &["read", "code"]).await;
+        let plan = tabs.entries[0].id();
+        let tab = tabs.focused_app();
+        let blank = App::for_cli(
+            tab.open_session(),
+            &AppServices::from_host(&host, &tab.storage, &UiConfig::default(), 100, Vec::new()),
+            tab.permissions.clone(),
+            tab.state.cli().agent.clone(),
+            ConnectionState::Blank,
+            String::new(),
+        );
+        let started = mem::replace(tab, blank);
+        tabs.link_modes(0, 1).unwrap();
+        let build = tabs.focused_app();
+        build.input_box.handle_paste("first");
+        build.activate(started).unwrap();
+        assert_eq!(build.state.cli().partner(), Some(plan));
+        assert!(build.pending_handoff().is_none());
+        build.next().await.unwrap().unwrap();
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("send"; "only_the_next_prompt_receives_the_context")]
+    #[test_case("clear"; "clear_skips_the_exchange")]
+    #[test_case("model"; "resolved_model_must_match")]
+    #[test_case("cancelled"; "no_cancelled_exchanges")]
+    #[test_case("close"; "no_context_from_closed_sessions")]
+    #[tokio::test]
+    async fn mode_handoff(action: &str) {
+        const DRAFT: &str = "unfinished draft";
+        const NEXT: &str = "implement";
+        const REQUEST: &str = "plan this";
+        let source = editable_echo();
+        let (_host, _dir, mut tabs) = fixture_tabs(&source, &["read", "code"]).await;
+        let plan = tabs.entries[0].app_mut();
+        plan.send(REQUEST.into()).unwrap();
+        plan.next().await.unwrap().unwrap();
+        if action == "model" {
+            plan.configure("model", "b").await.unwrap();
+        } else if action == "cancelled" {
+            plan.send(action.into()).unwrap();
+            plan.next().await.unwrap().unwrap();
+        }
+        plan.input_box.handle_paste(DRAFT);
+        tabs.link_modes(0, 1).unwrap();
+        assert_eq!(tabs.entries[0].app().input_box.buffer.value(), DRAFT);
+        if action == "close" {
+            tabs.close_at(0).await.unwrap();
+        }
+        if matches!(action, "clear" | "send") {
+            assert!(!paste_and_enter(&mut tabs, "/handoff"));
+            let preview = &tabs.entries[1].app().state.cli().review.text;
+            assert!(preview.contains(REQUEST));
+            assert!(!preview.contains(DRAFT));
+            tabs.input(Event::Key(KeyCode::Esc.into()));
+            if action == "clear" {
+                assert!(!paste_and_enter(&mut tabs, "/handoff clear"));
+                tabs.link_modes(0, 1).unwrap();
+            }
+        }
+        let tab = tabs.focused_app();
+        tab.send(NEXT.into()).unwrap();
+        let sent = tab.next().await.unwrap().unwrap().text;
+        assert_eq!(sent.contains(REQUEST), action == "send");
+        assert!(sent.ends_with(NEXT));
+        assert_eq!(
+            tab.state.session.messages()[0].first_text_content(),
+            Some(NEXT)
+        );
+        if action == "send" {
+            tabs.link_modes(0, 1).unwrap();
+            assert!(tabs.entries[1].app().pending_handoff().is_none());
+            tabs.link_modes(1, 0).unwrap();
+            assert!(
+                tabs.entries[0]
+                    .app()
+                    .pending_handoff()
+                    .unwrap()
+                    .contains(NEXT)
+            );
+        }
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(MouseEventKind::ScrollUp, 0; "wheel_up_clamps_at_top")]
+    #[test_case(MouseEventKind::ScrollDown, 7; "wheel_down_uses_config")]
+    #[test_case(MouseEventKind::Moved, 2; "pointer_motion_is_ignored")]
+    #[tokio::test]
+    async fn wheel_targets_visible_review(kind: MouseEventKind, expected: u16) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        tab.ui_config.mouse_scroll_lines = 5;
+        tab.state.cli_mut().review.text = "review".into();
+        tab.state.cli_mut().review.scroll = 2;
+        let event = Event::Mouse(MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        tabs.input(event.clone());
+        let review = &mut tabs.focused_app().state.cli_mut().review;
+        assert_eq!(review.scroll, expected);
+        review.text.clear();
+        draw_tabs(&mut tabs, 80, 20);
+        tabs.entries[0].app_mut().chats[0]
+            .messages_panel
+            .enable_auto_scroll();
+        tabs.input(event);
+        assert_eq!(
+            tabs.entries[0].app_mut().chats[0]
+                .messages_panel
+                .auto_scroll(),
+            kind == MouseEventKind::Moved
+        );
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(None, None; "selection")]
+    #[test_case(Some(true), None; "unsupported_fast_override")]
+    #[test_case(None, Some(Some(4096)); "unsupported_context_cap")]
+    #[test_case(None, Some(None); "unsupported_context_reset")]
+    #[tokio::test]
+    async fn model_replies_stay_with_the_request(
+        fast: Option<bool>,
+        context_window: Option<Option<u32>>,
+    ) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let (reply_tx, state) = oneshot::channel();
+        assert!(
+            tabs.route_action(UiAction::Model {
+                req: ModelRequest::Get,
+                reply_tx
+            })
+            .is_none()
+        );
+        let state = state.await.unwrap().unwrap();
+        assert_eq!(state["resolved_model"], "a");
+        let (reply_tx, reply) = oneshot::channel();
+        let req = ModelRequest::Set {
+            spec: Some(state["spec"].as_str().unwrap().into()),
+            thinking: None,
+            fast,
+            context_window,
+        };
+        assert!(
+            tabs.route_action(UiAction::Model { req, reply_tx })
+                .is_none()
+        );
+        if fast.is_some() || context_window.is_some() {
+            assert!(!tabs.command_pending());
+            assert!(reply.await.unwrap().is_err());
+        } else {
+            let command = tabs.requested().unwrap();
+            let (reply_tx, other) = oneshot::channel();
+            assert!(
+                tabs.route_action(UiAction::Model {
+                    req: ModelRequest::Get,
+                    reply_tx
+                })
+                .is_none()
+            );
+            assert_eq!(other.await.unwrap().unwrap(), state);
+            tabs.finish_command(command, Ok(())).unwrap();
+            assert_eq!(reply.await.unwrap().unwrap(), state);
+        }
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("low", true; "advertised")]
+    #[test_case("high", false; "unavailable")]
+    #[tokio::test]
+    async fn thinking_requires_a_live_choice(level: &str, available: bool) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        assert_eq!(tabs.model_state().unwrap()["supports_thinking"], false);
+        let tab = tabs.entries[0].app_mut();
+        tab.configure("model", "b").await.unwrap();
+        let state = tabs.model_state().unwrap();
+        assert_eq!(state["thinking_options"][0]["name"], "low");
+        let (reply_tx, reply) = oneshot::channel();
+        let req = ModelRequest::Set {
+            spec: None,
+            thinking: Some(level.into()),
+            fast: None,
+            context_window: None,
+        };
+        assert!(
+            tabs.route_action(UiAction::Model { req, reply_tx })
+                .is_none()
+        );
+        assert_eq!(tabs.command_pending(), available);
+        if let Some(command) = tabs.requested() {
+            tabs.finish_command(command, Ok(())).unwrap();
+        }
+        assert_eq!(reply.await.unwrap().ok(), available.then_some(state));
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("completed", "a"; "same_option_keeps_a_completed_turn_resumable")]
+    #[test_case("completed", "b"; "new_option_keeps_a_completed_turn_resumable")]
+    #[test_case("cancelled", "b"; "a_setting_cannot_complete_a_cancelled_turn")]
+    #[tokio::test]
+    async fn changing_options_preserves_the_saved_turn(status: &str, model: &str) {
+        let (_host, dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        tab.send(status.into()).unwrap();
+        tab.next().await.unwrap().unwrap();
+        tab.configure("model", model).await.unwrap();
+        let storage = StateDir::from_path(dir.path().to_owned());
+        let saved = AppSession::load_claimed(&tab.state.claim, &storage).unwrap();
+        let meta = saved.meta.external.unwrap();
+        assert_eq!(meta.identity.model.as_deref(), Some(model));
+        assert_eq!(meta.status, status);
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configuration_requires_matching_session_and_confirmed_choice() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let state = tabs.model_state().unwrap();
+        assert_eq!(state["spec"], "@fixture/echo");
+        assert_eq!(state["profile"], "read");
+        let session = tabs.entries[0].app().live().unwrap();
+        for value in ["unsupported", "fail", "wrong"] {
+            assert!(session.configure("model", value).await.is_err());
+            assert_eq!(session.info().choices["model"].current, "a");
+        }
+        session.configure("model", "b").await.unwrap();
+        assert_eq!(session.info().choices["thinking"].values, ["low"]);
+        assert!(session.configure("model", "moved").await.is_err());
+        assert_eq!(session.info().choices["model"].current, "b");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(true; "confirmed shutdown permits history")]
+    #[test_case(false; "unconfirmed shutdown aborts reconnect")]
+    #[tokio::test]
+    async fn changed_remote_settings_require_shutdown(confirmed: bool) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        let mut connection = tab.state.cli_mut().connection.take().unwrap();
+        let meta = tab.test_meta();
+        meta.remote_id = Some("different".into());
+        if !confirmed {
+            connection.closed = oneshot::channel().1;
+        }
+        let result = connection.reconnect(meta).await;
+        if confirmed {
+            assert!(result.unwrap().is_none());
+        } else {
+            assert!(result.is_err());
+        }
+    }
+
+    #[test_case("draft" ; "unsent draft")]
+    #[test_case("turn" ; "active turn")]
+    #[test_case("review" ; "pending artifact")]
+    #[test_case("focus" ; "focused tab")]
+    #[tokio::test]
+    async fn delete_keeps_protected_tab(reason: &str) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let id = tabs.current_id().unwrap();
+        if reason != "focus" {
+            tabs.focus_native();
+        }
+        let tab = tabs.entries[0].app_mut();
+        match reason {
+            "draft" => {
+                tab.input_box.handle_paste("unsent");
+            }
+            "turn" => tab.send("hello".into()).unwrap(),
+            "review" => tab.test_meta().artifacts.push("pending".into()),
+            _ => {}
+        }
+        assert!(tabs.release_for_delete(id).await.is_err());
+        assert_eq!(tabs.position(id), Some(0));
+        assert!(!tabs.entries[0].app().live().unwrap().is_closed());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(true; "lua_model_switch")]
+    #[test_case(false; "picker")]
+    #[tokio::test]
+    async fn failed_setup_blocks_directory_changes(lua: bool) {
+        let mut tabs = Tabs::default();
+        let (sender, reply) = oneshot::channel();
+        let command = Command::Model {
+            spec: "@plugin/agent".into(),
+            reply: lua.then_some(sender),
+        };
+        let result = tabs.finish_command(command, Err(SessionError::ShutdownUnconfirmed.into()));
+        assert_eq!(result.is_ok(), lua);
+        if lua {
+            assert!(reply.await.unwrap().is_err());
+        }
+        assert!(tabs.disconnect().await.is_err());
+        assert!(tabs.disconnect().await.is_err());
+        assert!(tabs.shutdown().await.is_err());
+    }
+
+    #[test_case(true; "last tab closed")]
+    #[test_case(false; "tab still open")]
+    #[tokio::test]
+    async fn unconfirmed_shutdown_blocks_repeated_directory_changes(close: bool) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let (sender, closed) = oneshot::channel();
+        let ConnectionState::Connected(connection) =
+            &mut tabs.entries[0].app_mut().state.cli_mut().connection
+        else {
+            panic!("expected connection")
+        };
+        connection.closed = closed;
+        drop(sender);
+        if close {
+            assert!(tabs.close_focused().await.is_err());
+            assert!(!tabs.present());
+        }
+        assert!(tabs.disconnect().await.is_err());
+        assert!(tabs.disconnect().await.is_err());
+        assert!(tabs.shutdown().await.is_err());
+        assert!(!tabs.present());
+    }
+
+    #[tokio::test]
+    async fn streamed_context_survives_completion_until_the_next_prompt() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        tab.send("first".into()).unwrap();
+        tab.progress(AgentEvent::Progress(Progress::Compaction { active: true }));
+        assert_eq!(tab.state.cli().notice, COMPACTING);
+        tab.progress(AgentEvent::Progress(Progress::Compaction { active: false }));
+        assert!(tab.state.cli().notice.is_empty() && tab.state.cli().tools.is_empty());
+        tab.progress(AgentEvent::Progress(Progress::Usage {
+            usage: Usage {
+                used: Some(12),
+                size: Some(100),
+                ..Default::default()
+            },
+        }));
+        tab.next().await.unwrap().unwrap();
+        let stats = tab.usage_stats();
+        assert_eq!((stats.context_size, stats.context_window), (12, 100));
+        assert!(tab.cli_context().contains("context 12/100"));
+        assert_eq!(tabs.model_state().unwrap()["context_window"], 100);
+        let tab = tabs.entries[0].app_mut();
+        tab.send("second".into()).unwrap();
+        assert!(tab.usage().is_none());
+        tab.next().await.unwrap().unwrap();
+        assert!(tabs.model_state().unwrap()["context_window"].is_null());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_reports_cache_and_window_locally_without_adding_them_to_the_total() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        tab.send("first".into()).unwrap();
+        for usage in [
+            Usage {
+                cached_read_tokens: Some(5),
+                cached_write_tokens: Some(0),
+                ..Usage::default()
+            },
+            Usage {
+                total_tokens: Some(15),
+                used: Some(10),
+                size: Some(100),
+                ..Usage::default()
+            },
+        ] {
+            tab.progress(AgentEvent::Progress(Progress::Usage { usage }));
+        }
+        tab.next().await.unwrap().unwrap();
+        assert!(!paste_and_enter(&mut tabs, "/context"));
+        let tab = tabs.entries[0].app();
+        assert_eq!(
+            tab.state.cli().notice,
+            "15 tokens  cache read 5  cache write 0  context 10/100"
+        );
+        assert_eq!(tab.state.session.messages().len(), 2);
+        assert!(tab.state.cli().turn.is_none());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_usage_callback_never_sends_a_prompt() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        assert!(tab.send(" /usage\n".into()).is_err());
+        tab.show_usage();
+        assert!(tab.next().await.unwrap().is_none());
+        assert_eq!(
+            tab.state.cli().allowance.as_deref(),
+            Some(ALLOWANCE_UNAVAILABLE)
+        );
+        assert!(tab.state.session.messages().is_empty());
+        assert!(!tab.live().unwrap().is_closed());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_compaction_does_not_send_instructions_as_a_prompt() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        tab.send("first".into()).unwrap();
+        tab.next().await.unwrap().unwrap();
+        assert!(tab.send(" /COMPACT keep tests".into()).is_err());
+        tab.compact("keep tests".into()).unwrap();
+        assert!(tab.next().await.unwrap().is_none());
+        assert_eq!(tab.state.cli().notice, COMPACT_UNAVAILABLE);
+        assert_eq!(tab.state.session.messages().len(), 2);
+        assert!(!tab.live().unwrap().is_closed());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("focus on tests", "Context compacted   77 → 12 tokens", Some(12); "confirmed")]
+    #[test_case("", "Context compacted   Waiting for the next context count", None; "missing_new_window")]
+    #[test_case("unavailable", COMPACT_UNAVAILABLE, Some(77); "revoked")]
+    #[tokio::test]
+    async fn compact_keeps_history_and_latest_turn_counters(
+        instructions: &str,
+        notice: &str,
+        used: Option<u64>,
+    ) {
+        let source = ECHO.replace(
+            "prompt = function(_, _, text)",
+            r#"compact = function(_, focus)
+                if focus == "unavailable" then return {status="refused",text=""} end
+                assert(focus == "focus on tests" or focus == "")
+                local usage = focus ~= "" and {used=12, size=100, total_tokens=0} or nil
+                return {status="completed", text="private summary", usage=usage, artifact="unexpected"}
+            end,
+            prompt = function(_, _, text)"#,
+        );
+        let (_host, _dir, mut tabs) = fixture_tabs(&source, &["read"]).await;
+        let tab = tabs.entries[0].app_mut();
+        assert!(tab.compact(String::new()).is_err());
+        tab.send("first".into()).unwrap();
+        assert!(tab.compact(String::new()).is_err());
+        tab.progress(AgentEvent::Progress(Progress::Usage {
+            usage: Usage {
+                used: Some(77),
+                size: Some(100),
+                total_tokens: Some(99),
+                cached_read_tokens: Some(58),
+                ..Usage::default()
+            },
+        }));
+        tab.next().await.unwrap().unwrap();
+        let command = format!("/compact {instructions}");
+        assert!(tab.send(command.clone()).is_err());
+        assert!(!paste_and_enter(&mut tabs, command.trim_end()));
+        let tab = tabs.entries[0].app_mut();
+        assert_eq!(
+            tab.send("blocked".into()).unwrap_err().to_string(),
+            CONTROL_BUSY
+        );
+        assert!(tab.next().await.unwrap().is_none());
+        assert_eq!(tab.state.cli().notice, notice);
+        assert_eq!(tab.state.session.messages().len(), 2);
+        let usage = tab.usage().unwrap();
+        assert_eq!(usage.used, used);
+        assert_eq!(usage.size, used.map(|_| 100));
+        assert_eq!(usage.total_tokens, Some(99));
+        assert_eq!(usage.cached_read_tokens, Some(58));
+        assert!(tab.test_meta().artifacts.is_empty());
+        tab.send("second".into()).unwrap();
+        assert_eq!(tab.next().await.unwrap().unwrap().text, "second");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_commands_do_not_follow_focus() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        tabs.request(Command::Discard("revision".into()));
+        tabs.focus_native();
+        tabs.focus_tab(0);
+        assert!(tabs.requested().is_none());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(false; "return_to_the_session_that_opened_history")]
+    #[test_case(true; "return_target_deleted_while_history_is_open")]
+    #[tokio::test]
+    async fn closing_history_tracks_sessions_across_deletions(delete_previous: bool) {
+        let (host, dir, mut tabs) = echo_tabs().await;
+        let storage = StateDir::from_path(dir.path().to_owned());
+        let permissions = tabs.entries[0].app().permissions.clone();
+        let open = |tabs: &mut Tabs| {
+            let session = OpenSession::fresh("", dir.path().to_str().unwrap(), &storage);
+            let id = session.session.id;
+            tabs.open_history(
+                session,
+                &AppServices::from_host(&host, &storage, &UiConfig::default(), 100, Vec::new()),
+                &permissions,
+            );
+            id
+        };
+        let origin = open(&mut tabs);
+        let neighbor = open(&mut tabs);
+        assert!(tabs.focus_live(origin));
+        open(&mut tabs);
+        tabs.close_at(0).await.unwrap();
+        if delete_previous {
+            tabs.close_at(0).await.unwrap();
+        }
+        tabs.close_focused().await.unwrap();
+        assert_eq!(
+            tabs.current_id(),
+            Some(if delete_previous { neighbor } else { origin })
+        );
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_picker_target_cannot_change_focus() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let selection = Command::Focus(tabs.current_id().unwrap());
+        tabs.close_focused().await.unwrap();
+        assert!(tabs.run_local(&selection).await.is_err());
+        assert_eq!(tabs.current_id(), None);
+    }
+
+    #[test_case(true; "editing_available")]
+    #[test_case(false; "read_only_agent")]
+    #[tokio::test]
+    async fn read_tab_advertises_the_available_edit_shortcut(editable: bool) {
+        let source = if editable {
+            editable_echo()
+        } else {
+            ECHO.to_owned()
+        };
+        let (_host, _dir, mut tabs) = fixture_tabs(&source, &["read"]).await;
+        tabs.entries[0].app_mut().state.cli_mut().notice = "Completed".into();
+        let terminal = draw_tabs(&mut tabs, 80, 20);
+        assert_eq!(terminal.backend().to_string().contains(EDIT_HINT), editable);
+        tabs.input(Event::Key(KeyCode::Tab.into()));
+        assert_eq!(
+            matches!(tabs.requested(), Some(Command::SwitchMode(_))),
+            editable
+        );
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(true; "access_revoked")]
+    #[test_case(false; "connection_lost")]
+    #[tokio::test]
+    async fn closed_tab_preserves_the_draft_and_reports_the_cause(revoked: bool) {
+        const DRAFT: &str = "unsent draft";
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app();
+        tab.permissions.toggle_yolo();
+        let cause = if revoked {
+            tab.permissions.add_session_rule(PermissionRule {
+                tool: ToolKey::native("read"),
+                effect: Effect::Deny,
+                scope: None,
+            });
+            tab.permissions.check_external_workspace(false).unwrap_err()
+        } else {
+            DISCONNECTED
+        };
+        tab.stop();
+        paste_and_enter(&mut tabs, DRAFT);
+        let tab = tabs.entries[0].app();
+        assert_eq!(tab.status_bar.flash_text(), Some(cause));
+        assert_eq!(tab.input_box.buffer.value(), DRAFT);
+        assert!(tab.state.session.messages().is_empty());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(None, "Build"; "private_edits")]
+    #[test_case(Some("write"), "Plan only"; "edits_denied")]
+    #[test_case(Some("read"), "Blocked"; "reads_denied")]
+    #[tokio::test]
+    async fn picker_honors_workspace_permissions(denied: Option<&str>, mode: &str) {
+        let source = ECHO.replace(
+            r#"profiles = {"read"}"#,
+            r#"profiles = {"read", "code"}, model_alias = "local-cli/fast", review = function() end"#,
+        );
+        let (host, dir, mut tabs) = fixture_tabs(&source, &["read"]).await;
+        let permissions = tabs.entries[0].app().permissions.clone();
+        if let Some(tool) = denied {
+            permissions.add_session_rule(PermissionRule {
+                tool: ToolKey::native(tool),
+                effect: Effect::Deny,
+                scope: None,
+            });
+        }
+        tabs.focused_app().model_picker = model_picker(
+            &host.event_handle().external_agents().await.unwrap(),
+            &ModelPolicy::default(),
+            &permissions,
+            &StateDir::from_path(dir.path().to_owned()),
+            "",
+            Vec::new(),
+        );
+        let terminal = draw_tabs(&mut tabs, 120, 20);
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains(&format!("{mode} · CLI")), "{screen}");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("/help", "Keybindings"; "help")]
+    #[test_case("/theme", "Themes"; "theme")]
+    #[tokio::test]
+    async fn view_commands_keep_input_out_of_the_conversation(command: &str, title: &str) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        paste_and_enter(&mut tabs, command);
+        let terminal = draw_tabs(&mut tabs, 100, 28);
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains(title));
+        tabs.input(Event::Paste("zenburn".into()));
+        tabs.input(Event::Key(KeyCode::Esc.into()));
+        assert!(!tabs.overlay_open());
+        let tab = tabs.entries[0].app();
+        assert!(tab.input_box.is_empty());
+        assert!(tab.state.cli().turn.is_none());
+        assert!(tab.state.session.messages().is_empty());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn help_shortcut_preserves_the_draft() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let help = Event::Key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL));
+        tabs.input(Event::Paste("draft".into()));
+        tabs.input(help.clone());
+        assert!(tabs.overlay_open());
+        tabs.input(help);
+        assert!(!tabs.overlay_open());
+        assert_eq!(tabs.entries[0].app().input_box.buffer.value(), "draft");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(true; "draft_keeps_the_saved_permission_intact")]
+    #[test_case(false; "saved_permission_removal_reloads_the_configuration")]
+    #[tokio::test]
+    async fn permission_removal_checks_other_tabs_before_writing(draft: bool) {
+        const RULE: &str = "git *";
+        let _home = isolated_home();
+        let config = paths::config_dir().unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let file = config.join("permissions.toml");
+        fs::write(&file, format!("[bash]\nallow = [\"{RULE}\"]\n")).unwrap();
+
+        let (_host, _dir, mut tabs) = fixture_tabs(ECHO, &["read", "read"]).await;
+        tabs.focus_tab(1);
+        if draft {
+            tabs.input(Event::Paste("keep this draft".into()));
+        }
+        tabs.focus_tab(0);
+        let rule = PermissionRule {
+            tool: ToolKey::parse("bash").unwrap(),
+            scope: Some(RULE.into()),
+            effect: Effect::Allow,
+        };
+        for tab in &tabs.entries {
+            tab.app().permissions.load_session_rules(vec![rule.clone()]);
+        }
+        let entry = PermissionEntry::new(rule, RuleLayer::Global);
+        assert!(
+            tabs.tab_action(0, Action::RemoveSavedPermission(Box::new(entry)))
+                .is_none()
+        );
+        assert_eq!(fs::read_to_string(file).unwrap().contains(RULE), draft);
+        for tab in &tabs.entries {
+            assert_eq!(
+                tab.app().permissions.session_rules_snapshot().is_empty(),
+                !draft
+            );
+        }
+        assert_eq!(
+            tabs.focused_app().exit_request == ExitRequest::Reload,
+            !draft
+        );
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(true; "toggle_before_first_prompt")]
+    #[test_case(false; "toggle_on_a_saved_session")]
+    #[tokio::test]
+    async fn yolo_is_saved_only_for_the_focused_session(before: bool) {
+        let (_host, _dir, mut tabs) = fixture_tabs(ECHO, &["read", "read"]).await;
+        tabs.focus_tab(0);
+        if before {
+            paste_and_enter(&mut tabs, "/yolo");
+        }
+        paste_and_enter(&mut tabs, "first");
+        tabs.entries[0].app_mut().next().await.unwrap().unwrap();
+        if !before {
+            paste_and_enter(&mut tabs, "/yolo");
+        }
+        let saved_yolo = |tabs: &Tabs| {
+            let app = tabs.entries[0].app();
+            AppSession::load_claimed(&app.state.claim, &app.storage)
+                .unwrap()
+                .meta
+                .yolo
+        };
+        assert_eq!(saved_yolo(&tabs), Some(true));
+        tabs.focus_tab(1);
+        assert!(!tabs.entries[1].app().permissions.is_yolo());
+        assert_eq!(tabs.project_permissions().unwrap().persisted_yolo(), None);
+        tabs.focus_tab(0);
+        assert!(tabs.entries[0].app().permissions.is_yolo());
+        paste_and_enter(&mut tabs, "/yolo");
+        assert_eq!(saved_yolo(&tabs), Some(false));
+        tabs.disconnect().await.unwrap();
+        paste_and_enter(&mut tabs, "/yolo");
+        assert!(!tabs.entries[0].app().permissions.is_yolo());
+        assert_eq!(saved_yolo(&tabs), Some(false));
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exit_on_done_waits_for_the_queue_across_native_handoff() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        tabs.exit_after_cli = true;
+        for text in ["first", "second"] {
+            paste_and_enter(&mut tabs, text);
+        }
+        tabs.focus_native();
+        for last in [false, true] {
+            let progress = tabs.entries[0].app_mut().next_progress().await;
+            assert_eq!(tabs.should_exit(progress).unwrap(), last);
+        }
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn exit_requests_application_quit_without_sending_a_prompt() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        tabs.entries[0].app_mut().background_elsewhere = 1;
+        for confirmed in [false, true] {
+            assert_eq!(paste_and_enter(&mut tabs, "/exit"), confirmed);
+        }
+        let tab = tabs.entries[0].app();
+        assert!(tab.input_box.is_empty());
+        assert!(tab.state.cli().turn.is_none());
+        assert!(tab.state.session.messages().is_empty());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("/exi", "/exit"; "exit_requires_confirmation")]
+    #[test_case("/exit extra", "/exit extra"; "exit_rejects_arguments")]
+    #[test_case("/usa", "/usage"; "allowance_requires_confirmation")]
+    #[test_case("/clo", "/close"; "close_requires_confirmation")]
+    #[test_case("/agent /close", "/agent /close"; "nested_close")]
+    #[test_case("/agent /send", "/agent /send"; "nested_submit")]
+    #[test_case("/agent /new", "/agent /new"; "nested_new")]
+    #[test_case("/compact", "/compact"; "no_session_context")]
+    #[test_case("/compa", "/compact"; "compact_requires_confirmation")]
+    #[test_case("/context 2000", "/context 2000"; "no_window_override")]
+    #[test_case("/review item path", "/review item path"; "coding_command_in_read_tab")]
+    #[test_case("/usage extra", "/usage extra"; "invalid_args")]
+    #[tokio::test]
+    async fn command_stays_in_editor(input: &str, expected: &str) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        assert!(!paste_and_enter(&mut tabs, input));
+        assert!(tabs.requested().is_none());
+        let tab = tabs.entries[0].app();
+        assert_eq!(tab.input_box.buffer.value(), expected);
+        assert!(tab.state.cli().turn.is_none());
+        assert!(tab.state.session.messages().is_empty());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_selection_does_not_follow_the_next_turn() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        for text in ["first", "second", "third", "/queue"] {
+            paste_and_enter(&mut tabs, text);
+        }
+        let tab = tabs.entries[0].app_mut();
+        assert_eq!(tab.queue.focus(), Some(0));
+        assert_eq!(tab.next().await.unwrap().unwrap().text, "first");
+        assert_eq!(tab.queue.focus(), None);
+        tabs.input(Event::Key(KeyCode::Enter.into()));
+        let tab = tabs.entries[0].app_mut();
+        for text in ["second", "third"] {
+            assert_eq!(tab.next().await.unwrap().unwrap().text, text);
+        }
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(32, "external_editor_narrow"; "narrow")]
+    #[test_case(80, "external_editor_standard"; "standard")]
+    #[tokio::test]
+    async fn editor_keeps_turns_separate(width: u16, snapshot: &str) {
+        const LAST: &str = "second";
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        for text in ["first", LAST] {
+            paste_and_enter(&mut tabs, text);
+        }
+        assert!(tabs.disconnect().await.is_err());
+        for text in ["first", LAST] {
+            let answer = tabs.entries[0].app_mut().next().await.unwrap().unwrap();
+            assert_eq!(answer.text, text);
+        }
+        tabs.input(Event::Key(KeyCode::Up.into()));
+        assert_eq!(tabs.entries[0].app().input_box.buffer.value(), LAST);
+        tabs.input(Event::Key(KeyCode::Down.into()));
+        tabs.input(Event::Paste(
+            "compare the two replies\nand explain the difference".into(),
+        ));
+        tabs.entries[0].app_mut().status_bar =
+            StatusBar::fixed("/project".into(), UiConfig::default().flash_duration());
+        let terminal = draw_tabs(&mut tabs, width, 16);
+        insta::assert_snapshot!(snapshot, terminal.backend());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("failed"; "worker_failed")]
+    #[test_case("cancelled"; "worker_cancelled")]
+    #[test_case("completed"; "escape_with_reply_already_available")]
+    #[tokio::test]
+    async fn interrupted_turn_returns_queue_to_editor(first: &str) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        for text in [first, "second", "third"] {
+            paste_and_enter(&mut tabs, text);
+        }
+        tabs.input(Event::Paste("draft".into()));
+        if first == "completed" {
+            let turn = tabs.entries[0]
+                .app_mut()
+                .state
+                .cli_mut()
+                .turn
+                .as_mut()
+                .unwrap();
+            let reply = (&mut turn.result).await.unwrap();
+            let (sender, receiver) = oneshot::channel();
+            turn.result = receiver;
+            sender.send(reply).unwrap();
+            tabs.input(Event::Key(KeyCode::Esc.into()));
+        }
+        let tab = tabs.entries[0].app_mut();
+        let result = tab.next_progress().await;
+        if first == "completed" {
+            assert!(result.unwrap());
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.to_lowercase().contains(first), "{error}");
+            assert!(!error.contains('\x1b'));
+        }
+        assert!(tab.state.cli().turn.is_none());
+        assert!(tab.queue.is_empty());
+        assert_eq!(tab.input_box.buffer.value(), "second\nthird\ndraft");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("first", 2; "save_failure")]
+    #[test_case("disconnect", 1; "lost_reply")]
+    #[tokio::test]
+    async fn failed_settlement_restores_queued_input_before_draft(first: &str, messages: usize) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        for text in [first, "second", "third"] {
+            paste_and_enter(&mut tabs, text);
+        }
+        tabs.input(Event::Paste("draft".into()));
+        let tab = tabs.entries[0].app_mut();
+        if first != "disconnect" {
+            tab.test_meta().project.clear();
+        }
+        assert!(tab.next_progress().await.is_err());
+        assert!(tab.live().unwrap().is_closed());
+        assert!(tab.queue.is_empty());
+        assert_eq!(tab.state.session.messages().len(), messages);
+        if first == "disconnect" {
+            assert_eq!(tab.test_meta().status, "interrupted");
+        }
+        assert_eq!(tab.input_box.buffer.value(), "second\nthird\ndraft");
+        for key in [KeyCode::Left, KeyCode::Backspace, KeyCode::Enter] {
+            tabs.input(Event::Key(key.into()));
+        }
+        assert_eq!(
+            tabs.entries[0].app().input_box.buffer.value(),
+            "second\nthird\ndrat"
+        );
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("beforeafter", "before", "after"; "matching_preview")]
+    #[test_case("corrected", "partial", "corrected"; "changed_answer")]
+    #[test_case("disconnect", "partial", ""; "interrupted_preview")]
+    #[tokio::test]
+    async fn tools_keep_arrival_order_without_duplicating_streamed_text(
+        answer: &str,
+        preview: &str,
+        tail: &str,
+    ) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        tab.send(answer.into()).unwrap();
+        tab.progress(AgentEvent::Progress(Progress::Text {
+            delta: preview.into(),
+        }));
+        tab.report_tool("z".into(), "opening", "pending", None);
+        tab.report_tool("a".into(), "second", "in_progress", None);
+        tab.report_tool("z".into(), "first", "completed", None);
+        tab.report_tool("z".into(), "late", "pending", None);
+        tab.progress(AgentEvent::Progress(Progress::Text {
+            delta: "ignored".into(),
+        }));
+        let result = tab.next().await;
+        assert_eq!(result.is_err(), tail.is_empty());
+        let messages = &tab.chats[0].messages_panel;
+        let matching = answer.starts_with(preview);
+        let first = 1 + usize::from(matching);
+        assert_eq!(
+            messages.message_count(),
+            first + 2 + usize::from(!tail.is_empty())
+        );
+        if matching {
+            assert_eq!(messages.message_at(1).unwrap().text, preview);
+        }
+        for (index, label, status) in [
+            (first, "first  completed", ToolStatus::Success),
+            (first + 1, "second  unconfirmed", ToolStatus::Unconfirmed),
+        ] {
+            let msg = messages.message_at(index).unwrap();
+            assert!(matches!(&msg.role, DisplayRole::Tool(tool) if tool.status == status));
+            assert_eq!(msg.text, label);
+            assert!(msg.tool_output.is_none());
+        }
+        if !tail.is_empty() {
+            assert_eq!(messages.last_message_text(), tail);
+            assert_eq!(tab.state.session.messages().len(), 2);
+            tab.send("next".into()).unwrap();
+            tab.report_tool("z".into(), "next", "failed", None);
+            assert_eq!(
+                tab.chats[0].messages_panel.message_at(first).unwrap().text,
+                "first  completed"
+            );
+            assert_eq!(
+                tab.chats[0].messages_panel.last_message_text(),
+                "next  failed"
+            );
+            tab.next().await.unwrap();
+        }
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reported_locations_stay_in_the_live_tool_row() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.entries[0].app_mut();
+        let locations = [
+            "src/lib.rs:7",
+            "/private",
+            "src/../other",
+            "x\ny",
+            "src/main.rs:4",
+        ];
+        tab.report_tool(
+            "z".into(),
+            "opening",
+            "pending",
+            Some(locations.map(String::from).to_vec()),
+        );
+        tab.report_tool("z".into(), "read", "completed", None);
+        assert_eq!(
+            tab.chats[0].messages_panel.last_message_text(),
+            "read  completed\nsrc/lib.rs:7\nsrc/main.rs:4"
+        );
+        assert_eq!(tab.state.cli().tools[0].label, "read  completed");
+        assert!(tab.state.session.messages().is_empty());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(false; "direct")]
+    #[test_case(true; "mixed")]
+    #[tokio::test]
+    async fn ctrl_c_clears_the_draft_then_cancels_the_turn(native: bool) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.focused_app();
+        tab.send("working".into()).unwrap();
+        let cancel = tab.state.cli().turn.as_ref().unwrap().cancel.clone();
+        tabs.input(Event::Paste("draft".into()));
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!tabs.input(ctrl_c.clone()));
+        assert!(tabs.focused_app().input_box.is_empty());
+        assert!(!cancel.is_cancelled());
+        assert!(!tabs.input(ctrl_c.clone()));
+        assert!(cancel.is_cancelled());
+        while tabs.entries[0].app().state.cli().turn.is_some() {
+            tabs.entries[0].app_mut().next().await.unwrap();
+        }
+        tabs.entries[0].app_mut().background_elsewhere = usize::from(native);
+        if native {
+            assert!(!tabs.input(ctrl_c.clone()));
+        }
+        assert!(tabs.input(ctrl_c));
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(0; "empty list")]
+    #[test_case(TOOL_LIMIT; "full list")]
+    #[tokio::test]
+    async fn background_permission_expires_when_its_tool_finishes(count: usize) {
+        const TOOL: &str = "edit";
+        let (_host, _dir, mut tabs) = code_tabs().await;
+        tabs.focus_native();
+        let tab = tabs.entries[0].app_mut();
+        for id in 0..count {
+            tab.report_tool(id.to_string(), TOOL, "completed", None);
+        }
+        let (reply, mut decision) = oneshot::channel();
+        tab.progress(AgentEvent::Permission {
+            tool_id: TOOL.into(),
+            action: TOOL.into(),
+            target: "file".into(),
+            reply,
+        });
+        assert!(tab.permission_prompt.is_asking(TOOL));
+        assert_eq!(
+            decision.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+        tab.progress(AgentEvent::Progress(Progress::Tool {
+            id: TOOL.into(),
+            title: TOOL.into(),
+            locations: None,
+            state: "completed".into(),
+        }));
+        assert!(!tab.permission_prompt.is_asking(TOOL));
+        assert!(decision.await.is_err());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(None, None => None; "missing_usage")]
+    #[test_case(Some(0), None => Some("0 tokens".into()); "reported_zero")]
+    #[test_case(Some(7), Some(15) => Some("7 tokens  context 15/100".into()); "context_is_not_a_charge")]
+    fn usage_fields(total_tokens: Option<u64>, used: Option<u64>) -> Option<String> {
+        usage_summary(&Usage {
+            total_tokens,
+            used,
+            size: Some(100),
+            ..Usage::default()
+        })
+    }
+
+    #[test_case(32, "agent_picker_narrow"; "narrow")]
+    #[test_case(80, "agent_picker_standard"; "standard")]
+    fn choose_open_tab(width: u16, snapshot: &str) {
+        let id = MakiId::generate();
+        let mut tabs = Tabs {
+            picker: Some(agent_picker(vec![
+                AgentChoice {
+                    label: "fixture read".into(),
+                    command: Command::Open {
+                        name: "fixture".into(),
+                        profile: "read".into(),
+                    },
+                },
+                AgentChoice {
+                    label: "1  (fixture)".into(),
+                    command: Command::Focus(id),
+                },
+            ])),
+            ..Tabs::default()
+        };
+        tabs.input(Event::Key(KeyEvent::from(KeyCode::Down)));
+        let terminal = draw_tabs(&mut tabs, width, 10);
+        insta::assert_snapshot!(snapshot, terminal.backend());
+        tabs.input(Event::Key(KeyEvent::from(KeyCode::Enter)));
+        assert!(matches!(tabs.requested(),Some(Command::Focus(selected)) if selected==id));
+    }
+}

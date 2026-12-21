@@ -328,7 +328,7 @@ impl AgentLoop {
             AgentRunParams {
                 history: &mut self.history,
                 gauge: &mut self.gauge,
-                event_tx,
+                event_tx: event_tx.with_check_prompts(),
                 context,
             },
         )

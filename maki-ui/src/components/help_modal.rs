@@ -1,7 +1,8 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
 use crate::components::keybindings::{
-    ALT_SEP, KEYBINDS, KeybindContext, ResolvedLabel, all_contexts, key,
+    ALT_SEP, CLI_KEYS, DOUBLE_ESC, KEYBINDS, KeyLabel, Keybind, KeybindContext, MODE_SWITCH,
+    ResolvedLabel, all_contexts, key,
 };
 use crate::components::modal::{BORDER, Modal};
 use crate::components::scrollbar::render_vertical_scrollbar;
@@ -35,6 +36,44 @@ const INPUT_PREFIXES: &[(&str, &str)] = &[
 pub struct HelpModal {
     open: bool,
     scroll: ModalScroll,
+}
+
+pub(crate) enum HelpScope {
+    Native,
+    Cli { can_switch: bool },
+}
+
+impl HelpScope {
+    fn bindings(&self) -> impl Iterator<Item = &'static Keybind> + Clone {
+        let extra = if matches!(self, Self::Native) {
+            &[][..]
+        } else {
+            CLI_KEYS
+        };
+        KEYBINDS
+            .iter()
+            .filter(|kb| {
+                let Self::Cli { can_switch } = self else {
+                    return true;
+                };
+                match (kb.context, kb.label) {
+                    (KeybindContext::General, KeyLabel::Single(label)) => {
+                        ![key::OPEN_EDITOR.label, key::PLAN_TOGGLE.label].contains(&label)
+                    }
+                    (KeybindContext::Editing, KeyLabel::Single(MODE_SWITCH)) => *can_switch,
+                    (KeybindContext::Editing, KeyLabel::Single(label)) => label != DOUBLE_ESC,
+                    (
+                        KeybindContext::RewindPicker
+                        | KeybindContext::Streaming
+                        | KeybindContext::FormInput,
+                        _,
+                    ) => false,
+                    _ => true,
+                }
+            })
+            .chain(extra)
+            .filter(|kb| kb.platform.is_visible())
+    }
 }
 
 fn key_spans(label: ResolvedLabel, pad: usize, prefix: &str) -> Vec<Span<'static>> {
@@ -134,7 +173,7 @@ fn plugin_keys(entries: &[KeymapEntry]) -> Vec<PluginKey<'_>> {
 /// Who answers each key plugins took, and every action `maki.ui.action` can
 /// run, with its owner. Built from the published snapshots on every frame the
 /// modal is open, which is a walk over a few dozen bindings.
-fn plugin_lines(keymaps: &KeymapReader) -> Vec<Line<'static>> {
+fn plugin_lines(keymaps: &KeymapReader, scope: &HelpScope) -> Vec<Line<'static>> {
     let snapshot = keymaps.load();
     let keys: Vec<(String, String)> = plugin_keys(&snapshot.entries)
         .into_iter()
@@ -152,6 +191,17 @@ fn plugin_lines(keymaps: &KeymapReader) -> Vec<Line<'static>> {
     let actions = keymaps.actions();
     let builtins = BuiltinAction::VARIANTS
         .iter()
+        .filter(|name| {
+            matches!(scope, HelpScope::Native)
+                || name.parse::<BuiltinAction>().is_ok_and(|action| {
+                    !matches!(
+                        action,
+                        BuiltinAction::PlanToggle
+                            | BuiltinAction::PlanEditor
+                            | BuiltinAction::Background
+                    )
+                })
+        })
         .map(|name| (*name, BUILTIN_OWNER));
     let plugins = actions.iter().map(|a| (a.name.as_ref(), a.plugin.as_ref()));
     let actions: Vec<(String, String)> = builtins
@@ -226,7 +276,13 @@ impl HelpModal {
         true
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect, keymaps: &KeymapReader) -> Rect {
+    pub(crate) fn view(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        keymaps: Option<&KeymapReader>,
+        scope: HelpScope,
+    ) -> Rect {
         if !self.open {
             return Rect::default();
         }
@@ -234,9 +290,9 @@ impl HelpModal {
         let mut lines: Vec<Line> = Vec::new();
         let theme = theme::current();
 
-        let key_col_width = KEYBINDS
-            .iter()
-            .filter(|kb| kb.platform.is_visible())
+        let bindings = scope.bindings();
+        let key_col_width = bindings
+            .clone()
             .map(|kb| kb.label.resolve().display_width())
             .max()
             .unwrap_or(0)
@@ -244,7 +300,7 @@ impl HelpModal {
 
         let mut first = true;
         for ctx in all_contexts() {
-            if ctx.parent().is_some() {
+            if ctx.parent().is_some() || !bindings.clone().any(|kb| kb.context == ctx) {
                 continue;
             }
             if !first {
@@ -257,10 +313,7 @@ impl HelpModal {
                 theme.keybind_section,
             )));
 
-            for kb in KEYBINDS
-                .iter()
-                .filter(|kb| kb.context == ctx && kb.platform.is_visible())
-            {
+            for kb in bindings.clone().filter(|kb| kb.context == ctx) {
                 let mut spans = key_spans(kb.label.resolve(), key_col_width, PREFIX_TOP);
                 spans.push(Span::styled(kb.description, theme.keybind_desc));
                 lines.push(Line::from(spans));
@@ -270,10 +323,8 @@ impl HelpModal {
                 if child.parent() != Some(ctx) {
                     continue;
                 }
-                let child_binds: Vec<_> = KEYBINDS
-                    .iter()
-                    .filter(|kb| kb.context == child && kb.platform.is_visible())
-                    .collect();
+                let child_binds: Vec<_> =
+                    bindings.clone().filter(|kb| kb.context == child).collect();
                 if child_binds.is_empty() {
                     continue;
                 }
@@ -293,7 +344,7 @@ impl HelpModal {
                 }
             }
 
-            if ctx == KeybindContext::Editing {
+            if ctx == KeybindContext::Editing && matches!(scope, HelpScope::Native) {
                 lines.push(Line::default());
                 lines.push(Line::from(Span::styled(
                     "    Input Prefixes",
@@ -311,7 +362,9 @@ impl HelpModal {
             }
         }
 
-        lines.extend(plugin_lines(keymaps));
+        if let Some(reader) = keymaps {
+            lines.extend(plugin_lines(reader, &scope));
+        }
 
         let total = lines.len() as u16;
         let content_cols = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
@@ -361,6 +414,24 @@ mod tests {
     use std::sync::Arc;
     use test_case::test_case;
 
+    #[test_case(true; "editing_available")]
+    #[test_case(false; "read_only")]
+    fn cli_keys_follow_the_available_actions(can_switch: bool) {
+        let scope = HelpScope::Cli { can_switch };
+        let shown = |context, label| {
+            scope.bindings().any(|kb| {
+                kb.context == context && matches!(kb.label, KeyLabel::Single(key) if key == label)
+            })
+        };
+        assert_eq!(shown(KeybindContext::Editing, MODE_SWITCH), can_switch);
+        assert!(shown(KeybindContext::General, key::SESSIONS.label));
+        assert!(shown(KeybindContext::General, key::MODEL_PICKER.label));
+        assert!(shown(KeybindContext::General, key::FILE_PICKER.label));
+        assert!(shown(KeybindContext::General, key::SEARCH.label));
+        assert!(shown(KeybindContext::Editing, key::EDIT_INPUT.label));
+        assert!(!shown(KeybindContext::Editing, DOUBLE_ESC));
+    }
+
     #[test_case(key_ev(KeyCode::Esc)       ; "esc_closes")]
     #[test_case(key::QUIT.to_key_event()    ; "ctrl_c_closes")]
     #[test_case(key::HELP.to_key_event()    ; "ctrl_h_closes")]
@@ -395,7 +466,7 @@ maki.keymap.set("i", "<C-t>", function() end, { desc = "Pong" })
         host.load_source("helper", HELPER_PLUGIN).unwrap();
         host.load_source("later", LATER_PLUGIN).unwrap();
 
-        let text: Vec<String> = plugin_lines(&host.keymap_reader())
+        let text: Vec<String> = plugin_lines(&host.keymap_reader(), &HelpScope::Native)
             .iter()
             .map(|line| {
                 let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();

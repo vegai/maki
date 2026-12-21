@@ -13,7 +13,7 @@ use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maki_lua::{InputMarks, PluginReach, SyntaxInput, TextEdit};
+use maki_lua::{InputMarks, PluginPermissions, PluginReach, SyntaxInput, TextEdit};
 
 use crate::components::input::sent_text;
 use crate::highlight::TAB_SPACES;
@@ -278,7 +278,7 @@ pub struct Writers(Arc<[PluginReach]>);
 impl Writers {
     /// One entry per plugin. A write with grants the entry lacks, as inside
     /// an action another plugin ran, keeps only what both hold.
-    fn add(&mut self, writer: &PluginReach) {
+    pub(crate) fn add(&mut self, writer: &PluginReach) {
         match self
             .0
             .iter()
@@ -296,6 +296,17 @@ impl Writers {
 
     pub fn iter(&self) -> impl Iterator<Item = &PluginReach> {
         self.0.iter()
+    }
+
+    pub(crate) fn revoke(&mut self, plugin: &str) {
+        if let Some(index) = self
+            .0
+            .iter()
+            .position(|writer| writer.owner().map(AsRef::as_ref) == Some(plugin))
+        {
+            Arc::make_mut(&mut self.0)[index] =
+                PluginReach::new(PluginPermissions::denied()).owned_by(Arc::from(plugin));
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -650,6 +661,13 @@ impl TextBuffer {
 
     pub fn writers(&self) -> &Writers {
         &self.writers
+    }
+
+    pub(crate) fn revoke_writer(&mut self, plugin: &str) {
+        self.writers.revoke(plugin);
+        for step in self.undo.steps.iter_mut().chain(&mut self.undo.undone) {
+            step.writers.revoke(plugin);
+        }
     }
 
     /// Adds {writer} when the text changed since version {since}, for a

@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::clipboard::{self, CopyResult};
+use crate::clipboard;
 use crate::components::messages::ClickOutcome;
 use crate::components::scrollbar::Thumbs;
 use crate::selection::{
@@ -10,16 +10,14 @@ use crate::selection::{
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 
-use crate::components::input::InputAction;
 use crate::image;
 use crate::repaint::Dirty;
 
 use super::image_paste::{spawn_read, take_ready};
-use super::{App, InputWriter, MAIN_CHAT, Msg};
+use super::{App, MAIN_CHAT, Msg};
 
 pub(super) const EDGE_SCROLL_LINES: i32 = 1;
 pub(super) const EDGE_SCROLL_INTERVAL: Duration = Duration::from_millis(25);
-pub(super) const FLASH_COPIED: &str = "Copied selection";
 
 impl App {
     pub(super) fn handle_mouse(&mut self, event: MouseEvent) {
@@ -119,8 +117,8 @@ impl App {
                 any_image = true;
             }
         }
-        if !any_image && let InputAction::Changed = self.input_box.handle_paste(text) {
-            self.input_changed(InputWriter::Anyone);
+        if !any_image {
+            self.input_box.handle_paste(text);
         }
     }
 
@@ -279,10 +277,8 @@ impl App {
     }
 
     pub(super) fn copy(&mut self, text: &str) {
-        match self.clipboard.copy_text(text) {
-            Ok(CopyResult::Noop) => {}
-            Ok(CopyResult::Copied) => self.status_bar.flash(FLASH_COPIED.into()),
-            Err(e) => self.status_bar.flash(format!("Copy failed: {e}")),
+        if let Some(message) = self.clipboard.copy_message(text) {
+            self.status_bar.flash(message);
         }
     }
 

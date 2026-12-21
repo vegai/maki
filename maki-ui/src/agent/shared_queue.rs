@@ -217,17 +217,20 @@ impl QueueSender {
         let _ = self.notify_tx.try_send(());
     }
 
-    pub(crate) fn remove(&self, index: usize) -> Option<QueueItem> {
+    pub(crate) fn remove_visible(&self, index: usize) {
         let mut items = lock(&self.items);
-        (index < items.len()).then(|| items.remove(index)).flatten()
+        if let Some((slot, _)) = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.visible_in_panel())
+            .nth(index)
+        {
+            items.remove(slot);
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
         lock(&self.items).len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     pub(crate) fn clear(&self) {
@@ -419,6 +422,24 @@ mod tests {
         assert_eq!(tx.panel_entries().len(), expected);
     }
 
+    #[test_case(0, SECOND; "first_visible")]
+    #[test_case(1, THIRD; "second_visible")]
+    fn remove_skips_immediate_dispatch(index: usize, removed: &str) {
+        let (tx, rx, _notify_rx) = queue();
+        tx.push(QueueItem::Message(QueuedInput {
+            displayed: true,
+            ..queued(FIRST, 0)
+        }));
+        tx.push(message(SECOND));
+        tx.push(message(THIRD));
+        tx.remove_visible(index);
+        let expected = [FIRST, SECOND, THIRD]
+            .into_iter()
+            .filter(|text| *text != removed)
+            .collect::<Vec<_>>();
+        assert_eq!(runs(&rx), vec![expected]);
+    }
+
     #[test]
     fn nonempty_queue_does_not_publish_drain() {
         let (tx, rx, _notify_rx) = queue();
@@ -465,7 +486,7 @@ mod tests {
         }
 
         assert_eq!(runs(&rx), expected);
-        assert!(tx.is_empty());
+        assert_eq!(tx.len(), 0);
     }
 
     #[test_case(0, Some(2) ; "nothing_cancelled")]

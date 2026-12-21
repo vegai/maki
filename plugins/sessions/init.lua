@@ -286,28 +286,21 @@ local function page_size()
   return math.max(board.height - board.reserved - 1, 1)
 end
 
-local function open_selected()
-  local s = selected()
-  if not s then
-    return
-  end
-  if not s.focused then
-    local _, err = maki.session.focus(s.id)
-    if err then
-      maki.ui.flash(err)
-      return
-    end
-  end
+local function open_session(session)
+  -- A tab can regain focus before the reply arrives. Release the picker before
+  -- switching so it cannot consume keys intended for the editor.
+  local filter = board.input:value()
   close()
-end
-
-local function open_blank()
-  local _, err = maki.session.new({ focus = true })
+  local _, err
+  if not session then
+    _, err = maki.session.new({ focus = true })
+  elseif not session.focused then
+    _, err = maki.session.focus(session.id)
+  end
   if err then
+    reopen_filter = filter
     maki.ui.flash(err)
-    return
   end
-  close()
 end
 
 -- The picker window belongs to the focused session's App, so deleting the
@@ -424,9 +417,12 @@ local function handle_key(key)
       close()
     end
   elseif key == "<CR>" then
-    open_selected()
+    local session = selected()
+    if session then
+      open_session(session)
+    end
   elseif key == "<C-n>" then
-    open_blank()
+    open_session(nil)
   elseif key == "<C-r>" then
     start_rename()
   elseif key == "<C-d>" then

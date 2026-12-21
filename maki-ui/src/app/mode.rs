@@ -23,6 +23,13 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Build => "[BUILD]",
+            Self::Plan => "[PLAN]",
+        }
+    }
+
     pub(crate) fn color(&self) -> Color {
         match self {
             Self::Build => theme::current().mode_build,
@@ -185,10 +192,7 @@ impl App {
         let label: Cow<'static, str> = if self.is_bash_input() {
             "[BASH]".into()
         } else {
-            match self.state.mode {
-                Mode::Build => "[BUILD]".into(),
-                Mode::Plan => "[PLAN]".into(),
-            }
+            self.state.mode.label().into()
         };
         let style = Style::new()
             .fg(self.effective_mode_color())
@@ -197,7 +201,7 @@ impl App {
     }
 
     pub(crate) fn is_bash_input(&self) -> bool {
-        self.input_box.buffer.value().starts_with('!')
+        !self.is_cli() && self.input_box.buffer.value().starts_with('!')
     }
 
     pub(super) fn effective_mode_color(&self) -> Color {

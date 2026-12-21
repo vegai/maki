@@ -359,12 +359,11 @@ fn ctrl_d_to_bottom_re_enables_auto_scroll() {
     render(&mut panel, 80, 10);
     assert!(panel.auto_scroll);
 
-    let half = panel.half_page();
-    panel.scroll(half);
+    assert!(panel.scroll_key(key::SCROLL_HALF_UP.to_key_event()));
     render(&mut panel, 80, 10);
     assert!(!panel.auto_scroll);
 
-    panel.scroll(-half);
+    assert!(panel.scroll_key(key::SCROLL_HALF_DOWN.to_key_event()));
     render(&mut panel, 80, 10);
     assert!(panel.auto_scroll);
 }

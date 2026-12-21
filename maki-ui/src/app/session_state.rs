@@ -6,9 +6,15 @@ use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_s
 use maki_storage::StateDir;
 use maki_storage::sessions::{SessionClaim, StoredEffect, StoredMode, StoredRule};
 
+use crate::external::Cli;
 use crate::{AppSession, OpenSession};
 
 use super::mode::{Mode, PlanState};
+
+pub(crate) enum Backend {
+    Native(Box<Model>),
+    Cli(Box<Cli>),
+}
 
 pub(crate) struct SessionState {
     /// Shared with the writer thread, so a checkpoint is just a refcount bump.
@@ -17,7 +23,7 @@ pub(crate) struct SessionState {
     /// clone, so swapping this out frees the old session once its last
     /// snapshot lands.
     pub claim: SessionClaim,
-    pub model: Model,
+    pub backend: Backend,
     pub token_usage: TokenUsage,
     /// What the session has billed so far: the restored total plus every turn
     /// since. Kept running, because re-deriving it from the counters would
@@ -140,7 +146,7 @@ impl SessionState {
             workflow: session.meta.workflow,
             session: Arc::new(session),
             claim,
-            model,
+            backend: Backend::Native(Box::new(model)),
             context_window,
             catalog_context_window,
             token_usage,
@@ -151,6 +157,47 @@ impl SessionState {
             plan,
             warnings,
         }
+    }
+
+    pub fn for_cli(open: OpenSession, cli: Cli, mode: Mode) -> Self {
+        Self {
+            session: Arc::new(open.session),
+            claim: open.claim,
+            backend: Backend::Cli(Box::new(cli)),
+            mode,
+            plan: PlanState::None,
+            token_usage: TokenUsage::default(),
+            context_window: None,
+            catalog_context_window: 0,
+            context_size: 0,
+            cost: None,
+            subsidised_list_cost: None,
+            warnings: Vec::new(),
+            thinking: ThinkingConfig::Off,
+            pending_thinking: None,
+            fast: false,
+            pending_fast: false,
+            workflow: false,
+        }
+    }
+
+    pub fn native_model(&self) -> Option<&Model> {
+        match &self.backend {
+            Backend::Native(model) => Some(model),
+            Backend::Cli(_) => None,
+        }
+    }
+
+    pub(super) fn supports_vision(&self) -> bool {
+        self.native_model().is_some_and(Model::supports_vision)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn model_mut(&mut self) -> &mut Model {
+        let Backend::Native(model) = &mut self.backend else {
+            panic!("expected native model");
+        };
+        model
     }
 
     pub fn session_mut(&mut self) -> &mut AppSession {
@@ -173,12 +220,15 @@ impl SessionState {
     }
 
     pub fn set_fast(&mut self, fast: bool) {
+        let Backend::Native(model) = &self.backend else {
+            return;
+        };
         (
             self.thinking,
             self.pending_thinking,
             self.fast,
             self.pending_fast,
-        ) = clamp(self.thinking_intent(), fast, &self.model);
+        ) = clamp(self.thinking_intent(), fast, model);
     }
 
     pub fn update_model(&mut self, model: &Model) {
@@ -190,9 +240,11 @@ impl SessionState {
         ) = clamp(self.thinking_intent(), self.fast_intent(), model);
         self.session_mut().set_model(model.spec());
         self.catalog_context_window = model.context_window;
-        self.model = model
-            .capped_context(self.context_window)
-            .unwrap_or_else(|| model.clone());
+        self.backend = Backend::Native(Box::new(
+            model
+                .capped_context(self.context_window)
+                .unwrap_or_else(|| model.clone()),
+        ));
     }
 
     /// Sets or lifts this session's context window cap. It reaches the model
@@ -511,7 +563,7 @@ mod tests {
             &storage,
         );
 
-        assert_eq!(state.model.spec(), resolved.spec());
+        assert_eq!(state.native_model().unwrap().spec(), resolved.spec());
         assert_eq!(state.session.model, resolved.spec());
     }
 
@@ -554,20 +606,23 @@ mod tests {
         let mut session = AppSession::new("test-model", "/tmp");
         session.meta.context_window = Some(CAP);
         let mut state = resumed(session, &test_model());
-        assert_eq!(state.model.context_window, CAP);
+        assert_eq!(state.native_model().unwrap().context_window, CAP);
         assert_eq!(state.catalog_context_window(), TEST_CONTEXT_WINDOW);
 
         let mut small = test_model();
         small.context_window = SMALL_WINDOW;
         state.update_model(&small);
-        assert_eq!(state.model.context_window, SMALL_WINDOW);
+        assert_eq!(state.native_model().unwrap().context_window, SMALL_WINDOW);
 
         state.update_model(&test_model());
-        assert_eq!(state.model.context_window, CAP);
+        assert_eq!(state.native_model().unwrap().context_window, CAP);
 
         state.set_context_window(None);
         state.update_model(&test_model());
-        assert_eq!(state.model.context_window, TEST_CONTEXT_WINDOW);
+        assert_eq!(
+            state.native_model().unwrap().context_window,
+            TEST_CONTEXT_WINDOW
+        );
         assert_eq!(state.session.meta.context_window, None);
     }
 

@@ -1,8 +1,11 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use strum::EnumIter;
 use unicode_width::UnicodeWidthStr;
 
 use self::KeybindContext as Ctx;
+
+pub(crate) const MODE_SWITCH: &str = "Tab";
+pub(crate) const DOUBLE_ESC: &str = "Esc Esc";
 
 macro_rules! mod_key {
     ($suffix:expr) => {
@@ -32,6 +35,10 @@ impl Bind {
         key.code == self.code && key.modifiers == self.modifiers
     }
 
+    pub(crate) fn pressed(&self, key: KeyEvent) -> bool {
+        key.kind == KeyEventKind::Press && self.matches(key)
+    }
+
     #[cfg(test)]
     pub const fn to_key_event(self) -> KeyEvent {
         KeyEvent {
@@ -48,6 +55,7 @@ pub mod key {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     pub const QUIT: Bind = ctrl_bind!("C");
+    pub const CONFIRM_EXTERNAL: Bind = ctrl_bind!("Y");
     pub const HELP: Bind = ctrl_bind!("H");
     pub const PASTE: Bind = ctrl_bind!("V");
     pub const SESSIONS: Bind = ctrl_bind!("P");
@@ -260,6 +268,16 @@ const fn single(label: &'static str, description: &'static str, context: Ctx) ->
     kb(KeyLabel::Single(label), description, context)
 }
 
+pub(crate) const CLI_KEYS: &[Keybind] = &[
+    single(key::SESSIONS.label, "Switch sessions", Ctx::General),
+    single("Esc", "Cancel the current turn", Ctx::Streaming),
+    single(
+        key::CONFIRM_EXTERNAL.label,
+        "Approve the displayed request once",
+        Ctx::Streaming,
+    ),
+];
+
 pub const KEYBINDS: &[Keybind] = &[
     single(
         key::QUIT.label,
@@ -282,7 +300,7 @@ pub const KEYBINDS: &[Keybind] = &[
         "Newline",
         Ctx::Editing,
     ),
-    single("Tab", "Switch between plan and build", Ctx::Editing),
+    single(MODE_SWITCH, "Switch between plan and build", Ctx::Editing),
     single("/command", "Open command palette", Ctx::Editing),
     kb(
         KeyLabel::MacAlt(key::DELETE_WORD.label, "⌥⌫"),
@@ -322,7 +340,7 @@ pub const KEYBINDS: &[Keybind] = &[
     single(key::SCROLL_TOP.label, "Scroll to top", Ctx::Editing),
     single(key::SCROLL_BOTTOM.label, "Scroll to bottom", Ctx::Editing),
     single(key::POP_QUEUE.label, "Pop queue", Ctx::Editing),
-    single("Esc Esc", "Rewind", Ctx::Editing),
+    single(DOUBLE_ESC, "Rewind", Ctx::Editing),
     single(
         key::EDIT_INPUT.label,
         "Edit input in external editor",
@@ -339,7 +357,7 @@ pub const KEYBINDS: &[Keybind] = &[
         "Navigate input history",
         Ctx::Streaming,
     ),
-    single("Esc Esc", "Cancel agent", Ctx::Streaming),
+    single(DOUBLE_ESC, "Cancel agent", Ctx::Streaming),
     single(
         key::BACKGROUND.label,
         "Move running calls to the background (tmux: press twice)",
@@ -370,7 +388,7 @@ pub const KEYBINDS: &[Keybind] = &[
     single("Enter", "Remove item", Ctx::QueueFocus),
     single("Tab", "Complete command", Ctx::CommandPalette),
     single(
-        "!/@/#/$",
+        "!/^/#/$",
         "Set tier (strong/medium/weak/compaction)",
         Ctx::ModelPicker,
     ),

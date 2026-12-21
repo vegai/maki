@@ -1,0 +1,14 @@
+---
+source: maki-ui/src/external.rs
+expression: terminal.backend()
+---
+"                                "
+"                                "
+"                                "
+"╭Agent or open tab─────────────╮"
+"│  fixture read                │"
+"│  1  (fixture)                │"
+"│❯                             │"
+"╰──────────────────────────────╯"
+"                                "
+"                                "

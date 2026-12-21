@@ -2,7 +2,10 @@
 //! inbox a message typed in a subagent's chat goes to instead.
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::mem;
 
+use crossterm::event::KeyEvent;
 use maki_agent::{
     AgentInput, AgentMode, CompactTrigger, Delivery, ImageSource, InputSource, SessionMailbox,
 };
@@ -10,7 +13,8 @@ use maki_agent::{
 use super::{Action, App, Status};
 
 use crate::agent::shared_queue::{Compaction, QueueItem, QueueSender, QueuedInput};
-use crate::components::queue_panel::QueueEntry;
+use crate::components::queue_panel::{self, QueueEntry};
+use crate::text_buffer::Writers;
 use crate::theme;
 
 pub(crate) use crate::agent::shared_queue::QueuedMessage;
@@ -27,36 +31,113 @@ pub(crate) enum SubmitOutcome {
 
 #[derive(Default)]
 pub(crate) struct MessageQueue {
-    shared: Option<QueueSender>,
+    pending: Pending,
     focus: Option<usize>,
+}
+
+enum Pending {
+    Shared(QueueSender),
+    Serial(VecDeque<(String, Writers)>),
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self::Serial(VecDeque::new())
+    }
 }
 
 impl MessageQueue {
     pub(crate) fn set_shared(&mut self, shared: QueueSender) {
-        self.shared = Some(shared);
+        self.pending = Pending::Shared(shared);
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.shared.as_ref().is_none_or(|s| s.is_empty())
+    pub(crate) fn push(&mut self, text: String, writers: Writers) {
+        if let Pending::Serial(items) = &mut self.pending {
+            items.push_back((text, writers));
+        }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.shared.as_ref().map_or(0, |s| s.len())
+    pub(crate) fn revoke_writer(&mut self, plugin: &str) {
+        if let Pending::Serial(items) = &mut self.pending {
+            for (_, writers) in items {
+                writers.revoke(plugin);
+            }
+        }
     }
 
-    pub(crate) fn remove(&mut self, index: usize) {
-        if let Some(ref shared) = self.shared
-            && shared.remove(index).is_some()
-        {
-            self.clamp_focus();
+    pub(crate) fn take_next(&mut self) -> Option<(String, Writers)> {
+        self.focus = None;
+        match &mut self.pending {
+            Pending::Serial(items) => items.pop_front(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_pending(&mut self) -> VecDeque<(String, Writers)> {
+        self.focus = None;
+        match &mut self.pending {
+            Pending::Serial(items) => mem::take(items),
+            _ => VecDeque::new(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        if let Some(ref shared) = self.shared {
-            shared.clear();
+        match &mut self.pending {
+            Pending::Shared(shared) => shared.clear(),
+            Pending::Serial(items) => items.clear(),
         }
         self.focus = None;
+    }
+
+    pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'_>> {
+        match &self.pending {
+            Pending::Shared(shared) => shared.panel_entries(),
+            Pending::Serial(items) => {
+                let color = theme::current().foreground;
+                items
+                    .iter()
+                    .map(|(text, _)| QueueEntry {
+                        text: Cow::Borrowed(text),
+                        color,
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    pub(crate) fn text_messages(&self) -> Vec<String> {
+        match &self.pending {
+            Pending::Shared(shared) => shared.text_messages(),
+            Pending::Serial(items) => items.iter().map(|(text, _)| text.clone()).collect(),
+        }
+    }
+
+    fn panel_len(&self) -> usize {
+        match &self.pending {
+            Pending::Shared(shared) => shared.panel_len(),
+            _ => self.len(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match &self.pending {
+            Pending::Serial(items) => items.len(),
+            Pending::Shared(shared) => shared.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) {
+        match &mut self.pending {
+            Pending::Shared(shared) => shared.remove_visible(index),
+            Pending::Serial(items) => {
+                items.remove(index);
+            }
+        }
+        self.clamp_focus();
     }
 
     pub(crate) fn focus(&self) -> Option<usize> {
@@ -67,56 +148,20 @@ impl MessageQueue {
         self.set_focus_at(0);
     }
 
-    pub(crate) fn unfocus(&mut self) {
-        self.focus = None;
-    }
-
-    pub(crate) fn move_focus_up(&mut self) {
-        if let Some(sel) = self.focus
-            && sel > 0
-        {
-            self.focus = Some(sel - 1);
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) {
+        let len = self.panel_len();
+        if let Some(index) = queue_panel::handle_key(&mut self.focus, len, key) {
+            self.remove(index);
         }
-    }
-
-    pub(crate) fn move_focus_down(&mut self) {
-        if let Some(sel) = self.focus {
-            let len = self.len();
-            if sel + 1 < len {
-                self.focus = Some(sel + 1);
-            }
-        }
-    }
-
-    pub(crate) fn remove_focused(&mut self) {
-        if let Some(sel) = self.focus {
-            self.remove(sel);
-        }
-    }
-
-    pub(crate) fn panel_len(&self) -> usize {
-        self.shared.as_ref().map_or(0, |s| s.panel_len())
-    }
-
-    pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
-        self.shared.as_ref().map_or(vec![], |s| s.panel_entries())
-    }
-
-    pub(crate) fn text_messages(&self) -> Vec<String> {
-        self.shared.as_ref().map_or(vec![], |s| s.text_messages())
     }
 
     fn clamp_focus(&mut self) {
-        let len = self.len();
-        self.focus = match self.focus {
-            Some(_) if len == 0 => None,
-            Some(sel) if sel >= len => Some(len - 1),
-            other => other,
-        };
+        let len = self.panel_len();
+        queue_panel::clamp(&mut self.focus, len);
     }
 
     pub(crate) fn set_focus_at(&mut self, index: usize) {
-        if index < self.len() {
+        if index < self.panel_len() {
             self.focus = Some(index);
         }
     }
@@ -204,7 +249,7 @@ impl App {
             .map_or(0, |control| control.len())
     }
 
-    pub(super) fn active_queue_entries(&self) -> Vec<QueueEntry<'static>> {
+    pub(super) fn active_queue_entries(&self) -> Vec<QueueEntry<'_>> {
         if self.is_main_chat() {
             return self.queue.panel_entries();
         }
@@ -234,7 +279,7 @@ impl App {
     /// `QueueItemConsumed` draw it once the agent picks it up. Returns
     /// false when there is no shared queue, meaning the message was dropped.
     pub(super) fn queue_and_notify(&mut self, msg: QueuedMessage) -> bool {
-        let Some(ref shared) = self.queue.shared else {
+        let Pending::Shared(ref shared) = self.queue.pending else {
             return false;
         };
         let input = self.build_agent_input(&msg);
@@ -270,7 +315,7 @@ impl App {
     }
 
     pub(super) fn queue_compact(&mut self, instructions: Option<String>) {
-        let Some(ref shared) = self.queue.shared else {
+        let Pending::Shared(ref shared) = self.queue.pending else {
             return;
         };
         shared.push(QueueItem::Compact(Compaction {

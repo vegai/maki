@@ -12,12 +12,13 @@ use crossterm::event::{KeyEvent, MouseEventKind};
 use maki_lua::{InputMode, Key, KeybindTicket, PASTE, SLICE_WARN, is_reserved};
 
 use super::Msg;
+use crate::components::input::InputAt;
 
 /// Where the keys go. A handler that opens a picker may not return until the
 /// user closes it, so when the keyboard moves away from where the held keys
 /// were typed, they stop waiting and follow it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct KeyboardFocus {
+pub(crate) struct KeyboardFocus {
     pub window: Option<u32>,
     pub input: bool,
     pub prompts: Option<Prompts>,
@@ -30,14 +31,14 @@ pub(super) struct KeyboardFocus {
 /// count of agent prompts opened so far tells a new prompt from an older one
 /// of the same kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Prompts {
+pub(crate) struct Prompts {
     pub up: u32,
     pub opened: u64,
 }
 
 /// Whether the user saw what a key would act on when they pressed it.
 #[derive(Clone, Copy, Default)]
-pub(super) struct Sight {
+pub(crate) struct Sight {
     /// The input changed or the keyboard moved while the key waited behind a
     /// handler, so the user never saw what it would send. Such a send is
     /// dropped.
@@ -47,7 +48,7 @@ pub(super) struct Sight {
 /// A key or a paste on its way through the bindings, kept in the hold so
 /// `ev.fallback()` can still hand it to the host.
 #[derive(Clone)]
-pub(super) enum Pressed {
+pub(crate) enum Pressed {
     Key(KeyEvent, Sight),
     Paste(String),
 }
@@ -62,15 +63,6 @@ impl Pressed {
     }
 }
 
-/// The chat input at one moment: the version of its text, and where the
-/// cursor and the selection were.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct InputAt {
-    pub version: u64,
-    pub cursor: usize,
-    pub anchor: Option<usize>,
-}
-
 impl InputAt {
     /// Whether a key pressed at this lands somewhere else at {now}.
     fn caret_moved(&self, now: &Self) -> bool {
@@ -82,9 +74,9 @@ impl InputAt {
 /// out, and whatever can start a key handler or put text in needs one. So
 /// input that arrives later, like a middle-click paste read in the
 /// background, cannot get ahead of the keys still waiting.
-pub(super) struct Turn(());
+pub(crate) struct Turn(());
 
-pub(super) struct Hold {
+pub(crate) struct Hold {
     ticket: u64,
     since: Instant,
     focus: KeyboardFocus,
@@ -123,7 +115,7 @@ impl Hold {
 }
 
 #[derive(Default)]
-pub(super) struct Typeahead {
+pub(crate) struct Typeahead {
     hold: Option<Hold>,
     queue: VecDeque<(Msg, Sight)>,
 }
@@ -161,7 +153,7 @@ impl Typeahead {
         tracing::debug!(
             dropped = self.queue.len(),
             fallback = pressed.is_some(),
-            "held keys dropped: the user pressed Ctrl+C"
+            "held keys dropped"
         );
         let dropped = !self.queue.is_empty();
         self.queue.clear();

@@ -31,6 +31,7 @@ pub(crate) mod thinking;
 pub(crate) mod tool_display;
 pub(crate) mod usage_modal;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,7 +47,9 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use self::permissions_picker::PermissionEntry;
 use crate::OpenSession;
+use crate::external::Command as ExternalCommand;
 
 pub(crate) use maki_providers::IMAGE_PLACEHOLDER;
 
@@ -282,11 +285,10 @@ impl ModalScroll {
     }
 }
 
-use std::path::PathBuf;
-
 pub enum Action {
     SendMessage(Box<AgentInput>),
     ManualExit,
+    RemoveSavedPermission(Box<PermissionEntry>),
     ShellCommand {
         id: String,
         command: String,
@@ -309,6 +311,8 @@ pub enum Action {
     RestartAgent(Vec<Message>),
     /// A copy of this session, to run beside it and take the focus.
     OpenFork(Box<OpenSession>),
+    External(ExternalCommand),
+    ChangeDirectory(PathBuf),
     ChangeModel(String),
     /// The session's context window cap moved; re-derive its model slot.
     ReapplyModel,
@@ -393,6 +397,7 @@ pub struct RetryInfo {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ToolStatus {
     InProgress,
+    Unconfirmed,
     Success,
     Error,
 }
@@ -585,6 +590,7 @@ pub enum DisplayRole {
     PluginItem(Box<PluginItemRole>),
     Error,
     Done,
+    Diff,
     /// One dim line about what the host told the model on the user's behalf.
     Notice,
 }

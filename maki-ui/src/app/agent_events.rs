@@ -389,6 +389,25 @@ impl App {
                     self.chats[chat_idx].show_user_message(text, images);
                 }
             }
+            AgentEvent::ExternalCheck {
+                id,
+                tool,
+                target,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    self.open_prompt(|app| {
+                        app.permission_prompt.push_external(
+                            id,
+                            tool,
+                            subagent_id,
+                            "check",
+                            &target,
+                            reply,
+                        );
+                    });
+                }
+            }
             AgentEvent::PermissionRequest {
                 id,
                 tool,
@@ -528,7 +547,7 @@ impl App {
             if let Some(label) = subagent
                 .model
                 .as_deref()
-                .and_then(|model| self.state.model.subagent_label(model))
+                .and_then(|model| self.state.native_model()?.subagent_label(model))
             {
                 self.chats[MAIN_CHAT].update_tool_model(id, label);
             }

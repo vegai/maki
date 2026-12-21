@@ -373,6 +373,7 @@ impl From<ToolStatus> for Indicator {
     fn from(s: ToolStatus) -> Self {
         match s {
             ToolStatus::InProgress => Self::InProgress,
+            ToolStatus::Unconfirmed => Self::Cancelled,
             ToolStatus::Success => Self::Success,
             ToolStatus::Error => Self::Error,
         }

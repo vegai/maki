@@ -247,21 +247,51 @@ fn diff_change_spans(
     base: Style,
     emph: Style,
 ) -> Vec<Span<'static>> {
+    let Some(syn) = syntax else {
+        let full: String = ds.iter().map(|s| s.text.as_str()).collect();
+        return plain_change(prefix, &full, sign, base);
+    };
     let mut spans = vec![Span::styled(
         prefix,
         theme::current().code_block.patch(sign),
     )];
-    match syntax {
-        Some(syn) => spans.extend(merge_syntax_with_diff(&syn, ds, base, emph)),
-        None => {
-            let full: String = ds.iter().map(|s| s.text.as_str()).collect();
-            spans.push(Span::styled(
-                maki_highlight::normalize_text(&full),
-                base.patch(theme::current().code_block),
-            ));
-        }
-    }
+    spans.extend(merge_syntax_with_diff(&syn, ds, base, emph));
     spans
+}
+
+fn plain_change(prefix: &'static str, text: &str, sign: Style, base: Style) -> Vec<Span<'static>> {
+    let code = theme::current().code_block;
+    vec![
+        Span::styled(prefix, code.patch(sign)),
+        Span::styled(maki_highlight::normalize_text(text), base.patch(code)),
+    ]
+}
+
+/// A review can provide a unified patch without either file snapshot.
+pub(crate) fn unified_diff(text: &str) -> Vec<Line<'static>> {
+    let t = theme::current();
+    let mut hunk = false;
+    text.lines()
+        .map(|line| {
+            if line.starts_with("diff --git ") {
+                hunk = false;
+                return Line::styled(line.to_owned(), t.tool_path);
+            }
+            if line.starts_with("@@ ") {
+                hunk = true;
+                return Line::styled(line.to_owned(), t.diff_line_nr);
+            }
+            if hunk {
+                if let Some(text) = line.strip_prefix('+') {
+                    return Line::from(plain_change("+", text, t.diff_new_sign, t.diff_new));
+                }
+                if let Some(text) = line.strip_prefix('-') {
+                    return Line::from(plain_change("-", text, t.diff_old_sign, t.diff_old));
+                }
+            }
+            Line::raw(line.to_owned())
+        })
+        .collect()
 }
 
 fn render_grep_results(
@@ -775,6 +805,25 @@ diff_new_line_nr = { fg = "new_nr" }
         assert_eq!(added.spans[0].style.fg, new_nr_fg);
         assert_eq!(added.spans[1].content.as_ref(), "+ ");
         assert_eq!(added.spans[1].style.fg, new_sign_fg);
+    }
+
+    #[test_case("--- old", "+++ new"; "changes_that_resemble_headers")]
+    #[test_case("-old", "+new"; "compact_prefixes")]
+    fn unified_diff_preserves_headers_and_styles_only_changes(old: &str, new: &str) {
+        let patch = format!(
+            "--- a/file\n+++ b/file\n@@ -1 +1 @@\n{old}\n{new}\ndiff --git a/next b/next\n--- a/next"
+        );
+        let lines = unified_diff(&patch);
+        assert_eq!(
+            lines.iter().map(line_text).collect::<Vec<_>>().join("\n"),
+            patch
+        );
+        let t = theme::current();
+        assert_eq!(lines[3].spans[0].style, t.code_block.patch(t.diff_old_sign));
+        assert_eq!(lines[4].spans[0].style, t.code_block.patch(t.diff_new_sign));
+        for header in [0, 1, 6] {
+            assert_eq!(lines[header].spans.len(), 1);
+        }
     }
 
     fn grep_entries(files: &[(&str, &[usize])]) -> Vec<GrepFileEntry> {

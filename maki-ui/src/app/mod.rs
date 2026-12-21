@@ -18,7 +18,7 @@ pub(crate) mod shell;
 pub(crate) mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
-mod typeahead;
+pub(crate) mod typeahead;
 pub(crate) mod view;
 
 use std::collections::{HashMap, HashSet};
@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(test)]
 use crate::OpenSession;
 use crate::app::tasks::{BackgroundMoves, TaskOutcome, TaskStatus, count_phrase};
 use crate::chat::Chat;
@@ -37,10 +38,16 @@ use crate::chat::{CANCELLED_TEXT, ERROR_TEXT};
 use crate::clipboard::ClipboardState;
 use crate::components::alert_modal::AlertModal;
 use crate::components::btw_modal::BtwModal;
-use crate::components::command::{CommandAction, CommandPalette, PluginAccess, SUBMITS_PROMPT};
+use crate::components::command::{
+    CommandAction, CommandPalette, EXIT_COMMAND, PluginAccess, SUBMITS_PROMPT,
+};
 use crate::components::file_picker::{FilePickerModal, FilePickerModalAction};
 use crate::components::help_modal::HelpModal;
-use crate::components::input::{InputAction, InputBox, Placeholder, Submission, sent_text};
+#[cfg(test)]
+use crate::components::input::{INPUT_NOT_LIVE_ERR, STALE_VERSION_ERR, SUBMIT_NOT_LIVE_ERR};
+use crate::components::input::{
+    InputAction, InputBox, Placeholder, Submission, UNKNOWN_WRITER, sent_text,
+};
 use crate::components::keybindings::key;
 use crate::components::login_picker::{LoginPicker, LoginPickerAction};
 use crate::components::lua_float::FloatManager;
@@ -59,28 +66,32 @@ use crate::components::usage_modal::{ProviderQuota, UsageModal};
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
 };
+use crate::event_loop::{RunNotificationState, SessionStatus};
+use crate::external::Command as ExternalCommand;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
-use crate::text_buffer::{RuleSet, TextBuffer, Writers, normalize_line_endings, sanitize};
+use crate::text_buffer::{RuleSet, Writers, normalize_line_endings, sanitize};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+use maki_agent::command::CustomCommand;
 use maki_agent::permissions::{PermissionManager, TaggedAnswer};
 use maki_agent::{
     AgentEvent, Envelope, McpConfigErrors, McpSnapshotReader, RunTracker, SessionMailbox,
     SharedBuf, SharedMessages, ToolPart,
 };
-use maki_config::PermissionRule;
 use maki_config::UiConfig;
 use maki_config::project::{self, GatedFile, TrustState};
+#[cfg(test)]
+use maki_lua::InputMarks;
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{
     BuiltinAction, ChatItem, EventHandle, HintReader, HintSnapshot, InputDecorate, InputEdit,
-    InputMarks, InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key,
-    KeymapReader, LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission,
+    InputMode, InputRule, InputRulesReader, InputSnapshot, InputSubmit, Key, KeymapReader,
+    LuaCommandReader, PLAN_FORM_SLOT_DEADLINE, PLAN_ROW_HANDLER_DEADLINE, Permission, PluginHost,
     PluginReach, WinView, is_reserved,
 };
 use maki_providers::models_cache::ModelList;
-use maki_providers::{ContentBlock, Message, Model, ThinkingConfig};
+use maki_providers::{ContentBlock, Message, ThinkingConfig};
 use maki_storage::StateDir;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::{persist_expanded_providers, persist_thinking};
@@ -89,6 +100,7 @@ use maki_storage::sessions::StoredThinking;
 use crate::storage_writer::StorageWriter;
 use ratatui::layout::{Position, Rect};
 use strum::{EnumIter, IntoEnumIterator};
+use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
 pub(crate) use crate::agent::QueuedMessage;
@@ -104,14 +116,14 @@ use plan_form::PlanAnswers;
 pub(crate) use queue::{MessageQueue, SubmitOutcome};
 use session::Sent;
 pub(crate) use session::session_has_content;
-use session_state::SessionState;
+pub(crate) use session_state::{Backend, SessionState};
 use shell::ShellPrefix;
-use typeahead::{Hold, InputAt, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
+use typeahead::{Hold, KeyboardFocus, Pressed, Prompts, Sight, Turn, Typeahead};
 
 const CANCEL_MSG: &str = "Cancelled.";
 const MAIN_CHAT: usize = 0;
-const EXIT_WORD: &str = "exit";
-const EXIT_COMMAND: &str = "/exit";
+const TEST_HISTORY_SIZE: usize = 100;
+pub(crate) const EXIT_WORD: &str = "exit";
 /// Bypasses the per-run staleness filter because re-bake replies
 /// don't belong to any real agent run.
 pub(crate) const RESTORE_RUN_ID: u64 = u64::MAX;
@@ -173,7 +185,8 @@ const TRUSTED_PREFIX: &str = "Trusted this folder: ";
 const PACK_CHANGES_DECLINED: &str = "Package changes declined";
 pub(crate) const HELD_KEYS_DROPPED: &str =
     "Dropped the keys typed before a prompt opened, so they could not answer it";
-const INPUT_CHANGED_UNSENT: &str = "The input changed while you typed. Press Enter to send.";
+pub(crate) const INPUT_CHANGED_UNSENT: &str =
+    "The input changed while you typed. Press Enter to send.";
 pub(crate) const HELD_KEYS_ABANDONED: &str = "Dropped keys typed behind a plugin.";
 const IMPLEMENT_MSG_PREFIX: &str = "Implement the plan";
 const IMPLEMENT_PARALLEL_HINT: &str = "Use batch+task to parallelize, assign each subagent a separate module and restrict its tests to that module to avoid interference.";
@@ -191,12 +204,7 @@ const ERROR_BUBBLE_MAX_CHARS: usize = 2_000;
 pub(crate) const MAX_COMMAND_DEPTH: u8 = 8;
 pub(crate) const COMMAND_DEPTH_MSG: &str = "slash command nested too deeply (alias cycle?)";
 
-pub(crate) const INPUT_NOT_LIVE_ERR: &str =
-    "the chat input is not on screen, so it cannot be edited";
-pub(crate) const STALE_VERSION_ERR: &str = "input changed since version";
-const SUBMIT_NOT_LIVE_ERR: &str =
-    "Enter would not reach the chat input right now, so it cannot be sent";
-const NOTHING_TO_SEND_ERR: &str = "the chat input is empty, so there is nothing to send";
+pub(crate) const NOTHING_TO_SEND_ERR: &str = "the chat input is empty, so there is nothing to send";
 const NO_COMMAND_MATCHED_ERR: &str =
     "the command palette is open but matches no command, so nothing was sent";
 pub(crate) const SEND_MESSAGE: &str = "sending a chat message";
@@ -207,8 +215,6 @@ pub(crate) const WRITTEN_SHELL_LINE: &str = "shell line";
 pub(crate) const WRITTEN_EXIT: &str = "exit line";
 pub(crate) const WRITTEN_MESSAGE: &str = "message";
 pub(crate) const TYPE_IT_YOURSELF: &str = "retype it yourself in a fresh input";
-/// A writer whose name was lost, like that of a draft read back from disk.
-pub(crate) const UNKNOWN_WRITER: &str = "a plugin";
 
 /// Who the keyboard belongs to. The first variant, in declaration order, whose
 /// state holds it answers the key, takes the paste and gets the IME caret, see
@@ -216,10 +222,9 @@ pub(crate) const UNKNOWN_WRITER: &str = "a plugin";
 /// drifted apart. So a new overlay goes in here, where it answers keys, and the
 /// compiler points at every `match` that has to place it.
 ///
-/// This is not the paint order: the permission prompt, pack review and plan
-/// form sit in the bottom panel under every modal, picker and float, yet
-/// answer before the modals and pickers once no alert or focused floating Lua
-/// window holds the keyboard.
+/// Bottom-panel prompts take keys before modals and pickers once no alert
+/// or focused Lua float holds the keyboard. Only a worker check must also
+/// paint above those overlays so the exact command stays visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumIter)]
 enum KeyboardOwner {
     /// Drawn above everything else, so it answers keys before anything else.
@@ -304,10 +309,10 @@ impl Sending {
     /// A plugin needs what the direct way needs: `exit` what `/exit` needs,
     /// a shell line `run` since it starts a process, and a message what a
     /// turn needs, even one that waits in the queue first.
-    fn refusal(&self, caller: &PluginReach, palette: &CommandPalette) -> Option<String> {
+    fn refusal(&self, caller: &PluginReach, app: &App) -> Option<String> {
         match self {
             Self::Nothing => None,
-            Self::Exit => palette.resolve_for_plugin(EXIT_COMMAND, caller).err(),
+            Self::Exit => app.resolve_command(EXIT_COMMAND, caller).err(),
             Self::Shell(_) => RUNS_SHELL.refusal(RUN_SHELL_LINE, caller),
             Self::AuthRetry | Self::Message => SUBMITS_PROMPT.refusal(SEND_MESSAGE, caller),
         }
@@ -349,17 +354,14 @@ fn send_refusal(
     caller.and_then(refusal)
 }
 
-/// Why Enter may not send {what} the plugins that wrote {buffer} left
-/// there: {refusal}, asked of each of them. A plugin with `input` may write
-/// anything, so what one of them could not run itself waits for the user to
-/// retype it in a fresh input.
-fn written_refusal(
-    buffer: &TextBuffer,
+/// A plugin can hide what it writes. Enter requires every writer to hold
+/// the same grants as a plugin submitting the text itself.
+pub(crate) fn written_refusal(
+    writers: &Writers,
     what: &str,
     refusal: impl Fn(&PluginReach) -> Option<String>,
 ) -> Option<String> {
-    let refused: Vec<(&PluginReach, String)> = buffer
-        .writers()
+    let refused: Vec<(&PluginReach, String)> = writers
         .iter()
         .filter_map(|writer| Some((writer, refusal(writer)?)))
         .collect();
@@ -378,52 +380,6 @@ fn written_refusal(
     Some(format!(
         "{names} wrote part of this {what}: {TYPE_IT_YOURSELF} ({reason})"
     ))
-}
-
-/// Who has moved the chat input since the last tick, and the buffer version
-/// that writer left behind.
-///
-/// `InputChanged` names a plugin only when that plugin was the frame's sole
-/// writer. Handlers ignore their own writes, so a frame that also carried a
-/// keystroke or another plugin's edit has to reach them unlabelled, or they
-/// drop a change they can never see again.
-///
-/// The version is what holds that rule up without every path to the value
-/// having to remember this type exists. Submit, history recall, `$EDITOR` and
-/// the rest write the whole value without passing through
-/// [`App::input_changed`], and each of them bumps the buffer's version, which
-/// strands the name on a value that is gone instead of pinning it on their
-/// write.
-///
-/// A caret the user moved sets no writer at all: only an edit passes through
-/// [`App::input_changed`], so a cursor-only frame is reported unlabelled,
-/// which is what the rule already says about a change nobody claimed.
-#[derive(Default)]
-enum InputWriter {
-    #[default]
-    Untouched,
-    Plugin(Arc<str>, u64),
-    /// The user, or two writers in one frame: nobody may ignore this one.
-    Anyone,
-}
-
-impl InputWriter {
-    fn merge(self, next: Self) -> Self {
-        match (self, next) {
-            (Self::Untouched, next) => next,
-            (Self::Plugin(name, _), Self::Plugin(next_name, version)) if name == next_name => {
-                Self::Plugin(name, version)
-            }
-            _ => Self::Anyone,
-        }
-    }
-
-    fn into_source(self, current_version: u64) -> Option<Arc<str>> {
-        match self {
-            Self::Plugin(name, version) if version == current_version => Some(name),
-            _ => None,
-        }
-    }
 }
 
 /// What a session waits on the user for. The one list of prompts: the
@@ -544,6 +500,61 @@ struct ExitOnDone {
     background_wait: Option<Duration>,
 }
 
+pub struct AppServices {
+    pub(crate) storage: StateDir,
+    pub(crate) ui_config: UiConfig,
+    pub(crate) lua_event_handle: EventHandle,
+    pub(crate) lua_command_reader: LuaCommandReader,
+    pub(crate) keymap_reader: KeymapReader,
+    pub(crate) hint_reader: HintReader,
+    pub(crate) input_rules_reader: InputRulesReader,
+    pub(crate) storage_writer: Arc<StorageWriter>,
+    pub(crate) input_history_size: usize,
+    pub(crate) custom_commands: Arc<[CustomCommand]>,
+}
+
+impl AppServices {
+    pub(crate) fn disconnected(
+        storage: StateDir,
+        storage_writer: Arc<StorageWriter>,
+        lua_command_reader: LuaCommandReader,
+    ) -> Self {
+        Self {
+            storage,
+            ui_config: UiConfig::default(),
+            lua_event_handle: EventHandle::disconnected_for_test(),
+            lua_command_reader,
+            keymap_reader: KeymapReader::empty(),
+            hint_reader: HintReader::empty(),
+            input_rules_reader: InputRulesReader::empty(),
+            storage_writer,
+            input_history_size: TEST_HISTORY_SIZE,
+            custom_commands: Arc::from([]),
+        }
+    }
+
+    pub fn from_host(
+        host: &PluginHost,
+        storage: &StateDir,
+        ui: &UiConfig,
+        input_history_size: usize,
+        commands: Vec<CustomCommand>,
+    ) -> Self {
+        Self {
+            storage: storage.clone(),
+            ui_config: ui.clone(),
+            lua_event_handle: host.event_handle(),
+            lua_command_reader: host.command_reader(),
+            keymap_reader: host.keymap_reader(),
+            hint_reader: host.hint_reader(),
+            input_rules_reader: host.input_rules_reader(),
+            storage_writer: Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0)),
+            input_history_size,
+            custom_commands: commands.into(),
+        }
+    }
+}
+
 pub struct App {
     pub(super) chats: Vec<Chat>,
     pub(super) active_chat: usize,
@@ -630,22 +641,14 @@ pub struct App {
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) permissions: Arc<PermissionManager>,
-    /// Rules `/permissions` removed from a permissions file. Every tab kept a
-    /// session copy of each, so the event loop has to clear them from all tabs
-    /// before a reload hands the sessions over.
-    pub(crate) saved_rule_removals: Vec<PermissionRule>,
     pub(crate) lua_event_handle: EventHandle,
     /// The spec Lua was last told about. Seeded with the live model rather
     /// than the session's stored one: a restored session may name another
     /// model, and the event loop swaps the live one in on the first tick.
     announced_model_spec: String,
-    /// The input Lua was last told about. A fast typist would otherwise wake
-    /// every handler once per keystroke. A caret or a selection that moved on
-    /// its own is reported once, and a frame that moved nothing is silent.
-    /// The version stands in for the text, so an idle tick never compares
-    /// the whole value.
-    announced_input: InputAt,
-    input_writer: InputWriter,
+    pub(crate) last_status: SessionStatus,
+    pub(crate) last_title: String,
+    pub(crate) notifications: RunNotificationState,
     /// Whether this frame's tick already fired `InputChanged`, so the focus
     /// announcement drained below it does not repeat that value. A tab that
     /// did not tick clears it too ([`Self::tick_background`]): whatever it
@@ -668,40 +671,53 @@ pub struct App {
     pub(crate) mailbox: Option<SessionMailbox>,
 }
 
+pub(crate) fn confirm_quit(
+    running: usize,
+    last: &mut Option<Instant>,
+    status: &mut StatusBar,
+) -> bool {
+    if last
+        .take()
+        .is_some_and(|t| t.elapsed() < status.flash_duration)
+        || running == 0
+    {
+        return true;
+    }
+    status.flash(count_phrase(
+        running,
+        QUIT_ONE_RUNNING,
+        QUIT_MANY_RUNNING_SUFFIX,
+    ));
+    *last = Some(Instant::now());
+    false
+}
+
 impl App {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        model: &Model,
-        session: OpenSession,
-        storage: StateDir,
+    pub(crate) fn new(
+        state: SessionState,
         available_models: Arc<ArcSwapOption<ModelList>>,
         picker_memory: Arc<PickerMemory>,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
-        lua_command_reader: LuaCommandReader,
-        keymap_reader: KeymapReader,
-        hint_reader: HintReader,
-        input_rules_reader: InputRulesReader,
-        storage_writer: Arc<StorageWriter>,
-        ui_config: UiConfig,
-        input_history_size: usize,
+        services: &AppServices,
         permissions: Arc<PermissionManager>,
-        custom_commands: Arc<[maki_agent::command::CustomCommand]>,
-        lua_event_handle: EventHandle,
     ) -> Self {
+        let storage = services.storage.clone();
+        let ui_config = services.ui_config.clone();
+        let lua_event_handle = services.lua_event_handle.clone();
         scrollbar::set_enabled(ui_config.scrollbar);
-        let state = SessionState::from_session(session, model, &storage);
         let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
-        let mut input_box = InputBox::new(
-            InputHistory::load(
+        let history = match &state.backend {
+            Backend::Native(_) => InputHistory::load(
                 &storage,
                 &env::current_dir().unwrap_or_else(|_| PathBuf::from(&state.session.cwd)),
-                input_history_size,
+                services.input_history_size,
             ),
-            ui_config.max_input_lines,
-        );
-        let input_rules = input_rules_reader.load_full();
+            Backend::Cli(_) => state.cli_history(services.input_history_size),
+        };
+        let mut input_box = InputBox::new(history, ui_config.max_input_lines);
+        let input_rules = services.input_rules_reader.load_full();
         input_box
             .buffer
             .set_rules(RuleSet::with_plugins(&input_rules));
@@ -717,10 +733,11 @@ impl App {
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
             input_box,
-            command_palette: CommandPalette::new(
-                custom_commands,
+            command_palette: CommandPalette::with_builtins(
+                state.command_groups(),
+                services.custom_commands.clone(),
                 mcp_reader.clone(),
-                lua_command_reader,
+                services.lua_command_reader.clone(),
             ),
             theme_picker: ThemePicker::new(),
             model_picker: ModelPicker::new(available_models).sharing(picker_memory),
@@ -740,6 +757,10 @@ impl App {
             plan_form: PlanForm::new(),
             status_bar: StatusBar::new(flash),
             status: Status::Idle,
+            announced_model_spec: state.session.model.clone(),
+            last_status: SessionStatus::Idle,
+            last_title: state.session.title.clone(),
+            notifications: RunNotificationState::default(),
             state,
             exit_request: ExitRequest::None,
             exit_on_done: None,
@@ -769,22 +790,18 @@ impl App {
             usage_cwd: None,
             paste_rx: vec![],
             mouse_paste_rx: vec![],
-            storage_writer,
+            storage_writer: services.storage_writer.clone(),
             last_sent: None,
             shell: shell::ShellState::default(),
             ui_config,
             permissions,
-            saved_rule_removals: Vec::new(),
             lua_event_handle,
-            announced_model_spec: model.spec(),
-            announced_input: InputAt::default(),
-            input_writer: InputWriter::Untouched,
             input_fired_this_frame: false,
-            hints: Watch::seeded(hint_reader.load_full()),
-            keymap_reader,
-            hint_reader,
+            hints: Watch::seeded(services.hint_reader.load_full()),
+            keymap_reader: services.keymap_reader.clone(),
+            hint_reader: services.hint_reader.clone(),
             input_rules: Watch::seeded(input_rules),
-            input_rules_reader,
+            input_rules_reader: services.input_rules_reader.clone(),
             plan_answers: PlanAnswers::default(),
             pending_actions: Vec::new(),
             typeahead: Typeahead::default(),
@@ -879,10 +896,14 @@ impl App {
     /// one a key handler opened is what the user meant.
     fn prompts(&self) -> Option<Prompts> {
         let overlays = self.overlays().map(|overlay| overlay.is_prompting());
-        let up = [self.turn_awaits_auth(), self.plan_form_active()]
-            .into_iter()
-            .chain(overlays)
-            .fold(0, |up, open| up << 1 | u32::from(open));
+        let up = [
+            self.turn_awaits_auth(),
+            self.plan_form_active(),
+            self.cli_review_open(),
+        ]
+        .into_iter()
+        .chain(overlays)
+        .fold(0, |up, open| up << 1 | u32::from(open));
         (up != 0).then(|| Prompts {
             up,
             opened: self.prompts_opened + self.float_mgr.prompts_opened(),
@@ -960,11 +981,11 @@ impl App {
     /// re-stores the running model once it learns its context window, and a
     /// hint has nothing new to draw for that.
     pub(crate) fn emit_model_change(&mut self) {
-        let spec = self.state.model.spec();
-        if spec == self.announced_model_spec {
+        let spec = &self.state.session.model;
+        if spec == &self.announced_model_spec {
             return;
         }
-        let previous_spec = std::mem::replace(&mut self.announced_model_spec, spec);
+        let previous_spec = std::mem::replace(&mut self.announced_model_spec, spec.clone());
         self.fire_session_event(HostEvent::ModelChanged {
             model: self.model_state(),
             previous_spec,
@@ -982,17 +1003,21 @@ impl App {
     /// is remembered. A clamp on model change is not the user's choice, so it
     /// does not overwrite the file.
     pub(crate) fn set_thinking(&mut self, input: &str) -> Result<ThinkingConfig, String> {
-        if !self.state.model.supports_thinking() {
+        let Some(model) = self
+            .state
+            .native_model()
+            .filter(|model| model.supports_thinking())
+        else {
             return Err(THINKING_UNSUPPORTED_MSG.into());
-        }
+        };
         // A model that can't turn thinking off stores `off` as its floor, which
         // a toggle has to read as off again or it never turns thinking back on.
         let current = Some(self.state.thinking)
-            .filter(|&thinking| thinking != ThinkingConfig::Off.clamped(&self.state.model))
+            .filter(|&thinking| thinking != ThinkingConfig::Off.clamped(model))
             .unwrap_or(ThinkingConfig::Off);
         self.state.thinking = ThinkingConfig::parse(input.trim(), current)
             .map_err(str::to_owned)?
-            .clamped(&self.state.model);
+            .clamped(model);
         self.state.pending_thinking = None;
         let stored = StoredThinking::from(self.state.thinking);
         self.storage_writer
@@ -1001,7 +1026,7 @@ impl App {
     }
 
     pub(crate) fn set_fast(&mut self, fast: bool) -> Result<(), String> {
-        let model = &self.state.model;
+        let model = self.state.native_model().ok_or(FAST_UNSUPPORTED_MSG)?;
         if fast && !model.supports_fast() && !model.fast_pending() {
             return Err(FAST_UNSUPPORTED_MSG.into());
         }
@@ -1011,7 +1036,9 @@ impl App {
 
     /// What `maki.model.get` hands to Lua.
     pub(crate) fn model_state(&self) -> serde_json::Value {
-        let model = &self.state.model;
+        let Some(model) = self.state.native_model() else {
+            return self.cli_model_state().unwrap_or_default();
+        };
         serde_json::json!({
             "spec": model.spec(),
             "id": model.id,
@@ -1036,14 +1063,7 @@ impl App {
     }
 
     fn snapshot_input(&self) -> InputSnapshot {
-        let buffer = &self.input_box.buffer;
-        InputSnapshot {
-            session_id: self.state.session.id.to_string(),
-            text: buffer.value().to_owned(),
-            cursor: buffer.cursor_byte(),
-            anchor: buffer.anchor(),
-            version: buffer.version(),
-        }
+        self.input_box.snapshot(self.state.session.id)
     }
 
     /// Refuses an edit the input has moved on from: another tab now focused,
@@ -1068,25 +1088,8 @@ impl App {
         edit: InputEdit,
         area: Rect,
     ) -> Result<serde_json::Value, String> {
-        self.check_input_session(&edit.session_id)?;
-        if !self.input_live(area) {
-            return Err(INPUT_NOT_LIVE_ERR.to_string());
-        }
-        if edit.strict {
-            self.check_input_version(edit.version)?;
-        }
-        let plugin = edit
-            .caller
-            .owner()
-            .map_or_else(|| Arc::from(UNKNOWN_WRITER), Arc::clone);
-        let marks = edit.marks.map(|marks| (&*plugin, marks));
-        let cursor = self.write_for(&edit.caller, |app| {
-            app.input_box
-                .apply_edits(edit.version, edit.edits, edit.cursor, edit.anchor, marks)
-        })?;
-        let version = self.input_box.buffer.version();
-        self.input_changed(InputWriter::Plugin(plugin, version));
-        Ok(serde_json::json!({ "version": version, "cursor": cursor }))
+        self.input_box
+            .edit_for(self.state.session.id, edit, self.input_live(area))
     }
 
     /// Places a plugin's marks with the same session guard as an edit. An
@@ -1096,11 +1099,7 @@ impl App {
         &mut self,
         req: InputDecorate,
     ) -> Result<serde_json::Value, String> {
-        self.check_input_session(&req.session_id)?;
-        let InputMarks { ns, marks } = req.marks;
-        self.input_box
-            .set_marks(req.version, &req.plugin, &ns, marks)?;
-        Ok(serde_json::json!({ "version": self.input_box.buffer.version() }))
+        self.input_box.decorate_for(self.state.session.id, req)
     }
 
     /// The drafts parked in other chats hold marks too, and would bring them
@@ -1131,13 +1130,16 @@ impl App {
         req: InputSubmit,
         area: Rect,
     ) -> Result<Vec<Action>, String> {
-        self.check_input_session(&req.session_id)?;
-        if !self.input_live(area) || !self.input_focused() {
-            return Err(SUBMIT_NOT_LIVE_ERR.to_string());
-        }
-        self.check_input_version(req.version)?;
+        self.input_box.check_submit(
+            self.state.session.id,
+            &req,
+            self.input_live(area) && self.input_focused(),
+        )?;
         let sight = Sight::default();
         let caller = Some(&req.caller);
+        if self.is_cli() {
+            self.check_cli_prompt(self.input_box.buffer.value(), &req.caller)?;
+        }
         match self.dispatch_command_palette(KeyEvent::from(KeyCode::Enter), sight, caller) {
             PaletteKey::Handled(actions) => return Ok(actions),
             PaletteKey::Swallowed => return Err(NO_COMMAND_MATCHED_ERR.to_string()),
@@ -1168,12 +1170,19 @@ impl App {
         caller: Option<&PluginReach>,
     ) -> Result<Vec<Action>, String> {
         if !matches!(sending, Sending::Nothing) {
-            let refusal = |plugin: &PluginReach| sending.refusal(plugin, &self.command_palette);
-            if let Some(refusal) = send_refusal(sight, caller, refusal)
-                .or_else(|| written_refusal(&self.input_box.buffer, sending.written_as()?, refusal))
-            {
+            let refusal = |plugin: &PluginReach| sending.refusal(plugin, self);
+            if let Some(refusal) = send_refusal(sight, caller, refusal).or_else(|| {
+                written_refusal(
+                    self.input_box.buffer.writers(),
+                    sending.written_as()?,
+                    refusal,
+                )
+            }) {
                 return Err(refusal);
             }
+        }
+        if self.is_cli() && !matches!(sending, Sending::Nothing | Sending::Exit) {
+            return self.send_cli_input(caller);
         }
         let sub = if matches!(sending, Sending::AuthRetry) {
             Submission::default()
@@ -1181,31 +1190,6 @@ impl App {
             self.input_box.submit().unwrap_or_default()
         };
         Ok(self.handle_submit(sub))
-    }
-
-    fn check_input_version(&self, version: u64) -> Result<(), String> {
-        let current = self.input_box.buffer.version();
-        if version != current {
-            return Err(format!(
-                "{STALE_VERSION_ERR} {version} (it is now {current})"
-            ));
-        }
-        Ok(())
-    }
-
-    fn check_input_session(&self, session_id: &str) -> Result<(), String> {
-        let focused = self.state.session.id.to_string();
-        if session_id != focused {
-            return Err(format!(
-                "input of session {session_id} is not focused (session {focused} is)"
-            ));
-        }
-        Ok(())
-    }
-
-    /// The only path that can name a writer, see [`InputWriter`].
-    fn input_changed(&mut self, writer: InputWriter) {
-        self.input_writer = mem::take(&mut self.input_writer).merge(writer);
     }
 
     /// One event per frame at most, and only when the version, the caret or
@@ -1218,15 +1202,9 @@ impl App {
     /// mention would stay up holding `<CR>` for a mention the user has
     /// arrowed out of.
     fn tick_input_changed(&mut self) -> Dirty {
-        let now = self.input_at();
-        self.input_fired_this_frame = now != self.announced_input;
-        if !self.input_fired_this_frame {
-            self.input_writer = InputWriter::Untouched;
-            return Dirty::NO;
-        }
-        let source = mem::take(&mut self.input_writer).into_source(now.version);
-        let cursor_only = now.version == self.announced_input.version;
-        self.fire_input_changed(source, cursor_only);
+        self.input_fired_this_frame =
+            self.input_box
+                .announce(&self.lua_event_handle, self.state.session.id, false);
         Dirty::NO
     }
 
@@ -1246,24 +1224,12 @@ impl App {
     /// It is never `cursor_only`: the whole input changed hands, so a handler
     /// that only watches the text has to see it.
     pub(crate) fn announce_input(&mut self) {
-        self.input_writer = InputWriter::Untouched;
         if mem::take(&mut self.input_fired_this_frame) {
-            return;
+            self.input_box.forget_source();
+        } else {
+            self.input_box
+                .announce(&self.lua_event_handle, self.state.session.id, true);
         }
-        self.fire_input_changed(None, false);
-    }
-
-    fn fire_input_changed(&mut self, source: Option<Arc<str>>, cursor_only: bool) {
-        let now = self.input_at();
-        self.fire_session_event(HostEvent::InputChanged {
-            text: self.input_box.buffer.value(),
-            cursor: now.cursor,
-            anchor: now.anchor,
-            version: now.version,
-            source: source.as_deref(),
-            cursor_only,
-        });
-        self.announced_input = now;
     }
 
     pub(crate) fn flash(&mut self, msg: String) {
@@ -1351,7 +1317,9 @@ impl App {
                 vec![]
             }
             Msg::Scroll { column, row, delta } => {
-                self.handle_scroll(column, row, delta);
+                if !self.scroll_cli_review(delta) {
+                    self.handle_scroll(column, row, delta);
+                }
                 vec![]
             }
             Msg::Agent(envelope) => {
@@ -1478,20 +1446,6 @@ impl App {
         if key::BACKGROUND.matches(key) {
             return Some(self.run_builtin(BuiltinAction::Background));
         }
-        if key::SCROLL_HALF_UP.matches(key) {
-            let half = self.chats[self.active_chat].half_page();
-            self.active_chat().scroll(half);
-            return Some(vec![]);
-        }
-        if key::SCROLL_HALF_DOWN.matches(key) {
-            let half = self.chats[self.active_chat].half_page();
-            self.active_chat().scroll(-half);
-            return Some(vec![]);
-        }
-        if key::SCROLL_TOP.matches(key) {
-            self.active_chat().scroll_to_top();
-            return Some(vec![]);
-        }
         None
     }
 
@@ -1528,6 +1482,20 @@ impl App {
             }
             // Ctrl+B passes it by, so the user hears why the parked call stays.
             KeyboardOwner::Permission => {
+                if self.permission_prompt.external_request().is_some() {
+                    if sight.blind && key::CONFIRM_EXTERNAL.pressed(key) {
+                        self.flash(HELD_KEYS_ABANDONED.into());
+                        return Some(vec![]);
+                    }
+                    if self.is_cli() {
+                        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                            return self.cli_chat_key(key);
+                        }
+                        if key.code == KeyCode::Esc || key::QUIT.matches(key) {
+                            self.cancel_cli();
+                        }
+                    }
+                }
                 if key::BACKGROUND.matches(key) {
                     return Some(self.run_builtin(BuiltinAction::Background));
                 }
@@ -1603,9 +1571,7 @@ impl App {
                 FilePickerModalAction::Consumed => vec![],
                 FilePickerModalAction::Select(path) => {
                     self.file_picker.close();
-                    if let InputAction::Changed = self.input_box.handle_paste_with_spaces(&path) {
-                        self.input_changed(InputWriter::Anyone);
-                    }
+                    self.input_box.handle_paste_with_spaces(&path);
                     vec![]
                 }
                 FilePickerModalAction::Close => {
@@ -1614,19 +1580,7 @@ impl App {
                 }
             }),
             KeyboardOwner::Queue => {
-                match key.code {
-                    KeyCode::Up => self.queue.move_focus_up(),
-                    KeyCode::Down => self.queue.move_focus_down(),
-                    KeyCode::Enter => {
-                        self.queue.remove_focused();
-                    }
-                    KeyCode::Esc => self.queue.unfocus(),
-                    _ if key::QUIT.matches(key) => self.queue.unfocus(),
-                    _ if key::POP_QUEUE.matches(key) => {
-                        self.queue.remove(0);
-                    }
-                    _ => {}
-                }
+                self.queue.handle_key(key);
                 Some(vec![])
             }
             KeyboardOwner::RewindPicker => Some(match self.rewind_picker.handle_key(key) {
@@ -1752,28 +1706,22 @@ impl App {
         if key.code == KeyCode::Enter
             && let Some(name) = self.command_palette.enter_target(&self.input_box.buffer)
         {
-            let palette = &self.command_palette;
-            let refusal = |plugin: &PluginReach| palette.resolve_for_plugin(&name, plugin).err();
-            if let Some(refusal) = send_refusal(sight, caller, refusal)
-                .or_else(|| written_refusal(&self.input_box.buffer, WRITTEN_COMMAND, refusal))
-            {
+            let refusal = |plugin: &PluginReach| self.resolve_command(&name, plugin).err();
+            if let Some(refusal) = send_refusal(sight, caller, refusal).or_else(|| {
+                written_refusal(self.input_box.buffer.writers(), WRITTEN_COMMAND, refusal)
+            }) {
                 return PaletteKey::Refused(refusal);
             }
         }
         match self.command_palette.handle_key(key, &self.input_box.buffer) {
             CommandAction::Consumed => PaletteKey::Swallowed,
-            CommandAction::Execute(cmd) => {
-                // Commands act on the session, so the main chat comes to
-                // front. Clear the box first, or the command would stay
-                // behind as the subagent chat's draft.
-                self.input_box.discard();
-                self.set_active_chat(MAIN_CHAT);
-                PaletteKey::Handled(self.execute_command(cmd, 0))
-            }
+            CommandAction::Execute(cmd) => match self.dispatch_command(cmd, None) {
+                Ok(actions) => PaletteKey::Handled(actions),
+                Err(error) => PaletteKey::Refused(error),
+            },
             CommandAction::Complete(text) => {
                 self.input_box.rewrite_input(&text);
                 self.input_box.buffer.move_to_end();
-                self.input_changed(InputWriter::Anyone);
                 PaletteKey::Handled(vec![])
             }
             CommandAction::Passthrough => PaletteKey::Passthrough,
@@ -1783,7 +1731,7 @@ impl App {
     /// While a turn runs the plan can still change under the form, and the
     /// form would take the keys the user is typing for the agent.
     fn plan_toggle_ready(&self) -> bool {
-        self.state.mode == Mode::Plan && self.status != Status::Streaming
+        !self.is_cli() && self.state.mode == Mode::Plan && self.status != Status::Streaming
     }
 
     /// [`Self::run_action`] for a default key, which has no one to answer.
@@ -1877,39 +1825,27 @@ impl App {
                 self.set_active_chat((self.active_chat + 1).min(self.chats.len() - 1));
                 true
             }
+            BuiltinAction::ModelPicker if self.is_cli() => {
+                return (true, vec![Action::External(ExternalCommand::Models)]);
+            }
             BuiltinAction::ModelPicker => {
-                self.model_picker.open(&self.state.model.spec());
+                self.model_picker.open(&self.state.session.model);
                 return (true, vec![Action::RefreshModels]);
             }
             BuiltinAction::InputRaw => {
                 self.input_box.buffer.toggle_raw();
                 true
             }
-            BuiltinAction::Undo => self.input_action(InputBox::undo),
-            BuiltinAction::Redo => self.input_action(InputBox::redo),
-            BuiltinAction::HistoryPrev => self.input_action(InputBox::history_up),
-            BuiltinAction::HistoryNext => self.input_action(InputBox::history_down),
-            BuiltinAction::Newline => self.input_action(|input| {
-                input.newline();
-                true
-            }),
+            BuiltinAction::Undo
+            | BuiltinAction::Redo
+            | BuiltinAction::HistoryPrev
+            | BuiltinAction::HistoryNext
+            | BuiltinAction::Newline => {
+                self.chat_accepts_input() && self.input_box.edit_action(action)
+            }
             BuiltinAction::Background => self.move_to_background(None),
         };
         (handled, vec![])
-    }
-
-    /// The input actions skip the mode check the keys make. The mode decides
-    /// what a typed key does, and an action is a plugin asking on purpose: a
-    /// vim plugin's `u` runs `undo` from normal mode.
-    fn input_action(&mut self, edit: impl FnOnce(&mut InputBox) -> bool) -> bool {
-        if !self.chat_accepts_input() {
-            return false;
-        }
-        let changed = edit(&mut self.input_box);
-        if changed {
-            self.input_changed(InputWriter::Anyone);
-        }
-        changed
     }
 
     /// One handler per key, the first match in one order. Same list as the
@@ -1957,6 +1893,16 @@ impl App {
             return vec![Action::Suspend];
         }
 
+        if self.is_cli() {
+            if sight.blind && key::CONFIRM_EXTERNAL.pressed(key) && self.cli_review_open() {
+                self.flash(HELD_KEYS_ABANDONED.into());
+                return vec![];
+            }
+            if self.cli_review_key(key) {
+                return vec![];
+            }
+        }
+
         if let Some(actions) = self.dispatch_overlay(key, sight, turn) {
             return actions;
         }
@@ -1980,18 +1926,7 @@ impl App {
             return actions;
         }
 
-        if key::SCROLL_PAGE_UP.matches(key) {
-            let page = self.chats[self.active_chat].page();
-            self.active_chat().scroll(page);
-            return vec![];
-        }
-        if key::SCROLL_PAGE_DOWN.matches(key) {
-            let page = self.chats[self.active_chat].page();
-            self.active_chat().scroll(-page);
-            return vec![];
-        }
-        if key::SCROLL_BOTTOM.matches(key) {
-            self.active_chat().enable_auto_scroll();
+        if self.active_chat().scroll_key(key) {
             return vec![];
         }
 
@@ -2096,7 +2031,7 @@ impl App {
                 self.keyboard_focus(),
                 mode,
                 pressed.clone(),
-                self.input_at(),
+                self.input_box.position(),
             );
             let sent = self.lua_event_handle.run_keybind_callback(ticket);
             hold = sent.then_some(pending);
@@ -2133,7 +2068,7 @@ impl App {
         // before the focus is read.
         let _ = self.float_mgr.drain_commands();
         let focus = self.keyboard_focus();
-        let input = self.input_at();
+        let input = self.input_box.position();
         let mode = self.sync_input_mode();
         let Some(pressed) = self.typeahead.take_fallback(ticket, focus, mode, &input) else {
             tracing::debug!(
@@ -2152,21 +2087,13 @@ impl App {
                 vec![]
             }
         };
-        self.typeahead.fell_back(ticket, &input, self.input_at());
+        self.typeahead
+            .fell_back(ticket, &input, self.input_box.position());
         actions
     }
 
-    fn input_at(&self) -> InputAt {
-        let buffer = &self.input_box.buffer;
-        InputAt {
-            version: buffer.version(),
-            cursor: buffer.cursor_byte(),
-            anchor: buffer.anchor(),
-        }
-    }
-
     fn release_typeahead(&mut self) -> Vec<Action> {
-        let input = self.input_at();
+        let input = self.input_box.position();
         if self.typeahead.release(&input, self.keyboard_focus()) {
             self.flash(HELD_KEYS_DROPPED.to_owned());
         }
@@ -2193,15 +2120,23 @@ impl App {
     /// usually still at work on that tab after switching to it. Keys no
     /// handler holds any more replay there, see [`Self::replay_typeahead`].
     pub(crate) fn hand_typeahead_to(&mut self, to: &mut App) {
+        self.permission_prompt.hide_external();
         // A modal or a prompt already open on that tab is not where these
         // keys were typed, so it must not take them.
         let focus = KeyboardFocus {
             prompts: None,
             ..to.keyboard_focus()
         };
-        let input = to.input_at();
+        let input = to.input_box.position();
         to.typeahead
             .adopt(mem::take(&mut self.typeahead), focus, input);
+    }
+
+    pub(crate) fn abandon_typeahead(&mut self) {
+        self.permission_prompt.hide_external();
+        if self.typeahead.abandon() {
+            self.flash(HELD_KEYS_ABANDONED.to_owned());
+        }
     }
 
     fn tick_typeahead(&mut self) -> Dirty {
@@ -2228,6 +2163,11 @@ impl App {
     /// {mode} is the one the key was pressed in. A fallback must not type in
     /// insert mode a key a plugin matched in normal mode.
     fn handle_chat_key(&mut self, key: KeyEvent, sight: Sight, mode: InputMode) -> Vec<Action> {
+        if self.is_cli()
+            && let Some(actions) = self.cli_chat_key(key)
+        {
+            return actions;
+        }
         if !self.chat_accepts_input() {
             return match key.code {
                 KeyCode::Tab if !self.is_bash_input() => self.toggle_mode(),
@@ -2260,8 +2200,8 @@ impl App {
             return self.run_builtin(BuiltinAction::ModelPicker);
         }
         if key::UNDO.matches(key) {
-            if mode == InputMode::Insert && self.input_box.undo() {
-                self.input_changed(InputWriter::Anyone);
+            if mode == InputMode::Insert {
+                self.input_box.undo();
             }
             return vec![];
         }
@@ -2276,8 +2216,8 @@ impl App {
                 return self.run_builtin(BuiltinAction::FilePicker);
             } else if key::PASTE.matches(key) && self.paste_rx.is_empty() {
                 self.start_clipboard_paste();
-            } else if let InputAction::Changed = self.input_box.handle_key(key, mode) {
-                self.input_changed(InputWriter::Anyone);
+            } else {
+                self.input_box.handle_key(key, mode);
             }
             return vec![];
         }
@@ -2294,10 +2234,6 @@ impl App {
                     self.flash(refusal);
                     vec![]
                 }),
-            InputAction::Changed => {
-                self.input_changed(InputWriter::Anyone);
-                vec![]
-            }
             InputAction::Passthrough(key) => {
                 if key.code != KeyCode::Esc {
                     self.last_esc = None;
@@ -2316,11 +2252,15 @@ impl App {
                     _ => vec![],
                 }
             }
-            InputAction::ContinueLine | InputAction::None => vec![],
+            InputAction::Changed | InputAction::ContinueLine | InputAction::None => vec![],
         }
     }
 
     fn handle_esc(&mut self, working: bool) -> Vec<Action> {
+        if self.is_cli() {
+            self.cancel_cli();
+            return vec![];
+        }
         let in_subagent = !self.is_main_chat();
         let armed = self
             .last_esc
@@ -2354,6 +2294,22 @@ impl App {
         vec![]
     }
 
+    pub(crate) fn can_close_native(&self) -> bool {
+        !self.is_working()
+            && !self.awaiting_input()
+            && !self.restoring.load(Ordering::Relaxed)
+            && !self.shell.has_pending()
+            && self.input_box.is_empty()
+            && self
+                .chats
+                .iter()
+                .all(|chat| chat.draft.text.is_empty() && chat.draft.images.is_empty())
+            && self.recoverable_queue.is_empty()
+            && self.pending_actions.is_empty()
+            && self.picking.is_none()
+            && self.exit_request == ExitRequest::None
+    }
+
     /// True while something goes on without the user. Once it turns false
     /// Maki waits on them, and that is when a finished turn notifies. It never
     /// blocks input: the bar spins and the session reads "working", but a new
@@ -2364,6 +2320,7 @@ impl App {
     /// [`Self::start_woken_run`] is about to claim counts for the same reason.
     pub(crate) fn is_working(&self) -> bool {
         self.runs_turn()
+            || self.cli_working()
             || self.running_background_tasks().next().is_some()
             || self.live_mailbox().is_some_and(|mailbox| {
                 let backlog = mailbox.backlog();
@@ -2422,12 +2379,7 @@ impl App {
     /// Esc does.
     fn quit(&mut self) -> Vec<Action> {
         let running = self.background_everywhere();
-        let armed = self
-            .last_quit
-            .take()
-            .is_some_and(|t| t.elapsed() < self.status_bar.flash_duration);
-        if !armed && self.warn_if_running(running, QUIT_ONE_RUNNING, QUIT_MANY_RUNNING_SUFFIX) {
-            self.last_quit = Some(Instant::now());
+        if !confirm_quit(running, &mut self.last_quit, &mut self.status_bar) {
             return vec![];
         }
         self.quit_with(ExitRequest::Success)
@@ -2480,10 +2432,14 @@ impl App {
     /// An exit the user asks for goes now, never held by
     /// [`Self::awaits_background`].
     fn quit_with(&mut self, req: ExitRequest) -> Vec<Action> {
+        self.request_exit(req);
+        vec![Action::ManualExit]
+    }
+
+    fn request_exit(&mut self, req: ExitRequest) {
         self.save_input_history();
         self.exit_request = req;
         self.exit_on_done = None;
-        vec![Action::ManualExit]
     }
 
     /// `--exit-on-done` holds a successful exit while work a run moved to the
@@ -2552,6 +2508,10 @@ impl App {
     }
 
     fn handle_cancel(&mut self) -> Vec<Action> {
+        if self.is_cli() {
+            self.cancel_cli();
+            return vec![];
+        }
         let cancelled_run = self.run_id;
         self.run_id += 1;
         self.retry_info = None;
@@ -2646,6 +2606,9 @@ impl App {
     /// on it, and a plan form only waits once its turn is over, while the
     /// package review takes the keys as soon as it opens.
     pub(crate) fn attention(&self) -> Option<Attention> {
+        if self.cli_needs_approval() {
+            return Some(Attention::Permission { tool: None });
+        }
         if let Some(tool) = self.permission_prompt.tool() {
             let tool = (!matches!(tool, maki_config::ToolKey::Wildcard))
                 .then(|| normalize_preview(&tool.to_string()))
@@ -2722,7 +2685,7 @@ impl App {
     /// one replacing another of its kind, leaves the same ones up, and only
     /// the count tells the held keys it is not the prompt they were typed at,
     /// see [`Prompts`].
-    fn open_prompt(&mut self, open: impl FnOnce(&mut Self)) {
+    pub(crate) fn open_prompt(&mut self, open: impl FnOnce(&mut Self)) {
         open(self);
         self.prompts_opened += 1;
     }
@@ -2836,6 +2799,9 @@ impl App {
     /// under a modal get none of its keys, so they get none of its pastes
     /// either.
     fn route_text_paste(&mut self, text: &str, turn: &Turn) {
+        if self.cli_review_open() && !self.any_overlay_open() {
+            return;
+        }
         let text = &normalize_line_endings(text);
         match self.keyboard_owner() {
             KeyboardOwner::Alert

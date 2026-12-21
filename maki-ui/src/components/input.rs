@@ -3,6 +3,8 @@ mod layout;
 
 use std::borrow::Cow;
 use std::cell::{RefCell, RefMut};
+use std::mem;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use self::decor::{LangCache, LineDecor};
@@ -11,9 +13,14 @@ use crate::text_buffer::{EditResult, Mark, Marks, Prompt, TextBuffer, Writers, i
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use maki_lua::{InputMarks, InputMode, TextEdit};
+use maki_lua::agent_autocmd::HostEvent;
+use maki_lua::{
+    BuiltinAction, EventHandle, InputDecorate, InputEdit, InputMarks, InputMode, InputSnapshot,
+    InputSubmit, TextEdit, UiReply,
+};
+use maki_storage::id::MakiId;
 use maki_storage::input_history::InputHistory;
-use std::mem;
+use serde_json::json;
 
 use maki_providers::ImageSource;
 use ratatui::Frame;
@@ -32,6 +39,12 @@ const PREFIX_WIDTH: u16 = 2;
 /// The box's top and bottom border. A box shorter than this plus one row
 /// shows the user none of what it holds.
 pub(crate) const BORDER_ROWS: u16 = 2;
+pub(crate) const INPUT_NOT_LIVE_ERR: &str =
+    "the chat input is not on screen, so it cannot be edited";
+pub(crate) const STALE_VERSION_ERR: &str = "input changed since version";
+pub(crate) const SUBMIT_NOT_LIVE_ERR: &str =
+    "Enter would not reach the chat input right now, so it cannot be sent";
+pub(crate) const UNKNOWN_WRITER: &str = "a plugin";
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
     "research how something works",
     "fix a bug",
@@ -114,6 +127,8 @@ impl Draft {
 
 pub struct InputBox {
     pub(crate) buffer: TextBuffer,
+    writer: InputWriter,
+    announced: InputAt,
     history: InputHistory,
     history_index: Option<usize>,
     /// What a history recall covers, marks and all, put back
@@ -132,7 +147,183 @@ pub struct InputBox {
     langs: LangCache,
 }
 
+/// A plugin may ignore its own InputChanged events. Attribute a frame only
+/// when one plugin's edits cover every version since the previous frame.
+#[derive(Default)]
+enum InputWriter {
+    #[default]
+    Untouched,
+    Plugin {
+        name: Arc<str>,
+        before: u64,
+        after: u64,
+    },
+    Mixed,
+}
+
+/// The chat input at one moment: the version of its text, and where the
+/// cursor and the selection were.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InputAt {
+    pub version: u64,
+    pub cursor: usize,
+    pub anchor: Option<usize>,
+}
+
 impl InputBox {
+    pub(crate) fn can_display(area: Rect) -> bool {
+        area.height > BORDER_ROWS && area.width > PREFIX_WIDTH
+    }
+
+    fn check_session(id: MakiId, session_id: &str) -> Result<(), String> {
+        if session_id != id.to_string() {
+            return Err(format!(
+                "input of session {session_id} is not focused (session {id} is)"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_version(&self, version: u64) -> Result<(), String> {
+        let current = self.buffer.version();
+        if version != current {
+            return Err(format!(
+                "{STALE_VERSION_ERR} {version} (it is now {current})"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_submit(
+        &self,
+        id: MakiId,
+        req: &InputSubmit,
+        live: bool,
+    ) -> Result<(), String> {
+        Self::check_session(id, &req.session_id)?;
+        if !live {
+            return Err(SUBMIT_NOT_LIVE_ERR.into());
+        }
+        self.check_version(req.version)
+    }
+
+    pub(crate) fn decorate_for(&mut self, id: MakiId, req: InputDecorate) -> UiReply {
+        Self::check_session(id, &req.session_id)?;
+        let InputMarks { ns, marks } = req.marks;
+        self.set_marks(req.version, &req.plugin, &ns, marks)?;
+        Ok(json!({ "version": self.buffer.version() }))
+    }
+
+    pub(crate) fn edit_for(&mut self, id: MakiId, edit: InputEdit, live: bool) -> UiReply {
+        Self::check_session(id, &edit.session_id)?;
+        if !live {
+            return Err(INPUT_NOT_LIVE_ERR.into());
+        }
+        if edit.strict {
+            self.check_version(edit.version)?;
+        }
+        let name = edit
+            .caller
+            .owner()
+            .map_or_else(|| Arc::from(UNKNOWN_WRITER), Arc::clone);
+        let before = self.buffer.version();
+        let marks = edit.marks.map(|marks| (&*name, marks));
+        let cursor = self.apply_edits(edit.version, edit.edits, edit.cursor, edit.anchor, marks)?;
+        self.buffer.written_by(&edit.caller, before);
+        let after = self.buffer.version();
+        self.writer = match mem::take(&mut self.writer) {
+            InputWriter::Untouched => InputWriter::Plugin {
+                name,
+                before,
+                after,
+            },
+            InputWriter::Plugin {
+                name: previous,
+                before: first,
+                after: last,
+            } if previous == name && last == before => InputWriter::Plugin {
+                name,
+                before: first,
+                after,
+            },
+            _ => InputWriter::Mixed,
+        };
+        Ok(json!({ "version": after, "cursor": cursor }))
+    }
+
+    pub(crate) fn position(&self) -> InputAt {
+        InputAt {
+            version: self.buffer.version(),
+            cursor: self.buffer.cursor_byte(),
+            anchor: self.buffer.anchor(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self, id: MakiId) -> InputSnapshot {
+        let now = self.position();
+        InputSnapshot {
+            session_id: id.to_string(),
+            text: self.buffer.value().to_owned(),
+            cursor: now.cursor,
+            anchor: now.anchor,
+            version: now.version,
+        }
+    }
+
+    pub(crate) fn forget_source(&mut self) {
+        self.writer = InputWriter::Untouched;
+    }
+
+    pub(crate) fn announce(
+        &mut self,
+        handle: &EventHandle,
+        session: MakiId,
+        switched: bool,
+    ) -> bool {
+        let now = self.position();
+        let writer = mem::take(&mut self.writer);
+        if !switched && now == self.announced {
+            return false;
+        }
+        let source = match &writer {
+            InputWriter::Plugin {
+                name,
+                before,
+                after,
+            } if !switched && *before == self.announced.version && *after == now.version => {
+                Some(name.as_ref())
+            }
+            _ => None,
+        };
+        handle.fire(
+            Some(&session),
+            HostEvent::InputChanged {
+                text: self.buffer.value(),
+                cursor: now.cursor,
+                anchor: now.anchor,
+                version: now.version,
+                source,
+                cursor_only: !switched && now.version == self.announced.version,
+            },
+        );
+        self.announced = now;
+        true
+    }
+
+    pub(crate) fn edit_action(&mut self, action: BuiltinAction) -> bool {
+        match action {
+            BuiltinAction::Undo => self.undo(),
+            BuiltinAction::Redo => self.redo(),
+            BuiltinAction::HistoryPrev => self.history_up(),
+            BuiltinAction::HistoryNext => self.history_down(),
+            BuiltinAction::Newline => {
+                self.newline();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// In normal mode a key never types or deletes. It still moves the
     /// cursor, walks the history and sends, and `Enter` always sends, since a
     /// `\` before the cursor only means a new line while typing.
@@ -250,6 +441,8 @@ impl InputBox {
         let max_input_lines = max_input_lines.clamp(1, u16::MAX as u32 - 2) as u16;
         Self {
             buffer: TextBuffer::new(String::new()),
+            writer: InputWriter::default(),
+            announced: InputAt::default(),
             history,
             history_index: None,
             draft: Prompt::default(),
@@ -468,6 +661,11 @@ impl InputBox {
         let moved = self.buffer.clear_plugin_marks(plugin);
         self.layout.get_mut().relayout(&self.buffer, &moved);
         self.draft.marks.clear_plugin(plugin);
+    }
+
+    pub(crate) fn revoke_writer(&mut self, plugin: &str) {
+        self.buffer.revoke_writer(plugin);
+        self.draft.writers.revoke(plugin);
     }
 
     /// Takes in what the worker finished for this input, and recounts the

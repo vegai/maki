@@ -61,8 +61,7 @@ impl ThemePicker {
                 ThemePickerAction::Closed
             }
             PickerAction::Close => {
-                self.restore_original();
-                self.original_theme_name = None;
+                self.cancel();
                 ThemePickerAction::Closed
             }
             PickerAction::Toggle(..) => ThemePickerAction::Consumed,
@@ -86,9 +85,9 @@ impl ThemePicker {
         }
     }
 
-    fn restore_original(&self) {
-        if let Some(ref name) = self.original_theme_name
-            && let Ok(t) = theme::load_by_name(name)
+    pub(crate) fn cancel(&mut self) {
+        if let Some(name) = self.original_theme_name.take()
+            && let Ok(t) = theme::load_by_name(&name)
         {
             theme::set(t);
         }

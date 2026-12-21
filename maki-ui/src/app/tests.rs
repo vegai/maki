@@ -1,4 +1,3 @@
-use super::mouse::FLASH_COPIED;
 use super::session::{FORK_EMPTY_MSG, FORK_TITLE_PREFIX};
 use super::view::NO_INPUT_TAB_HINT;
 use super::*;
@@ -6,6 +5,7 @@ use crate::AppSession;
 use crate::agent::shared_queue;
 use crate::app::tasks::{TaskParent, TaskStatus};
 use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT, INBOX_DROPPED_SUFFIX, LOST_TEXT};
+use crate::clipboard::FLASH_COPIED;
 use crate::components::btw_modal::BtwEvent;
 use crate::components::command::{PROMPT_NEEDS, ParsedCommand, USER_ONLY_SUFFIX};
 use crate::components::file_picker::UNREADABLE_DIR_MSG;
@@ -46,7 +46,7 @@ use maki_agent::{
 };
 use maki_config::project::{self, TrustMode, TrustQuestion, TrustState};
 use maki_config::{
-    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey, UiConfig,
+    Effect, PermissionRule, PermissionsConfig, PluginsConfig, ThinkingDisplay, ToolKey,
 };
 use maki_lua::test_support::wait_next;
 use maki_lua::test_support::{
@@ -54,11 +54,11 @@ use maki_lua::test_support::{
     probed_event_handle, runtime, set_mode,
 };
 use maki_lua::{
-    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry, HintReader,
-    InputRequest, InputRulesReader, InputSubmit, KeybindTicket, KeymapReader, LuaCommandInfo,
-    LuaCommandReader, Missing, PASTE, PackCommand, PackPlan, PackPreparation, PackReport,
-    Permission, PlanActionOutcome, PluginHost, PluginPermissions, SegmentEntry, SessionEndReason,
-    Split, TextEdit, UiAction, WinCommand, WinEvent,
+    Border, BuiltinAction, ChatItem, ChatItemStatus, Dimension, FloatConfig, HintEntry,
+    InputRequest, InputSubmit, KeybindTicket, LuaCommandInfo, LuaCommandReader, Missing, PASTE,
+    PackCommand, PackPlan, PackPreparation, PackReport, Permission, PlanActionOutcome, PluginHost,
+    PluginPermissions, SegmentEntry, SessionEndReason, Split, TextEdit, UiAction, WinCommand,
+    WinEvent,
 };
 use maki_providers::provider::ProviderStatus;
 use maki_providers::{
@@ -231,23 +231,13 @@ fn build_app_with_session(
     // startup model catches one that will not resolve.
     let model = Model::from_spec(&tab.session.model).unwrap_or_else(|_| test_model());
     App::new(
-        &model,
-        tab,
-        dir,
+        SessionState::from_session(tab, &model, &dir),
         Arc::new(ArcSwapOption::empty()),
         Arc::default(),
         McpSnapshotReader::empty(),
         McpConfigErrors::new(PathBuf::new()),
-        lua_commands,
-        KeymapReader::empty(),
-        HintReader::empty(),
-        InputRulesReader::empty(),
-        writer,
-        UiConfig::default(),
-        100,
+        &AppServices::disconnected(dir, writer, lua_commands),
         permissions,
-        Arc::from([]),
-        maki_lua::EventHandle::disconnected_for_test(),
     )
 }
 
@@ -260,6 +250,26 @@ fn test_writer(dir: StateDir) -> StorageWriter {
 /// thread does holds this for its whole body.
 pub(crate) fn enter_runtime() -> EnterGuard<'static> {
     maki_lua::test_support::runtime().enter()
+}
+
+pub(crate) struct WorkingDir(PathBuf);
+
+impl WorkingDir {
+    pub(crate) fn current() -> Self {
+        Self(env::current_dir().unwrap())
+    }
+
+    pub(crate) fn enter(path: &Path) -> Self {
+        let original = Self::current();
+        env::set_current_dir(path).unwrap();
+        original
+    }
+}
+
+impl Drop for WorkingDir {
+    fn drop(&mut self) {
+        env::set_current_dir(&self.0).unwrap();
+    }
 }
 
 pub(crate) fn test_app() -> App {
@@ -1068,7 +1078,7 @@ fn palette_open(app: &mut App) -> bool {
     app.command_palette.is_active(&app.input_box.buffer)
 }
 
-fn type_and_submit(app: &mut App, text: &str) -> Vec<Action> {
+pub(crate) fn type_and_submit(app: &mut App, text: &str) -> Vec<Action> {
     for c in text.chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
     }
@@ -1247,7 +1257,7 @@ fn blank_session_carries_the_settings_that_outlive_a_turn() {
         }
     );
     assert!(session.messages().is_empty());
-    assert_eq!(session.model, app.state.model.spec());
+    assert_eq!(session.model, app.state.native_model().unwrap().spec());
     assert_eq!(session.cwd, app.state.session.cwd);
 }
 
@@ -1269,7 +1279,7 @@ fn a_plugin_made_session_starts_from_the_focused_tab(messages: Vec<Message>, yol
     let session = app.session_from(transcript).unwrap().session;
 
     assert_eq!(session.cwd, app.state.session.cwd);
-    assert_eq!(session.model, app.state.model.spec());
+    assert_eq!(session.model, app.state.native_model().unwrap().spec());
     assert!(session.meta.fast);
     assert!(session.meta.workflow);
     assert_eq!(session.meta.yolo, yolo);
@@ -1867,7 +1877,7 @@ fn a_pick_answered_after_another_session_loaded_submits_nothing() {
     loaded.meta.mode = Some(StoredMode::Plan);
     loaded.meta.plan_path = Some(other_draft.display().to_string());
     loaded.meta.plan_written = true;
-    let model = app.state.model.clone();
+    let model = app.state.native_model().unwrap().clone();
     app.apply_loaded_session(OpenSession::claimed(loaded, &app.storage), &model);
     assert!(
         app.plan_answers.form.is_none(),
@@ -3387,6 +3397,8 @@ fn session_segment_shows_only_in_its_tab(own: bool) {
 
 const RENDERED_WIDTH: u16 = 80;
 const RENDERED_HEIGHT: u16 = 24;
+const WORKER_CHECK: &str = "/usr/bin/cargo test --frozen --lib --jobs=1";
+const WORKER_TOOL: &str = "acp";
 const CHIP_PLUGIN_NAME: &str = "chips";
 const CHIP_PLUGIN: &str = r#"
 maki.ui.input_rules({
@@ -3523,6 +3535,28 @@ fn rendered_buffer(app: &mut App) -> Buffer {
 
 fn rendered(app: &mut App) -> String {
     buffer_text(&rendered_buffer(app))
+}
+
+#[test_case(open_help ; "help")]
+#[test_case(open_search ; "search")]
+fn worker_check_cannot_be_covered_while_it_owns_the_keys(open: fn(&mut App)) {
+    let mut app = test_app();
+    open(&mut app);
+    let (reply, _rx) = oneshot::channel();
+    app.permission_prompt.push_external(
+        SUB_TOOL_ID.into(),
+        ToolKey::native(WORKER_TOOL),
+        None,
+        "check",
+        &format!(
+            "{WORKER_CHECK} in /project (offline, read-only snapshot {:064x})",
+            1
+        ),
+        reply,
+    );
+    assert_eq!(app.keyboard_owner(), KeyboardOwner::Permission);
+    let screen = rendered(&mut app);
+    assert!(screen.contains(WORKER_CHECK), "{screen}");
 }
 
 /// The event loop shows the terminal cursor on whatever `view` reports, and
@@ -4096,7 +4130,7 @@ fn a_focused_queue_takes_the_caret_from_the_input_box() {
 
     assert_eq!(draw_to_buffer(&mut app).0, None, "{IME_KEYS_OWNER}");
 
-    app.queue.unfocus();
+    app.queue.handle_key(KeyCode::Esc.into());
     assert!(draw_to_buffer(&mut app).0.is_some(), "{CARET_EXPECTED}");
 }
 
@@ -4826,7 +4860,8 @@ fn resolve_or_create_chat_sets_model_id_and_annotation(
     expected: Option<&str>,
 ) {
     let mut app = test_app();
-    let model = subagent_spec.map_or_else(|| app.state.model.spec(), str::to_owned);
+    let model =
+        subagent_spec.map_or_else(|| app.state.native_model().unwrap().spec(), str::to_owned);
     app.status = Status::Streaming;
     app.run_id = 1;
     app.update(agent_msg(tool_start(TASK_ID, "task")));
@@ -4881,21 +4916,22 @@ fn submit_exit_quits() {
 fn a_tab_stays_blank_until_the_user_touches_it() {
     let mut app = test_app();
     app.checkpoint();
-    assert!(app.is_blank());
+    assert!(app.is_blank_in(Mode::Build));
 
     app.update(Msg::Key(key(KeyCode::Char('x'))));
     app.checkpoint();
-    assert!(!app.is_blank());
+    assert!(!app.is_blank_in(Mode::Build));
 
     app.update(Msg::Key(key(KeyCode::Backspace)));
     app.checkpoint();
     assert!(app.state.session.meta.input_draft.is_none());
-    assert!(app.is_blank());
+    assert!(app.is_blank_in(Mode::Build));
 
     app.update(Msg::Key(key(KeyCode::Tab)));
     app.checkpoint();
     assert_eq!(app.state.session.meta.mode, Some(StoredMode::Plan));
-    assert!(!app.is_blank());
+    assert!(!app.is_blank_in(Mode::Build));
+    assert!(app.is_blank_in(Mode::Plan));
 
     let mut queued = app_with_queued_message();
     queued.checkpoint();
@@ -4904,14 +4940,14 @@ fn a_tab_stays_blank_until_the_user_touches_it() {
     assert!(session.meta.input_draft.is_none());
     assert_eq!(session.meta.mode, Some(StoredMode::Build));
     assert_eq!(session.meta.queued_messages, vec!["queued".to_string()]);
-    assert!(!queued.is_blank());
+    assert!(!queued.is_blank_in(Mode::Build));
 
     let mut chatted = test_app();
     chatted
         .state
         .session_mut()
         .push_message(Message::user("hello".into()));
-    assert!(!chatted.is_blank());
+    assert!(!chatted.is_blank_in(Mode::Build));
 }
 
 #[test]
@@ -5194,7 +5230,7 @@ fn apply_loaded_session_defers_queued_messages_until_respawn() {
     session.meta.queued_messages = vec!["deferred".into()];
     session.push_message(Message::user("hello".into()));
 
-    let model = app.state.model.clone();
+    let model = app.state.native_model().unwrap().clone();
     app.apply_loaded_session(OpenSession::claimed(session, &app.storage), &model);
 
     assert!(app.queue.is_empty());
@@ -5267,7 +5303,7 @@ fn loading_a_session_applies_stored_yolo(seed: bool, stored: Option<bool>) -> (b
         tmp_tab(AppSession::new(TEST_MODEL_SPEC, TEST_CWD)),
         test_permissions(seed),
     );
-    let model = app.state.model.clone();
+    let model = app.state.native_model().unwrap().clone();
 
     app.apply_loaded_session(
         OpenSession::claimed(session_with_yolo(stored), &app.storage),
@@ -5335,20 +5371,29 @@ fn ctrl_r_refreshes_usage_while_modal_open() {
     assert!(app.usage_modal.is_open(), "modal should stay open");
 }
 
+pub(crate) fn submit_cd(app: &mut App, path: &str) {
+    for action in type_and_submit(app, &format!("/cd {path}")) {
+        if let Action::ChangeDirectory(target) = action {
+            app.change_directory(&target).unwrap();
+        }
+    }
+}
+
 #[test]
 fn cd_command_behavior() {
     let mut app = test_app();
-    app.execute_command(cmd("/cd /tmp"), 0);
+    let target = TempDir::new().unwrap();
+    let _cwd = WorkingDir::current();
+    let resolved = maki_storage::paths::canonicalize_clean(target.path());
+    assert_ne!(*app.permissions.cwd(), resolved);
+    submit_cd(&mut app, &resolved.to_string_lossy());
     let flash = app.status_bar.flash_text().unwrap();
-    assert!(flash.starts_with("cd /tmp"), "flash={flash:?}");
-    // Use `canonicalize_clean` (resolves symlinks like the OS does) rather
-    // than `absolute` which preserves symlinks. On macOS `/tmp` is a symlink
-    // to `/private/tmp`; production `cmd_cd` reads back `current_dir()` which
-    // returns the resolved form, so the test expectation must match.
-    let resolved = maki_storage::paths::canonicalize_clean(Path::new("/tmp"));
+    assert_eq!(flash, format!("cd {}", resolved.display()));
     assert_eq!(app.state.session.cwd, resolved.to_string_lossy());
+    assert_eq!(*app.permissions.cwd(), resolved);
+    assert_eq!(*app.permissions.fork().cwd(), resolved);
 
-    app.execute_command(cmd("/cd /nonexistent_path_12345"), 0);
+    submit_cd(&mut app, "/nonexistent_path_12345");
     let flash = app.status_bar.flash_text().unwrap();
     assert!(flash.starts_with("cd: "), "error flash={flash:?}");
 }
@@ -5358,9 +5403,10 @@ fn cd_command_behavior() {
 #[test]
 fn cd_fires_cwd_changed_with_the_new_directory() {
     let mut app = test_app();
+    let _cwd = WorkingDir::current();
     let probe = probe_events(&mut app);
 
-    app.execute_command(cmd("/cd /tmp"), 0);
+    submit_cd(&mut app, "/tmp");
 
     let (event, data) = probe.try_recv_autocmd().expect("SessionCwdChanged fired");
     assert_eq!(event, "SessionCwdChanged");
@@ -5377,7 +5423,7 @@ fn failed_cd_fires_no_cwd_changed() {
     let mut app = test_app();
     let probe = probe_events(&mut app);
 
-    app.execute_command(cmd("/cd /nonexistent_path_12345"), 0);
+    submit_cd(&mut app, "/nonexistent_path_12345");
 
     assert!(
         probe.try_recv_autocmd().is_none(),
@@ -5388,6 +5434,7 @@ fn failed_cd_fires_no_cwd_changed() {
 #[test]
 fn cd_swaps_input_history_to_the_new_dir() {
     let (tmp, dir, _writer, mut app) = tempdir_app();
+    let _cwd = WorkingDir::current();
     let target = tmp.path().join(CD_TARGET_DIR);
     fs::create_dir(&target).unwrap();
     let target = maki_storage::paths::canonicalize_clean(&target);
@@ -5395,9 +5442,17 @@ fn cd_swaps_input_history_to_the_new_dir() {
     seeded.push(CD_TARGET_PROMPT.into());
     seeded.save().unwrap();
 
-    app.execute_command(cmd(&format!("/cd {}", target.display())), 0);
+    submit_cd(&mut app, &target.to_string_lossy());
 
     assert_eq!(app.input_box.history().get(0), Some(CD_TARGET_PROMPT));
+}
+
+#[test]
+fn selecting_native_preserves_the_current_session() {
+    let mut app = test_app();
+    let id = app.state.session.id;
+    type_and_submit(&mut app, "/agent native");
+    assert_eq!(app.state.session.id, id);
 }
 
 #[test]
@@ -5736,7 +5791,7 @@ fn compaction_feedback_stays_out_of_history_and_updates_context(automatic: bool)
     if automatic {
         app.update(agent_msg(AgentEvent::AutoCompacting {
             context_size: MEASURED_CONTEXT,
-            context_window: app.state.model.context_window,
+            context_window: app.state.native_model().unwrap().context_window,
         }));
     }
     app.update(agent_msg(AgentEvent::CompactionStarted));
@@ -8108,21 +8163,12 @@ fn saved_rule_leaves_nothing_behind(
     let mut app = test_app();
     app.permissions.load_session_rules(vec![from_answer]);
 
-    app.handle_permissions_action(PermissionsPickerAction::Delete(PermissionEntry::new(
-        from_file.clone(),
-        RuleLayer::Global,
-    )));
-
-    assert_eq!(
-        app.saved_rule_removals,
-        vec![from_file],
-        "the event loop never hears that the rule was removed"
-    );
-
-    assert!(
-        app.permissions.session_rules_snapshot().is_empty(),
-        "the reload would have brought the session copy back"
-    );
+    let rule = app
+        .remove_saved_permission(PermissionEntry::new(from_file.clone(), RuleLayer::Global))
+        .unwrap();
+    assert_eq!(rule, from_file);
+    assert!(app.permissions.remove_session_rule(&rule));
+    assert!(app.permissions.session_rules_snapshot().is_empty());
     assert!(
         !std::fs::read_to_string(config.join(PERMISSIONS_TOML))
             .unwrap()
@@ -10148,7 +10194,8 @@ fn a_pending_permission_prompt_answers_before_the_package_review() {
 }
 
 fn set_opus_model(app: &mut App) {
-    app.state.model = Model::from_spec(OPUS_SPEC).unwrap();
+    app.state
+        .update_model(&Model::from_spec(OPUS_SPEC).unwrap());
 }
 
 #[test]
@@ -10214,7 +10261,7 @@ fn subagent_history_finishes_workflow_chat() {
 #[test_case("openai/gpt-5.5" ; "non_anthropic")]
 fn fast_flashes_error_on_ineligible_model(spec: &str) {
     let mut app = test_app();
-    app.state.model = Model::from_spec(spec).unwrap();
+    *app.state.model_mut() = Model::from_spec(spec).unwrap();
 
     app.execute_command(cmd("/fast"), 0);
     assert!(!app.state.fast);
@@ -10224,7 +10271,7 @@ fn fast_flashes_error_on_ineligible_model(spec: &str) {
 #[test]
 fn model_state_reports_the_model_and_what_it_supports() {
     let mut app = test_app();
-    app.state.model = Model::from_spec(PLAIN_MODEL_SPEC).unwrap();
+    *app.state.model_mut() = Model::from_spec(PLAIN_MODEL_SPEC).unwrap();
     assert_eq!(
         model_state_scalars(&app),
         serde_json::json!({
@@ -10292,7 +10339,7 @@ fn model_state_carries_the_thinking_ladder() {
         "an effort row carries what it costs: {ladder}"
     );
 
-    app.state.model = Model::from_spec(PLAIN_MODEL_SPEC).unwrap();
+    *app.state.model_mut() = Model::from_spec(PLAIN_MODEL_SPEC).unwrap();
     assert_eq!(app.model_state()[THINKING_OPTIONS], serde_json::json!([]));
 }
 
@@ -10301,7 +10348,7 @@ fn model_state_carries_the_thinking_ladder() {
 #[test]
 fn set_thinking_clamps_to_what_the_model_will_run() {
     let mut app = test_app();
-    app.state.model.thinking_override = Some(ThinkingSupport::Required);
+    app.state.model_mut().thinking_override = Some(ThinkingSupport::Required);
 
     let lifted = ThinkingConfig::Effort(Effort::Minimal);
     assert_eq!(app.set_thinking("off").unwrap(), lifted);
@@ -10375,13 +10422,13 @@ fn restored_and_switched_thinking_selects_a_declared_picker_row(
 fn explicit_thinking_choice_replaces_pending_level(input: &str, expected: ThinkingConfig) {
     let (_tmp, dir, writer, mut app) = tempdir_app();
     app.set_thinking("high").unwrap();
-    let mut model = app.state.model.clone();
+    let mut model = app.state.native_model().unwrap().clone();
     model.thinking_override = Some(ThinkingSupport::No);
     app.state.update_model(&model);
     assert_eq!(app.state.thinking, ThinkingConfig::Off);
 
     model.thinking_override = Some(ThinkingSupport::Yes);
-    app.state.model = model.clone();
+    *app.state.model_mut() = model.clone();
     assert_eq!(app.set_thinking(input).unwrap(), expected);
     app.state.update_model(&model);
     app.checkpoint();
@@ -10425,7 +10472,7 @@ fn checkpoint_preserves_thinking_until_discovery_finishes(stored: StoredThinking
 fn model_change_fires_once_per_real_swap() {
     let (_tmp, _storage, _writer, mut app) = tempdir_app();
     let probe = probe_events(&mut app);
-    let before = app.state.model.spec();
+    let before = app.state.native_model().unwrap().spec();
 
     app.emit_model_change();
     assert_eq!(probe.try_recv_autocmd(), None);
@@ -10834,8 +10881,8 @@ fn model_state_thinking_round_trips_into_set_thinking(thinking: ThinkingConfig, 
 #[test]
 fn model_state_shows_the_level_a_hidden_adaptive_is_sent_as() {
     let mut app = test_app();
-    app.state.model.provider = Arc::from(FIXED_ADAPTIVE_PROVIDER);
-    app.state.model.thinking_override = Some(ThinkingSupport::Yes);
+    app.state.model_mut().provider = Arc::from(FIXED_ADAPTIVE_PROVIDER);
+    app.state.model_mut().thinking_override = Some(ThinkingSupport::Yes);
     app.state.thinking = ThinkingConfig::Adaptive;
 
     let state = app.model_state();
@@ -10855,7 +10902,7 @@ fn set_thinking_toggles_on_blank_input() {
 #[test]
 fn set_thinking_toggles_back_on_where_off_rises_to_minimal() {
     let mut app = test_app();
-    app.state.model.id = "claude-opus-5".into();
+    app.state.model_mut().id = "claude-opus-5".into();
 
     assert_eq!(app.set_thinking("").unwrap(), ThinkingConfig::Adaptive);
     assert_eq!(
@@ -10872,7 +10919,7 @@ fn set_thinking_keeps_state_on_rejected_input(supported: bool, input: &str, expe
     let mut app = test_app();
     app.set_thinking("high").unwrap();
     if !supported {
-        app.state.model.thinking_override = Some(ThinkingSupport::No);
+        app.state.model_mut().thinking_override = Some(ThinkingSupport::No);
     }
 
     assert_eq!(app.set_thinking(input).unwrap_err(), expected);
@@ -10888,7 +10935,7 @@ fn fast_turns_off_on_a_model_that_lost_fast_support() {
     app.execute_command(cmd("/fast"), 0);
     assert!(app.state.fast);
 
-    app.state.model = Model::from_spec(SONNET_SPEC).unwrap();
+    *app.state.model_mut() = Model::from_spec(SONNET_SPEC).unwrap();
     app.execute_command(cmd("/fast"), 0);
     assert!(!app.state.fast);
     assert_eq!(app.status_bar.flash_text(), Some(FAST_OFF_MSG));
@@ -12071,7 +12118,11 @@ fn load_session_persists_the_new_session_and_leaks_no_history_into_it() {
     let resolved = Model::from_spec(OPUS_SPEC).unwrap();
     load_session(&mut app, stored.id, &resolved);
     assert_eq!(app.state.session.id, stored.id);
-    assert_eq!(app.state.model.spec(), OPUS_SPEC, "{LOADED_MODEL_IGNORED}");
+    assert_eq!(
+        app.state.native_model().unwrap().spec(),
+        OPUS_SPEC,
+        "{LOADED_MODEL_IGNORED}"
+    );
     assert_eq!(app.state.session.model, OPUS_SPEC, "{LOADED_MODEL_IGNORED}");
     // Walk the loaded session up to the revision already sent for the live one,
     // so the checkpoint below lands on the exact collision.

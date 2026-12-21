@@ -1,10 +1,12 @@
 use crate::components::Overlay;
-use crate::components::input::BORDER_ROWS;
+use crate::components::help_modal::HelpScope;
+use crate::components::input::InputBox;
 use crate::components::queue_panel;
 use crate::components::scrollbar::Thumbs;
 use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, carve};
 use crate::components::status_bar::{StatusBarContext, UsageStats};
 use crate::components::usage_modal::UsageModalContext;
+use crate::input::terminal_idle;
 use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
 use crate::theme;
 use maki_lua::{CursorStyle, Split};
@@ -12,7 +14,7 @@ use maki_providers::RequestOptions;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 
 use super::{App, KeyboardOwner};
 
@@ -24,6 +26,8 @@ pub(super) const NO_INPUT_TAB_HINT: &str = " esc back · ctrl+x tasks ";
 
 struct ViewLayout {
     msg_area: Rect,
+    panel_hint: Option<Line<'static>>,
+    notice: Option<(Rect, Paragraph<'static>)>,
     bottom_area: Rect,
     status_area: Rect,
     queue_area: Rect,
@@ -88,9 +92,10 @@ impl App {
     /// the edit has to meet the prompt that is already open.
     pub(crate) fn input_live(&self, area: Rect) -> bool {
         self.chat_accepts_input()
+            && !self.cli_input_blocked()
             && !self.any_overlay_open()
             && !self.plan_form_active()
-            && self.compute_layout(area).input_area.height > BORDER_ROWS
+            && InputBox::can_display(self.compute_layout(area).input_area)
     }
 
     /// Returns the cell the terminal cursor belongs on, so an IME draws its
@@ -103,18 +108,40 @@ impl App {
     /// or a window on it would jump to the middle of the screen the moment it
     /// started reading keys.
     pub fn view(&mut self, frame: &mut Frame) -> Option<Position> {
+        self.permission_prompt.discard_expired();
         let layout = self.compute_layout(frame.area());
         let render_chat = self.active_chat;
         let owner = self.keyboard_owner();
 
         let ((overlay_rect, caret, prompt_caret, picker_caret), thumbs) = Thumbs::record(|| {
             self.render_background(frame);
-            self.render_messages(frame, &layout, render_chat);
+            let mut messages = Some(layout.msg_area);
+            if let Some((area, text)) = &layout.notice {
+                frame.render_widget(text, *area);
+            }
+            if self.is_cli() && self.is_main_chat() {
+                let ready = !self.any_overlay_open()
+                    && !self.float_mgr.is_open()
+                    && !self.queue_focused()
+                    && !self.command_palette.is_active(&self.input_box.buffer)
+                    && terminal_idle();
+                messages = self.render_cli(frame, layout.msg_area, ready);
+            }
+            if let Some(area) = messages {
+                self.render_messages(frame, area, render_chat);
+            }
             let (caret, prompt_caret) = self.render_bottom_panel(frame, &layout);
             self.render_splits(frame, &layout);
             let (overlay_rect, picker_caret) = self.render_picker_overlays(frame, &layout, owner);
             self.render_status_bar(frame, layout.status_area, render_chat);
             let overlay_rect = self.render_top_modals(frame, overlay_rect, caret);
+            // A worker check can own the keyboard while a picker covers the bottom panel.
+            if owner == KeyboardOwner::Permission
+                && let Some(check) = self.permission_prompt.external_request()
+            {
+                frame.render_widget(Clear, layout.bottom_area);
+                check.view(frame, layout.bottom_area, terminal_idle());
+            }
             (overlay_rect, caret, prompt_caret, picker_caret)
         });
         self.register_zones(&layout, overlay_rect);
@@ -206,8 +233,36 @@ impl App {
             .collect();
         let input_area = areas[areas.len() - 1];
 
+        let mut panel_hint = self
+            .plan_toggle_ready()
+            .then(|| self.plan_form.hint_line())
+            .flatten()
+            .or_else(|| self.lua_hint_line());
+        let mut msg_area = msg_area;
+        let mut notice = None;
+        if self.is_cli() && self.is_main_chat() {
+            let hint = self.cli_notice();
+            let style = theme::current().tool_dim;
+            let line = Line::styled(format!(" {hint} "), style);
+            if !bottom_takeover
+                && panel_hint.is_none()
+                && !hint.contains('\n')
+                && line.width() <= usize::from(input_area.width)
+            {
+                panel_hint = Some(line);
+            } else {
+                let text = Paragraph::new(hint).style(style).wrap(Wrap { trim: false });
+                let rows = text.line_count(msg_area.width).clamp(1, 4) as u16;
+                let [chat, area] = Layout::vertical([Constraint::Min(1), Constraint::Length(rows)])
+                    .areas(msg_area);
+                msg_area = chat;
+                notice = Some((area, text));
+            }
+        }
         ViewLayout {
             msg_area,
+            panel_hint,
+            notice,
             bottom_area,
             status_area,
             queue_area,
@@ -223,13 +278,13 @@ impl App {
         bg.render(frame.area(), frame.buffer_mut());
     }
 
-    fn render_messages(&mut self, frame: &mut Frame, layout: &ViewLayout, render_chat: usize) {
+    fn render_messages(&mut self, frame: &mut Frame, area: Rect, render_chat: usize) {
         let accent = self.effective_mode_color();
         self.chats[render_chat].set_accent(accent);
         let images_visible = !self.any_overlay_open();
         self.chats[render_chat].view(
             frame,
-            layout.msg_area,
+            area,
             self.selection_state.is_some(),
             images_visible,
             self.command_palette.lua_commands(),
@@ -286,17 +341,12 @@ impl App {
                 self.float_mgr.view_panel(frame, idx, rect);
             }
             let placeholder = self.input_placeholder();
-            let panel_hint = self
-                .plan_toggle_ready()
-                .then(|| self.plan_form.hint_line())
-                .flatten()
-                .or_else(|| self.lua_hint_line());
             let caret = self.input_box.view(
                 frame,
                 layout.input_area,
                 placeholder,
                 self.separator_style(),
-                panel_hint,
+                layout.panel_hint.clone(),
             );
             self.command_palette
                 .view(frame, layout.input_area, &self.input_box.buffer);
@@ -394,21 +444,34 @@ impl App {
         if r.width > 0 {
             overlay_rect = r;
         }
-        let r = self.help_modal.view(frame, full, &self.keymap_reader);
+        let scope = if self.is_cli() {
+            HelpScope::Cli {
+                can_switch: self.cli_can_switch(),
+            }
+        } else {
+            HelpScope::Native
+        };
+        let r = self
+            .help_modal
+            .view(frame, full, Some(&self.keymap_reader), scope);
         if r.width > 0 {
             overlay_rect = r;
         }
         if self.usage_modal.is_open() {
-            let ctx = UsageModalContext {
-                total: &self.state.token_usage,
-                total_cost: self.state.cost,
-                total_list_cost: self.state.subsidised_list_cost,
-                by_model: self.state.session.usage_by_spec(),
-                model: &self.state.model,
-                fast: self.state.fast,
-                clock_format: self.ui_config.clock_format,
+            let r = if let Some(model) = self.state.native_model() {
+                let ctx = UsageModalContext {
+                    total: &self.state.token_usage,
+                    total_cost: self.state.cost,
+                    total_list_cost: self.state.subsidised_list_cost,
+                    by_model: self.state.session.usage_by_spec(),
+                    model,
+                    fast: self.state.fast,
+                    clock_format: self.ui_config.clock_format,
+                };
+                self.usage_modal.view(frame, full, &ctx)
+            } else {
+                self.render_cli_usage(frame, full)
             };
-            let r = self.usage_modal.view(frame, full, &ctx);
             if r.width > 0 {
                 overlay_rect = r;
             }
@@ -429,8 +492,9 @@ impl App {
         let chat_name = (self.chats.len() > 1).then_some(chat.name.as_str());
         // Only the session's model is at hand here, and a subagent may run on
         // another, so a subagent's options are shown as stored.
+        let model = self.state.native_model();
         let opts = chat.opts.unwrap_or(RequestOptions {
-            thinking: self.state.thinking.shown(&self.state.model),
+            thinking: model.map_or(self.state.thinking, |m| self.state.thinking.shown(m)),
             fast: self.state.fast,
             ..Default::default()
         });
@@ -440,6 +504,7 @@ impl App {
             .as_ref()
             .filter(|_| chat.model_id.is_none())
             .map(|picked| format!("{}{PICKING_ARROW}{picked}", self.state.session.model));
+        let label = self.is_cli().then(|| self.cli_label());
         let ctx = StatusBarContext {
             status: &self.status,
             motion: self.status_motion(),
@@ -448,19 +513,27 @@ impl App {
             model_id: picking
                 .as_deref()
                 .or(chat.model_id.as_deref())
+                .or(label.as_deref())
                 .unwrap_or(&self.state.session.model),
-            stats: UsageStats {
-                global_cost: self.state.cost,
-                context_size: chat.context_size,
-                cost: chat.cost,
-                list_cost: chat.list_cost,
-                subsidy_source: self.state.model.subsidised_by.clone(),
-                context_window: self.state.model.context_window,
-                show_global: self.chats.len() > 1,
-            },
+            stats: model.map_or_else(
+                || self.usage_stats(),
+                |model| UsageStats {
+                    global_cost: self.state.cost,
+                    context_size: chat.context_size,
+                    cost: chat.cost,
+                    list_cost: chat.list_cost,
+                    subsidy_source: model.subsidised_by.clone(),
+                    context_window: model.context_window,
+                    show_global: self.chats.len() > 1,
+                },
+            ),
             auto_scroll: chat.auto_scroll(),
             chat_name,
-            thinking_label: opts.thinking.status_label(),
+            thinking_label: if self.is_cli() {
+                self.cli_thinking_label().map(Into::into)
+            } else {
+                opts.thinking.status_label()
+            },
             fast: opts.fast,
             workflow: self.state.workflow,
             restricted: self.trust.question().is_some(),

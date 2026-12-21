@@ -14,7 +14,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Wrap};
 
 use crate::components::ModalScroll;
 use crate::components::keybindings::key;
@@ -136,10 +136,30 @@ impl UsageModal {
             return Rect::default();
         }
 
-        let theme = theme::current();
-        let lines = build_lines(ctx, self.quota.get(), &theme);
+        let lines = build_lines(ctx, self.quota.get(), &theme::current());
+        self.render(frame, area, lines, false)
+    }
 
-        let total = lines.len() as u16;
+    pub(crate) fn view_cli(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        model: &str,
+        usage: &str,
+        allowance: &str,
+    ) -> Rect {
+        let theme = theme::current();
+        let lines = vec![
+            Line::styled(format!("{PREFIX}{model}"), theme.keybind_section),
+            Line::from(format!("{PREFIX}{usage}")),
+            Line::default(),
+            Line::styled(format!("{PREFIX}{allowance}"), theme.tool_dim),
+        ];
+        self.render(frame, area, lines, true)
+    }
+
+    fn render(&mut self, frame: &mut Frame, area: Rect, lines: Vec<Line<'_>>, wrap: bool) -> Rect {
+        let theme = theme::current();
         let content_cols = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
         let modal = Modal {
             title: TITLE,
@@ -147,12 +167,17 @@ impl UsageModal {
             min_width: content_cols + BORDER,
             max_height_percent: 70,
         };
+        let mut content = Paragraph::new(lines);
+        if wrap {
+            content = content.wrap(Wrap { trim: false });
+        }
+        let total = content.line_count(modal.width(area.width).saturating_sub(BORDER)) as u16;
         let (popup, inner) = modal.render(frame, area, total);
         let viewport_h = inner.height;
         self.scroll.update_dimensions(total, viewport_h);
         let scroll = self.scroll.offset();
 
-        frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), inner);
+        frame.render_widget(content.scroll((scroll, 0)), inner);
 
         if total > viewport_h {
             render_vertical_scrollbar(frame, inner, u32::from(total), u32::from(scroll));

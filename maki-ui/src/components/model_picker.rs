@@ -6,9 +6,12 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
+use maki_agent::external::{CODE, Descriptor};
+use maki_agent::permissions::PermissionManager;
 use maki_config::ModelPolicy;
 use maki_providers::Model;
 use maki_providers::ModelTier;
+use maki_providers::model::EXTERNAL_PREFIX;
 use maki_providers::model_registry;
 use maki_providers::models_cache::ModelList;
 use maki_providers::provider::ProviderStatus;
@@ -33,7 +36,7 @@ const CURRENT_MARK: &str = "● ";
 const FOOTER: &[(&str, &str)] = &[
     ("Enter", "select"),
     ("!", "strong"),
-    ("@", "medium"),
+    ("^", "medium"),
     ("#", "weak"),
     ("$", "compaction"),
     ("%", "fold"),
@@ -43,20 +46,11 @@ const FOLD_KEY: KeyCode = KeyCode::Char('%');
 const FOLD_ALL_KEY: KeyCode = KeyCode::Char('*');
 
 fn tier_for_shortcut(key: KeyEvent) -> Option<ModelTier> {
-    // Shift+digit arrives as the character it types, with the SHIFT bit
-    // already folded into it by key normalization.
-    let digit = match key.code {
-        KeyCode::Char('!' | '¡') => '1',       // US, ES
-        KeyCode::Char('@' | '"' | '™') => '2', // US, UK/DE
-        KeyCode::Char('#' | '§' | '£') => '3', // US, DE, UK
-        KeyCode::Char('$' | '€' | '¤') => '4', // US, EU, Nordic
-        _ => return None,
-    };
-    match digit {
-        '1' => Some(ModelTier::Strong),
-        '2' => Some(ModelTier::Medium),
-        '3' => Some(ModelTier::Weak),
-        '4' => Some(ModelTier::Compaction),
+    match key.code {
+        KeyCode::Char('!' | '¡') => Some(ModelTier::Strong),
+        KeyCode::Char('^' | '"' | '™') => Some(ModelTier::Medium),
+        KeyCode::Char('#' | '§' | '£') => Some(ModelTier::Weak),
+        KeyCode::Char('$' | '€' | '¤') => Some(ModelTier::Compaction),
         _ => None,
     }
 }
@@ -156,11 +150,56 @@ impl PickerItem for ModelEntry {
     }
 }
 
+#[derive(Default)]
+struct ExternalChoice {
+    label: Option<String>,
+    alias: Option<String>,
+    profile: Option<&'static str>,
+    worker: bool,
+}
+
+impl ExternalChoice {
+    fn entry(&self, spec: &str) -> ModelEntry {
+        let override_tiers = model_registry::override_tiers(spec);
+        let detail = format_tiers(&override_tiers);
+        let alias = self.alias.as_deref();
+        let slug = alias.and_then(|s| s.split_once('/')).map(|(slug, _)| slug);
+        let display = slug.map_or("Local CLI", |s| self.label.as_deref().unwrap_or(s));
+        let mode = match self.profile {
+            Some(CODE) => "Build",
+            Some(_) => "Plan only",
+            None => "Blocked",
+        };
+        ModelEntry {
+            spec: spec.to_owned(),
+            id: match (alias, &self.label) {
+                (Some(name), _) => name.into(),
+                (None, Some(label)) => format!("{spec}  {label}"),
+                _ => spec.to_owned(),
+            },
+            provider: slug.unwrap_or_default().into(),
+            provider_display: display.into(),
+            suffix: None,
+            detail: if detail.is_empty() {
+                format!("{mode} · CLI · billing unverified")
+            } else {
+                format!("{mode} · CLI · billing unverified · {detail}")
+            },
+            override_tiers,
+            free: false,
+            is_provider: false,
+            hidden: false,
+            needs_setup: false,
+        }
+    }
+}
+
 /// The recent models and the unfolded providers, one copy for every tab's
 /// picker. A new tab opens without reading them from disk, and lists what
 /// another tab changed.
 #[derive(Default)]
 pub struct PickerMemory {
+    external: BTreeMap<String, ExternalChoice>,
     recents: ArcSwap<Vec<String>>,
     /// Providers listed with their models. Every other one is folded.
     expanded: ArcSwap<BTreeSet<String>>,
@@ -169,9 +208,52 @@ pub struct PickerMemory {
 impl PickerMemory {
     pub fn new(recents: Vec<String>, expanded: BTreeSet<String>) -> Self {
         Self {
+            external: BTreeMap::new(),
             recents: ArcSwap::from_pointee(recents),
             expanded: ArcSwap::from_pointee(expanded),
         }
+    }
+
+    pub(crate) fn set_external(
+        &mut self,
+        agents: &[Descriptor],
+        policy: &ModelPolicy,
+        permissions: &PermissionManager,
+    ) {
+        self.external = agents
+            .iter()
+            .filter(|agent| !agent.unlisted)
+            .filter_map(|agent| {
+                Some((
+                    agent.model_spec(policy)?,
+                    ExternalChoice {
+                        label: agent.model_label.clone(),
+                        alias: agent.model_alias.clone(),
+                        profile: agent.default_profile(permissions),
+                        worker: agent.task_tool.is_some(),
+                    },
+                ))
+            })
+            .collect();
+    }
+
+    pub(crate) fn external_models(&self) -> impl Iterator<Item = &str> {
+        self.external
+            .iter()
+            .map(|(spec, choice)| choice.alias.as_deref().unwrap_or(spec))
+    }
+
+    fn can_assign(&self, spec: &str, tier: ModelTier) -> bool {
+        !spec.starts_with(EXTERNAL_PREFIX)
+            || (tier != ModelTier::Compaction
+                && self.external.get(spec).is_some_and(|choice| choice.worker))
+    }
+
+    pub(crate) fn selector(&self, alias: &str) -> Option<&str> {
+        self.external
+            .iter()
+            .find(|(_, choice)| choice.alias.as_deref() == Some(alias))
+            .map(|(spec, _)| spec.as_str())
     }
 
     pub fn record_recent(&self, spec: &str, policy: &ModelPolicy) {
@@ -287,21 +369,37 @@ impl ModelPicker {
             if retired(spec) {
                 continue;
             }
-            if let Some(mut e) = parse_model_entry(spec) {
+            let entry = if spec.starts_with(EXTERNAL_PREFIX) {
+                self.memory
+                    .external
+                    .get(spec)
+                    .map(|choice| choice.entry(spec))
+            } else {
+                parse_model_entry(spec)
+            };
+            if let Some(mut e) = entry {
                 e.suffix = Some(std::mem::take(&mut e.provider_display));
                 e.provider_display = RECENT_SECTION.to_string();
                 entries.push(e);
             }
         }
-        // Keyed by display name, then slug: the order the providers list in.
         let mut groups: BTreeMap<(String, String), Vec<ModelEntry>> = BTreeMap::new();
-        for entry in list
+        let cli = self
+            .memory
+            .external
+            .iter()
+            .map(|(spec, choice)| choice.entry(spec));
+        let native = list
             .iter()
             .flat_map(|l| &l.specs)
-            .filter_map(|spec| parse_model_entry(spec))
-        {
-            let key = (entry.provider_display.clone(), entry.provider.clone());
-            groups.entry(key).or_default().push(entry);
+            .filter_map(|spec| parse_model_entry(spec));
+        for entry in cli.chain(native) {
+            if entry.provider.is_empty() {
+                entries.push(entry);
+            } else {
+                let key = (entry.provider_display.clone(), entry.provider.clone());
+                groups.entry(key).or_default().push(entry);
+            }
         }
         // A provider with nothing to pick still lists when it needs fixing.
         for (slug, status) in list.iter().flat_map(|l| &l.providers) {
@@ -405,6 +503,8 @@ impl ModelPicker {
                 .get()
                 .iter()
                 .flat_map(|l| &l.specs)
+                .map(String::as_str)
+                .chain(self.memory.external_models())
                 .filter_map(|spec| spec.split_once('/'))
                 .map(|(slug, _)| slug.to_owned())
                 .collect()
@@ -440,14 +540,15 @@ impl ModelPicker {
             return self.toggle_fold(slug);
         }
         if let Some(tier) = tier_for_shortcut(key)
-            && let Some(entry) = self.picker.selected_item()
+            && let Some(entry) = selected
         {
-            if entry.is_provider {
+            let assigned = entry.override_tiers.contains(&tier);
+            if entry.is_provider || (!assigned && !self.memory.can_assign(&entry.spec, tier)) {
                 return ModelPickerAction::Consumed;
             }
             let spec = entry.spec.clone();
             self.needs_rebuild = true;
-            if entry.override_tiers.contains(&tier) {
+            if assigned {
                 ModelPickerAction::UnassignTier(spec, tier)
             } else {
                 ModelPickerAction::AssignTier(spec, tier)
@@ -515,6 +616,14 @@ fn provider_display(slug: &str) -> Option<String> {
     }
 }
 
+fn format_tiers(tiers: &[ModelTier]) -> String {
+    tiers
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
     let (provider_str, model_id) = spec.split_once('/')?;
     let provider_display = provider_display(provider_str)?;
@@ -527,11 +636,7 @@ fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
     let tier = if override_tiers.is_empty() {
         tier
     } else {
-        override_tiers
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("/")
+        format_tiers(&override_tiers)
     };
     let tier = match (free, tier.is_empty()) {
         (true, true) => FREE_LABEL.to_string(),
@@ -577,6 +682,85 @@ mod tests {
     const SWAPPED_SPEC: &str = "zai/glm-5";
     const RETIRED_SPEC: &str = "anthropic/claude-retired";
     const GLM_FILTER: &str = "glm";
+    const CLI_SPEC: &str = "@fixture/read";
+
+    fn cli_picker(recent: Vec<String>, choice: Option<ExternalChoice>) -> ModelPicker {
+        let mut memory = PickerMemory::new(recent, BTreeSet::new());
+        if let Some(choice) = choice {
+            memory.external.insert(CLI_SPEC.into(), choice);
+        }
+        let mut picker =
+            ModelPicker::new(Arc::new(ArcSwapOption::empty())).sharing(Arc::new(memory));
+        picker.open("");
+        picker
+    }
+
+    #[test_case(CLI_SPEC; "selector")]
+    #[test_case("haiku"; "model_label")]
+    fn typing_external_selector_does_not_assign_a_tier(query: &str) {
+        let mut picker = cli_picker(
+            Vec::new(),
+            Some(ExternalChoice {
+                worker: true,
+                label: Some("Haiku".into()),
+                ..Default::default()
+            }),
+        );
+        assert!(
+            matches!(picker.handle_key(key(KeyCode::Char('^'))), ModelPickerAction::AssignTier(s, ModelTier::Medium) if s == CLI_SPEC)
+        );
+        for ch in query.chars() {
+            assert!(!matches!(
+                picker.handle_key(key(KeyCode::Char(ch))),
+                ModelPickerAction::AssignTier(..)
+            ));
+        }
+        assert!(
+            matches!(picker.handle_key(key(KeyCode::Enter)), ModelPickerAction::Select(s) if s == CLI_SPEC)
+        );
+    }
+
+    #[test_case('#', true, true; "worker_tier")]
+    #[test_case('#', false, false; "conversation_only")]
+    #[test_case('$', true, false; "no_compaction")]
+    #[test_case('€', true, false; "no_euro_compaction")]
+    fn external_picker_limits_tier_assignment(shortcut: char, worker: bool, allowed: bool) {
+        let mut picker = cli_picker(
+            Vec::new(),
+            Some(ExternalChoice {
+                worker,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(
+            matches!(picker.handle_key(key(KeyCode::Char(shortcut))), ModelPickerAction::AssignTier(s, ModelTier::Weak) if s == CLI_SPEC),
+            allowed
+        );
+        assert!(
+            matches!(picker.handle_key(key(KeyCode::Enter)), ModelPickerAction::Select(s) if s == CLI_SPEC)
+        );
+    }
+
+    #[test_case(true; "preserve_owner")]
+    #[test_case(false; "omit_unavailable_owner")]
+    fn recent_cli_selection(registered: bool) {
+        const ALIAS: &str = "local-cli/fast";
+        let choice = registered.then(|| ExternalChoice {
+            alias: Some(ALIAS.into()),
+            ..Default::default()
+        });
+        let mut picker = cli_picker(vec![CLI_SPEC.into()], choice);
+        let entries = picker.load_entries();
+        if registered {
+            let recent = entries.iter().find(|entry| entry.is_recent()).unwrap();
+            assert_eq!(recent.id, ALIAS);
+            assert!(
+                matches!(picker.handle_key(key(KeyCode::Enter)), ModelPickerAction::Select(spec) if spec == CLI_SPEC)
+            );
+        } else {
+            assert!(entries.is_empty());
+        }
+    }
 
     /// A provider that republishes the same number of specs has still changed
     /// the list. Comparing lengths calls that no change, and the picker goes on

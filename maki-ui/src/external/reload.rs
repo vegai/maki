@@ -1,0 +1,177 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use color_eyre::Result;
+use maki_agent::CancelToken;
+use maki_agent::external::Descriptor;
+use maki_config::ModelPolicy;
+use maki_providers::model::EXTERNAL_PREFIX;
+use maki_storage::id::MakiId;
+
+use super::{App, CODE, ConnectionState, HISTORY_ONLY, HISTORY_REVIEW, Project, Runtime, Tabs};
+use crate::OpenSession;
+
+pub fn session_owner<'a>(
+    tab: &OpenSession,
+    agents: &'a [Descriptor],
+    policy: &ModelPolicy,
+) -> Option<&'a Descriptor> {
+    let session = &tab.session;
+    let meta = session.meta.external.as_ref()?;
+    if policy.is_restrictive() || meta.project != session.cwd || meta.status == "imported" {
+        return None;
+    }
+    let owner = &meta.identity;
+    agents.iter().find(|agent| {
+        agent.name == owner.agent
+            && agent.plugin == owner.plugin
+            && agent.supports_profile(&owner.profile)
+            && (!session.model.starts_with(EXTERNAL_PREFIX)
+                || agent.matches_model(policy, &session.model))
+    })
+}
+
+/// Only session data crosses a plugin reload. In particular a tab opened
+/// as local history must never start a connection on the next generation.
+#[derive(Default)]
+pub struct Reopen {
+    tabs: Vec<SavedTab>,
+    focus: Option<MakiId>,
+    previous: Option<MakiId>,
+}
+
+struct SavedTab {
+    index: usize,
+    open: OpenSession,
+    restore: Restore,
+    partner: Option<(MakiId, usize)>,
+}
+
+enum Restore {
+    Live,
+    Review,
+    History,
+}
+
+impl Reopen {
+    pub(crate) fn capture(tabs: &Tabs) -> Self {
+        let focus = tabs.current_id();
+        let saved = tabs
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let app = entry.as_external()?;
+                let cli = app.state.cli();
+                Some(SavedTab {
+                    index,
+                    open: app.open_session(),
+                    restore: match &cli.connection {
+                        ConnectionState::Blank => Restore::Live,
+                        ConnectionState::Connected(c) if !c.session.is_closed() => Restore::Live,
+                        _ if cli.agent.is_some() && app.profile() == CODE => Restore::Review,
+                        _ => Restore::History,
+                    },
+                    partner: cli
+                        .alternate
+                        .as_ref()
+                        .and_then(|mode| Some((mode.session?, mode.seen))),
+                })
+            })
+            .collect();
+        Self {
+            tabs: saved,
+            focus,
+            previous: tabs.previous,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    pub(crate) async fn restore(
+        self,
+        tabs: &mut Tabs,
+        project: &Project<'_>,
+        stop: &CancelToken,
+    ) -> Result<()> {
+        let last_native = tabs.last_native_tab().map(|rt| rt.id());
+        let mut pairs = Vec::new();
+        for SavedTab {
+            index,
+            open,
+            restore,
+            partner,
+        } in self.tabs
+        {
+            let app = project.restore_tab(open, restore, stop).await?;
+            if let Some((partner, seen)) = partner {
+                pairs.push((app.state.session.id, partner, seen));
+            }
+            tabs.entries.insert(
+                index.min(tabs.entries.len()),
+                Runtime::External(Box::new(app)),
+            );
+        }
+        tabs.last_native = last_native
+            .and_then(|id| tabs.live_position(id))
+            .unwrap_or_default();
+        tabs.focus = self.focus.and_then(|id| tabs.position(id));
+        tabs.previous = self.previous;
+        for (id, partner, seen) in pairs {
+            if let Some(i) = tabs.position(id)
+                && let Some(j) = tabs.position(partner)
+                && tabs.entries[j].app().state.cli().alternate.is_some()
+                && let Some(mode) = &mut tabs.entries[i].app_mut().state.cli_mut().alternate
+            {
+                mode.pair(Some(partner));
+                mode.seen = seen;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Project<'_> {
+    async fn restore_tab(
+        &self,
+        open: OpenSession,
+        restore: Restore,
+        stop: &CancelToken,
+    ) -> Result<App> {
+        let mut review = None;
+        if !matches!(restore, Restore::History)
+            && !stop.is_cancelled()
+            && let Some(agent) = session_owner(&open, &self.agents, self.policy)
+            && let Some(meta) = &open.session.meta.external
+        {
+            let cwd = Path::new(&open.session.cwd);
+            if matches!(restore, Restore::Live) && self.permissions.project_still_trusted(cwd) {
+                if open.session.messages().is_empty() {
+                    return Ok(self.blank_tab(open, agent));
+                }
+                let profile = meta.identity.profile.clone();
+                return self
+                    .open(open, &agent.name, &profile, stop.clone(), true)
+                    .await;
+            }
+            if !meta.artifacts.is_empty() && self.permissions.project_config().still_trusted(cwd) {
+                review = Some(agent.clone());
+            }
+        }
+        let notice = if review.is_some() {
+            HISTORY_REVIEW
+        } else {
+            HISTORY_ONLY
+        };
+        Ok(App::for_cli(
+            open,
+            self.services,
+            Arc::new(self.permissions.fork()),
+            review,
+            ConnectionState::History,
+            notice.into(),
+        ))
+    }
+}

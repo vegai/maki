@@ -76,7 +76,7 @@ end
 -- A row is an option, the custom one, or a blank spacer. Options that carry a
 -- budget are the effort scale and the rest are modes, so the blank line keeps
 -- dividing the two however the ladder changes.
-local function build_rows(options)
+local function build_rows(options, external)
   local modes, levels = {}, {}
   for _, option in ipairs(options) do
     local group = option.tokens and levels or modes
@@ -87,10 +87,14 @@ local function build_rows(options)
     for _, row in ipairs(group) do
       rows[#rows + 1] = row
     end
+    if not external or #group > 0 then
+      rows[#rows + 1] = {}
+    end
+  end
+  if not external then
+    rows[#rows + 1] = { custom = true }
     rows[#rows + 1] = {}
   end
-  rows[#rows + 1] = { custom = true }
-  rows[#rows + 1] = {}
   return rows
 end
 
@@ -110,7 +114,7 @@ end
 -- A value no row names is a raw token budget, so the custom row takes it,
 -- pre-filled.
 function M.new(model)
-  local rows = build_rows(model.thinking_options)
+  local rows = build_rows(model.thinking_options, model.external)
   local state = { rows = rows, custom = "", editing = false, max_tokens = 0, held = model.thinking }
   for i, row in ipairs(rows) do
     if row.custom then
@@ -168,7 +172,7 @@ function M.handle_key(state, key)
   if state.editing then
     return editor_key(state, key)
   end
-  if key:match(DIGIT) then
+  if state.custom_row and key:match(DIGIT) then
     state.cursor, state.custom, state.editing = state.custom_row, key, true
   elseif key == "<CR>" then
     -- An empty custom row has nothing to send yet, so Enter starts typing

@@ -10,6 +10,10 @@ use crossterm::event::{self, Event, EventStream};
 use futures::StreamExt;
 use tracing::warn;
 
+pub(crate) fn terminal_idle() -> bool {
+    matches!(event::poll(Duration::ZERO), Ok(false))
+}
+
 pub(crate) struct InputReader {
     /// `None` while paused, so no reader waits on the tty.
     stream: Option<EventStream>,

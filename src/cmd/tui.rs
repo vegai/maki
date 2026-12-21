@@ -481,6 +481,9 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
 
         let outcome = maki_ui::run(
             maki_ui::EventLoopParams {
+                external: Default::default(),
+                reopen: Default::default(),
+                allow_external: false,
                 // The startup default only (`--model`, then last-used, then
                 // config). It seeds `ModelSlots` and catches a session whose
                 // model will not resolve. Otherwise each tab runs on its own
@@ -564,6 +567,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 focused: f,
                 pack,
                 mailboxes,
+                ..
             } => {
                 // Held across the rebuild: a result no run drained yet lives
                 // only there.

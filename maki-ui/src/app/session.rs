@@ -12,15 +12,14 @@ use crate::components::rewind_picker::{RewindEntry, drops_receipt};
 use crate::components::{Action, BackgroundBadge, BackgroundOutcome};
 use crate::text_buffer::Writers;
 use maki_agent::agent::SessionExport;
+use maki_agent::permissions::PermissionManager;
 use maki_agent::session::SessionHeader;
 use maki_agent::{CompactRequest, SessionMailbox, TaskEnd, Transcript};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{PluginPermissions, PluginReach, SessionEndReason};
 use maki_providers::{Message, Model, RequestOptions, TokenUsage, estimate_message_tokens};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::{
-    SessionClaim, SessionMeta, StoredMode, StoredSubagent, StoredWriters,
-};
+use maki_storage::sessions::{SessionClaim, SessionMeta, StoredSubagent, StoredWriters};
 
 use crate::{AppSession, OpenSession};
 
@@ -168,16 +167,17 @@ fn moved_outcomes(
 }
 
 impl App {
-    /// Stricter than `session_has_content`. A draft or plan mode is not worth a
-    /// file, but it is still worth keeping when the picker wants this tab for
-    /// another session.
-    pub(crate) fn is_blank(&self) -> bool {
+    /// A draft or a different mode is worth keeping even on a tab with
+    /// no messages to save.
+    pub(crate) fn is_blank_in(&self, mode: Mode) -> bool {
         let session = &self.state.session;
         let meta = &session.meta;
         !session_has_content(session)
             && meta.input_draft.is_none()
             && meta.queued_messages.is_empty()
-            && meta.mode == Some(StoredMode::Build)
+            && meta.mode == Some(mode.into())
+            && self.state.mode == mode
+            && !self.state.plan.is_ready()
     }
 
     /// The event loop runs this once per frame per session. It syncs whatever
@@ -196,6 +196,12 @@ impl App {
     }
 
     pub(super) fn checkpoint_with(&mut self, soft_delay: Duration) {
+        if self.is_cli() {
+            if let Err(error) = self.save_cli_permissions() {
+                self.flash(format!("Could not save permissions: {error}"));
+            }
+            return;
+        }
         self.sync_subagents();
         let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
         let meta = self.build_meta();
@@ -309,7 +315,7 @@ impl App {
         self.state.session_mut().set_subagents(subagents);
     }
 
-    pub(super) fn save_input_history(&self) {
+    pub(crate) fn save_input_history(&self) {
         if let Err(e) = self.input_box.history().save() {
             tracing::warn!(error = %e, "input history save failed");
         }
@@ -447,9 +453,12 @@ impl App {
     /// both, or it runs on what the last one was granted. A session that stored
     /// no yolo falls back to `--yolo` and `always_yolo`.
     pub(super) fn apply_stored_permissions(&self, meta: &SessionMeta) {
-        self.permissions
-            .load_session_rules(stored_to_rules(&meta.session_rules));
-        self.permissions.set_session_yolo(meta.yolo);
+        Self::restore_permissions(&self.permissions, meta);
+    }
+
+    pub(crate) fn restore_permissions(permissions: &PermissionManager, meta: &SessionMeta) {
+        permissions.load_session_rules(stored_to_rules(&meta.session_rules));
+        permissions.set_session_yolo(meta.yolo);
     }
 
     /// Resume at process start, or a stored session loaded, forked or handed
@@ -561,7 +570,7 @@ impl App {
     /// new session writes over work it never did.
     pub(crate) fn blank_session(&self) -> OpenSession {
         let mut open = OpenSession::fresh(
-            &self.state.model.spec(),
+            &self.state.session.model,
             &self.state.session.cwd,
             &self.storage,
         );
@@ -588,6 +597,9 @@ impl App {
     /// `maki.session.new` lays its document over [`Self::blank_session`], so
     /// a plugin's session starts where `Ctrl-N` would.
     pub(crate) fn session_from(&self, transcript: Transcript) -> Result<OpenSession, String> {
+        if transcript.external.is_some() {
+            return Err("External history cannot open in a native tab".into());
+        }
         let OpenSession { session, claim } = self.blank_session();
         let session = transcript
             .into_session(session)
@@ -603,14 +615,14 @@ impl App {
     pub(crate) fn export(&self) -> SessionExport {
         let state = &self.state;
         let session = &state.session;
-        let header = SessionHeader {
-            mode: Some(state.mode.into()),
-            thinking: Some(state.thinking_intent().into()),
-            fast: state.fast_intent(),
-            usage: state.token_usage,
-            context_size: state.context_size,
-            ..SessionHeader::of(session)
-        };
+        let mut header = SessionHeader::of(session);
+        if !self.is_cli() {
+            header.mode = Some(state.mode.into());
+            header.thinking = Some(state.thinking_intent().into());
+            header.fast = state.fast_intent();
+            header.usage = state.token_usage;
+            header.context_size = state.context_size;
+        }
         match &self.shared_history {
             Some(mirror) => SessionExport::live(header, &mirror.load()),
             None => SessionExport {
@@ -728,6 +740,11 @@ impl App {
     /// to bring back. Every other task keeps its tab as it was, ending and
     /// all, and its receipt row in the rebuilt main chat keeps its badge.
     pub(super) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
+        if self.state.session.meta.external.is_some() {
+            self.status_bar
+                .flash("External sessions cannot be rewound".into());
+            return vec![];
+        }
         let messages = self.state.session.messages();
         if let Some(mailbox) = self.live_mailbox() {
             for id in mailbox.unsettled() {
@@ -828,7 +845,7 @@ mod tests {
 
     fn pending_app() -> App {
         let mut app = test_app();
-        app.state.model.supports_fast_override = Some(FastSupport::Pending);
+        app.state.model_mut().supports_fast_override = Some(FastSupport::Pending);
         app
     }
 
@@ -848,7 +865,7 @@ mod tests {
         assert_eq!(app.build_meta().fast, !cancel);
         assert_eq!(app.blank_session().session.meta.fast, !cancel);
 
-        let mut model = app.state.model.clone();
+        let mut model = app.state.native_model().unwrap().clone();
         model.supports_fast_override = Some(FastSupport::Supported);
         app.state.update_model(&model);
         assert_eq!(app.state.fast, !cancel);
