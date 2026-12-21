@@ -29,12 +29,15 @@ use serde::{Deserialize, Serialize};
 use crate::lock::{Lock, LockError};
 use crate::{StateDir, StorageError, atomic_write, now_epoch, plans};
 
+pub const EXTERNAL_PREFIX: char = '@';
 const SESSION_VERSION: u32 = 1;
 /// 3: messages write `kind` as a bare tag with `facts` beside it, records a
 /// v2 reader would skip. Bump it only when an older build would lose data
 /// reading the new shape. Additive changes (new fields, new block types) need
 /// no bump.
-const LOG_FORMAT_VERSION: u32 = 3;
+const NATIVE_LOG_FORMAT: u32 = 3;
+const EXTERNAL_LOG_FORMAT: u32 = 4;
+const LOG_FORMAT_VERSION: u32 = EXTERNAL_LOG_FORMAT;
 /// v2 only nests `kind` differently, and messages still read that.
 const OLDEST_LOG_FORMAT_VERSION: u32 = 2;
 /// The refusal is all a user who rolled back across a format bump gets, so
@@ -43,6 +46,7 @@ const NEWER_LOG_FORMAT: &str = "written by a newer maki, log format";
 pub const SESSIONS_DIR: &str = "sessions";
 const CWD_INDEX_FILE: &str = "cwd_latest.json";
 const SCAN_CACHE_FILE: &str = "scan_cache.json";
+const TAIL_BUF: u64 = 4096;
 /// Printed on stderr when a transcript never reached disk. Nobody reads a
 /// `warn!` in a scripted run or a status bar that is about to close, and the
 /// next `-c` would quietly continue a session missing a turn.
@@ -86,6 +90,10 @@ pub fn next_epoch() -> u64 {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
+    #[error("external session identity is missing or inconsistent with the log header")]
+    ExternalIdentity,
+    #[error("external history cannot open in a native session")]
+    ExternalInNative,
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error("incompatible session version {found} (expected {expected})")]
@@ -269,6 +277,20 @@ impl SessionClaim {
         self.0.id
     }
 
+    pub fn is_locked(&self) -> bool {
+        self.0.lock.is_some()
+    }
+
+    /// Reassert the foreground session after background writers have drained.
+    /// A blank tab may hold a claim without ever having written a log.
+    pub fn mark_latest(&self, cwd: &str) -> Result<Option<MakiId>, StorageError> {
+        if locate_session_file(&self.0.dir, self.id()).is_none() {
+            return Ok(None);
+        }
+        update_cwd_index(&self.0.dir, cwd, self.id())?;
+        Ok(Some(self.id()))
+    }
+
     /// Writes `session` the cheapest sound way: an append while the cursor this
     /// claim keeps still describes the file, a full rewrite otherwise.
     pub fn persist<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError>
@@ -405,7 +427,94 @@ pub fn add_cost(total: &mut Option<f64>, addend: Option<f64>) {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExternalIdentity {
+    pub agent: String,
+    pub plugin: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub options: HashMap<String, String>,
+}
+
+impl ExternalIdentity {
+    pub fn owns(&self, spec: &str) -> bool {
+        spec.strip_prefix(EXTERNAL_PREFIX)
+            .and_then(|route| route.rsplit_once('/'))
+            .is_some_and(|(plugin, agent)| self.plugin == plugin && self.agent == agent)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct ExternalUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_write_tokens: Option<u64>,
+    pub used: Option<u64>,
+    pub size: Option<u64>,
+}
+
+impl ExternalUsage {
+    pub fn update(&mut self, usage: &Self) {
+        if usage.used.is_some() && usage.size.is_some() {
+            self.used = usage.used;
+            self.size = usage.size;
+        }
+        self.input_tokens = usage.input_tokens.or(self.input_tokens);
+        self.output_tokens = usage.output_tokens.or(self.output_tokens);
+        self.total_tokens = usage.total_tokens.or(self.total_tokens);
+        self.cached_read_tokens = usage.cached_read_tokens.or(self.cached_read_tokens);
+        self.cached_write_tokens = usage.cached_write_tokens.or(self.cached_write_tokens);
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExternalMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_usage: Option<ExternalUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_tools: Vec<String>,
+    pub identity: ExternalIdentity,
+    pub project: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+}
+
+impl ExternalMeta {
+    fn valid_for(meta: Option<&Self>, cwd: &str, model: &str) -> bool {
+        let Some(meta) = meta else {
+            return !model.starts_with(EXTERNAL_PREFIX);
+        };
+        (!model.starts_with(EXTERNAL_PREFIX) || meta.identity.owns(model))
+            && meta.project == cwd
+            && Path::new(cwd).is_absolute()
+            && !meta.identity.agent.trim().is_empty()
+            && meta.identity.agent != "native"
+            && !meta.identity.plugin.trim().is_empty()
+            && matches!(meta.identity.profile.as_str(), "read" | "code")
+    }
+}
+
+impl fmt::Debug for ExternalMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalMeta")
+            .field("identity", &self.identity)
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalMeta>,
     #[serde(default)]
     pub mode: Option<StoredMode>,
     #[serde(default)]
@@ -869,6 +978,7 @@ enum LogRecord<M, U, T> {
 // -- SessionLog: append-only persistence --
 
 pub struct SessionLog {
+    external: bool,
     session_id: MakiId,
     file: File,
     /// The session's `(epoch, rewrites)` at the last write. Appending is
@@ -1234,7 +1344,10 @@ impl SessionLog {
         T: Serialize,
     {
         claim.allows(session.id)?;
-        self.require_same_id(session)?;
+        require_same_id(self.session_id, session.id)?;
+        if self.external != session.meta.external.is_some() {
+            return Err(SessionError::ExternalIdentity);
+        }
         self.ensure_appendable(session)?;
 
         let mut buf = Vec::new();
@@ -1323,6 +1436,7 @@ impl SessionLog {
         let saved_len = file.metadata().map(|m| m.len()).unwrap_or_default();
         Self {
             session_id: session.id,
+            external: session.meta.external.is_some(),
             file,
             saved_epoch: session.epoch,
             saved_rewrites: session.rewrites,
@@ -1334,16 +1448,6 @@ impl SessionLog {
             saved_meta: meta_record(session).unwrap_or_default(),
             saved_frame: session.frame.clone(),
         }
-    }
-
-    fn require_same_id<M, U, T>(&self, session: &Session<M, U, T>) -> Result<(), SessionError> {
-        if session.id != self.session_id {
-            return Err(SessionError::IdMismatch {
-                log_id: self.session_id,
-                given_id: session.id,
-            });
-        }
-        Ok(())
     }
 
     /// Ok only while every cursor still describes the file, which is what makes
@@ -1405,6 +1509,9 @@ where
     U: Serialize,
     T: Serialize,
 {
+    if !ExternalMeta::valid_for(session.meta.external.as_ref(), &session.cwd, &session.model) {
+        return Err(SessionError::ExternalIdentity);
+    }
     let mut buf = Vec::new();
     append_record(
         &mut buf,
@@ -1434,7 +1541,11 @@ where
     append_record(
         &mut buf,
         &LogRecord::<&M, &U, &T>::Header {
-            v: LOG_FORMAT_VERSION,
+            v: if session.meta.external.is_some() {
+                EXTERNAL_LOG_FORMAT
+            } else {
+                NATIVE_LOG_FORMAT
+            },
             id: session.id,
             model: session.model.clone(),
             cwd: session.cwd.clone(),
@@ -1550,12 +1661,15 @@ where
     let mut meta = SessionMeta::default();
     let mut frame = None;
     let mut got_header = false;
+    let mut external = false;
+    let mut ends_with_meta = false;
 
     for line in data.split(|&b| b == b'\n') {
         line_count += 1;
         if line.is_empty() {
             continue;
         }
+        ends_with_meta = false;
         let record: LogRecord<M, U, T> = match serde_json::from_slice(line) {
             Ok(r) => r,
             Err(e) => {
@@ -1571,7 +1685,7 @@ where
                 }
                 warn!(
                     path = display_path,
-                    error = %e,
+                    error = ?e.classify(),
                     line = line_count,
                     "skipping unrecognized JSONL record",
                 );
@@ -1587,6 +1701,10 @@ where
                 created_at: h_created,
             } => {
                 check_log_format(v)?;
+                if got_header && (external || v == EXTERNAL_LOG_FORMAT) {
+                    return Err(SessionError::ExternalIdentity);
+                }
+                external = v == EXTERNAL_LOG_FORMAT;
                 id = Some(h_id);
                 model = h_model;
                 cwd = h_cwd;
@@ -1617,6 +1735,7 @@ where
                 usage_by_spec = m_usage_by_spec;
                 usage_by_model = m_usage_by_model;
                 meta = m_meta;
+                ends_with_meta = true;
             }
         }
     }
@@ -1628,6 +1747,16 @@ where
         path: display_path.to_string(),
     })?;
 
+    if external != meta.external.is_some()
+        || !ExternalMeta::valid_for(meta.external.as_ref(), &cwd, &model)
+    {
+        return Err(SessionError::ExternalIdentity);
+    }
+    // Each append ends with metadata. A torn tail invalidates the previous turn's resume ID.
+    if !ends_with_meta && let Some(saved) = &mut meta.external {
+        saved.remote_id = None;
+        saved.status = "interrupted".into();
+    }
     rekey_bare_usage(&model, &mut usage_by_spec, usage_by_model);
 
     Ok(Session {
@@ -1712,10 +1841,13 @@ fn latest_id_in(cwd: &str, dir: &Path) -> Result<Option<MakiId>, SessionError> {
         }
     }
 
-    Ok(scan_headers(Some(cwd), dir)?
+    let matches = scan_matching(dir, |header, _| {
+        (header.cwd == cwd).then_some((header.updated_at, header.id))
+    })?;
+    Ok(matches
         .into_iter()
-        .max_by_key(|s| s.updated_at)
-        .map(|s| s.id))
+        .max_by_key(|&(updated_at, _)| updated_at)
+        .map(|(_, id)| id))
 }
 
 fn session_time(session_id: &str) -> Option<(u64, u32)> {
@@ -1811,9 +1943,22 @@ enum ScanRecord {
     Meta {
         title: String,
         updated_at: u64,
+        external: Option<ScannedExternal>,
     },
     #[serde(other)]
     Other,
+}
+
+#[derive(Deserialize)]
+struct ScannedExternal {
+    identity: ScannedIdentity,
+}
+
+#[derive(Deserialize)]
+struct ScannedIdentity {
+    agent: String,
+    plugin: String,
+    profile: String,
 }
 
 /// Cached scan result for one session file, keyed by file name and validated
@@ -1829,6 +1974,9 @@ struct ScanCacheEntry {
 
 #[derive(Serialize, Deserialize)]
 struct ScannedHeader {
+    agent: String,
+    plugin: String,
+    profile: Option<String>,
     id: MakiId,
     cwd: String,
     title: String,
@@ -1854,7 +2002,29 @@ fn file_signature(path: &Path) -> Option<(u64, u64)> {
     Some((meta.len(), mtime_ms))
 }
 
-fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, StorageError> {
+fn sorted_headers(
+    cwd: Option<&str>,
+    dir: &Path,
+    native_only: bool,
+) -> Result<Vec<SessionSummary>, SessionError> {
+    let mut summaries = scan_matching(dir, |h, _| {
+        (cwd.is_none_or(|c| h.cwd == c) && (!native_only || h.profile.is_none())).then(|| {
+            SessionSummary {
+                id: h.id,
+                title: normalize_title(&h.title),
+                cwd: h.cwd.clone(),
+                updated_at: h.updated_at,
+            }
+        })
+    })?;
+    summaries.sort_unstable_by_key(|s| Reverse(s.updated_at));
+    Ok(summaries)
+}
+
+fn scan_matching<T>(
+    dir: &Path,
+    select: impl Fn(&ScannedHeader, u64) -> Option<T>,
+) -> Result<Vec<T>, StorageError> {
     let mut cache = load_scan_cache(dir);
     let mut fresh = ScanCache::new();
     let mut dirty = false;
@@ -1877,15 +2047,8 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
                 }
             }
         };
-        if let Some(h) = &entry.header
-            && cwd.is_none_or(|c| h.cwd == c)
-        {
-            out.push(SessionSummary {
-                id: h.id,
-                title: normalize_title(&h.title),
-                cwd: h.cwd.clone(),
-                updated_at: h.updated_at,
-            });
+        if let Some(value) = entry.header.as_ref().and_then(|h| select(h, mtime_ms)) {
+            out.push(value);
         }
         fresh.insert(name.to_owned(), entry);
     }
@@ -1899,8 +2062,6 @@ fn scan_headers(cwd: Option<&str>, dir: &Path) -> Result<Vec<SessionSummary>, St
     Ok(out)
 }
 
-const TAIL_BUF: u64 = 4096;
-
 fn read_header<H: DeserializeOwned>(file: &File) -> Option<H> {
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
@@ -1911,11 +2072,22 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     let mut file = File::open(path).ok()?;
     let header: JsonlHeader = read_header(&file)?;
     check_log_format(header.v).ok()?;
+    if path.file_stem()?.to_str()?.parse::<MakiId>().ok()? != header.id {
+        return None;
+    }
 
-    let (title, updated_at) =
-        read_last_meta(&mut file).unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0));
+    let (title, updated_at, external) = read_last_meta(&mut file, header.v == EXTERNAL_LOG_FORMAT)
+        .unwrap_or_else(|| (DEFAULT_TITLE.to_string(), 0, None));
+    let (agent, plugin, profile) = match external {
+        Some(owner) => (owner.agent, owner.plugin, Some(owner.profile)),
+        None if header.v == EXTERNAL_LOG_FORMAT => return None,
+        None => ("native".into(), String::new(), None),
+    };
 
     Some(ScannedHeader {
+        agent,
+        plugin,
+        profile,
         id: header.id,
         cwd: header.cwd,
         title,
@@ -1923,36 +2095,45 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     })
 }
 
-/// The file's last line, or None when it cannot be read. Doubles the tail
-/// buffer until a line boundary is found or the whole file has been read. The
-/// `meta` record is rewritten on every save and is always last, so a scan that
-/// only needs the final record can read just this.
-fn read_last_line(file: &mut File) -> Option<Vec<u8>> {
+/// A torn external append can leave the last ownership record several lines back.
+/// Other scans only trust the final line.
+fn read_tail<T>(file: &mut File, recover: bool, decode: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let mut tail = TAIL_BUF.min(len);
     loop {
         file.seek(SeekFrom::End(-(tail as i64))).ok()?;
         let mut buf = vec![0u8; tail as usize];
         file.read_exact(&mut buf).ok()?;
-
-        let content = buf.strip_suffix(b"\n").unwrap_or(&buf);
-        if let Some(nl) = content.iter().rposition(|&b| b == b'\n') {
-            return Some(content[nl + 1..].to_vec());
+        let mut content = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        while let Some(nl) = content.iter().rposition(|&b| b == b'\n') {
+            let result = decode(&content[nl + 1..]);
+            if result.is_some() || !recover {
+                return result;
+            }
+            content = &content[..nl];
         }
-
         if tail >= len {
-            return (!content.is_empty()).then(|| content.to_vec());
+            return decode(content);
         }
         tail = (tail * 2).min(len);
     }
 }
 
-fn read_last_meta(file: &mut File) -> Option<(String, u64)> {
-    let last_line = read_last_line(file)?;
-    if let Ok(ScanRecord::Meta { title, updated_at }) = serde_json::from_slice(&last_line) {
-        return Some((title, updated_at));
-    }
-    None
+fn read_last_meta(
+    file: &mut File,
+    external_log: bool,
+) -> Option<(String, u64, Option<ScannedIdentity>)> {
+    read_tail(file, external_log, |line| {
+        let ScanRecord::Meta {
+            title,
+            updated_at,
+            external,
+        } = serde_json::from_slice(line).ok()?
+        else {
+            return None;
+        };
+        Some((title, updated_at, external.map(|e| e.identity)))
+    })
 }
 
 /// One session's usage as a report needs it: when it started, where it ran,
@@ -2043,19 +2224,20 @@ struct LastMeta {
 /// The last `meta` record's usage fields, or None when the last line is not a
 /// `meta`.
 fn read_last_meta_usage(file: &mut File) -> Option<LastMeta> {
-    let last_line = read_last_line(file)?;
-    let Ok(ScanUsageRecord::Meta {
-        usage_by_spec,
-        usage_by_model,
-        token_usage,
-    }) = serde_json::from_slice(&last_line)
-    else {
-        return None;
-    };
-    Some(LastMeta {
-        usage_by_spec,
-        usage_by_model,
-        total: token_usage.map_or_default(StoredTokenUsage::from),
+    read_tail(file, false, |last_line| {
+        let Ok(ScanUsageRecord::Meta {
+            usage_by_spec,
+            usage_by_model,
+            token_usage,
+        }) = serde_json::from_slice(last_line)
+        else {
+            return None;
+        };
+        Some(LastMeta {
+            usage_by_spec,
+            usage_by_model,
+            total: token_usage.map_or_default(StoredTokenUsage::from),
+        })
     })
 }
 
@@ -2129,7 +2311,14 @@ fn locate_session_file(dir: &Path, id: MakiId) -> Option<PathBuf> {
     find_legacy_files(dir, id).into_iter().next()
 }
 
-fn load_session_at<M, U, T>(path: &Path) -> Result<Session<M, U, T>, SessionError>
+fn require_same_id(log_id: MakiId, given_id: MakiId) -> Result<(), SessionError> {
+    if log_id != given_id {
+        return Err(SessionError::IdMismatch { log_id, given_id });
+    }
+    Ok(())
+}
+
+fn load_session_at<M, U, T>(path: &Path, id: MakiId) -> Result<Session<M, U, T>, SessionError>
 where
     M: DeserializeOwned,
     U: DeserializeOwned + Default,
@@ -2138,6 +2327,7 @@ where
     let data = fs::read(path).map_err(StorageError::from)?;
     let _intern = crate::intern::Scope::enter();
     let mut session: Session<M, U, T> = load_jsonl(&data, &path.display().to_string())?;
+    require_same_id(session.id, id)?;
     session.title = normalize_title(&session.title);
     Ok(session)
 }
@@ -2275,6 +2465,9 @@ where
     /// plan is copied into a file of its own, or planning in one would write
     /// over the other's.
     pub fn fork(mut self, id: MakiId, cwd: &str, storage: &StateDir) -> Result<Self, StorageError> {
+        if self.meta.external.is_some() {
+            return Err(StorageError::ExternalFork);
+        }
         self.meta.queued_messages.clear();
         if let Some(plan_path) = &mut self.meta.plan_path {
             let own_path = plans::new_plan_path(storage)?;
@@ -2634,7 +2827,7 @@ where
         if !path.exists() {
             return Ok(None);
         }
-        load_session_at(&path).map(Some)
+        load_session_at(&path, id).map(Some)
     }
 
     /// When the session began, from its header record alone. `None` when the
@@ -2689,11 +2882,25 @@ where
         let Some(path) = locate_session_file(dir, id) else {
             return Err(StorageError::NotFound(id.to_string()).into());
         };
-        let session = load_session_at::<M, U, T>(&path)?;
+        let session = load_session_at::<M, U, T>(&path, id)?;
         if path != jsonl_path(dir, id) {
             migrate_legacy(dir, &session, claim);
         }
         Ok(session)
+    }
+
+    pub fn into_native(self) -> Result<Self, SessionError> {
+        if self.meta.external.is_some() {
+            return Err(SessionError::ExternalInNative);
+        }
+        Ok(self)
+    }
+
+    pub fn list_native(
+        cwd: Option<&str>,
+        dir: &StateDir,
+    ) -> Result<Vec<SessionSummary>, SessionError> {
+        sorted_headers(cwd, &dir.ensure_subdir(SESSIONS_DIR)?, true)
     }
 
     pub fn list(cwd: &str, dir: &StateDir) -> Result<Vec<SessionSummary>, SessionError> {
@@ -2702,9 +2909,7 @@ where
     }
 
     pub fn list_in(cwd: &str, dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut summaries = scan_headers(Some(cwd), dir)?;
-        summaries.sort_unstable_by_key(|s| Reverse(s.updated_at));
-        Ok(summaries)
+        sorted_headers(Some(cwd), dir, false)
     }
 
     pub fn list_all(dir: &StateDir) -> Result<Vec<SessionSummary>, SessionError> {
@@ -2713,9 +2918,7 @@ where
     }
 
     pub fn list_all_in(dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
-        let mut summaries = scan_headers(None, dir)?;
-        summaries.sort_unstable_by_key(|s| Reverse(s.updated_at));
-        Ok(summaries)
+        sorted_headers(None, dir, false)
     }
 
     /// What `--continue` resolves to. The id comes from headers alone, so the
@@ -2743,6 +2946,32 @@ where
         latest_id_in(cwd, &dir.ensure_subdir(SESSIONS_DIR)?)
     }
 
+    pub fn latest_for_agent(
+        cwd: &str,
+        agent: &str,
+        plugin: Option<&str>,
+        profile: Option<&str>,
+        dir: &StateDir,
+    ) -> Result<Option<MakiId>, SessionError> {
+        let sessions = dir.ensure_subdir(SESSIONS_DIR)?;
+        let focused = load_cwd_index(&sessions)
+            .get(cwd)
+            .and_then(|id| id.parse().ok());
+        let matches = scan_matching(&sessions, |header, modified| {
+            (header.cwd == cwd
+                && header.agent == agent
+                && plugin.is_none_or(|p| header.plugin == p)
+                && profile.is_none_or(|p| header.profile.as_deref() == Some(p)))
+            .then_some((
+                Some(header.id) == focused,
+                header.updated_at,
+                modified,
+                header.id,
+            ))
+        })?;
+        Ok(matches.into_iter().max().map(|(_, _, _, id)| id))
+    }
+
     /// Reads a session another process may be writing, to copy it. Takes no
     /// lock and never writes: a legacy file stays for its owner to migrate, and
     /// a torn last line is dropped in memory like on any load.
@@ -2753,7 +2982,7 @@ where
     pub fn read_only_from(id: MakiId, dir: &Path) -> Result<Self, SessionError> {
         let path =
             locate_session_file(dir, id).ok_or_else(|| StorageError::NotFound(id.to_string()))?;
-        load_session_at(&path)
+        load_session_at(&path, id)
     }
 
     /// `typed` stands in for the first message's text, which may hold a
@@ -2823,10 +3052,10 @@ mod tests {
         next_epoch, update_cwd_index, write_full_session,
     };
     use super::{
-        ArchiveWindow, HistorySnapshot, LOG_FORMAT_VERSION, NEWER_LOG_FORMAT,
-        OLDEST_LOG_FORMAT_VERSION, SCAN_CACHE_FILE, Session, SessionClaim, SessionError,
-        SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource, check_log_format,
-        scan_usage,
+        ArchiveWindow, EXTERNAL_LOG_FORMAT, ExternalIdentity, ExternalMeta, HistorySnapshot,
+        LOG_FORMAT_VERSION, NATIVE_LOG_FORMAT, NEWER_LOG_FORMAT, OLDEST_LOG_FORMAT_VERSION,
+        SCAN_CACHE_FILE, Session, SessionClaim, SessionError, SessionLog, SessionMeta,
+        StorageError, StoredWriters, TitleSource, check_log_format, scan_usage,
     };
     use crate::StateDir;
     use crate::frame::PromptFacts;
@@ -3150,12 +3379,15 @@ mod tests {
     }
 
     #[test]
-    fn read_last_line_returns_the_only_line_of_a_single_line_file() {
+    fn read_tail_returns_the_only_line_of_a_single_line_file() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("one.jsonl");
         fs::write(&path, b"hello\n").unwrap();
         let mut file = fs::File::open(&path).unwrap();
-        assert_eq!(super::read_last_line(&mut file), Some(b"hello".to_vec()));
+        assert_eq!(
+            super::read_tail(&mut file, false, |line| Some(line.to_vec())),
+            Some(b"hello".to_vec())
+        );
     }
     #[test]
     fn scan_usage_rekeys_legacy_bare_models() {
@@ -4035,11 +4267,13 @@ mod tests {
         assert!(!archive_dir_for(dir, session.id).exists());
     }
 
-    #[test]
-    fn archived_file_round_trips() {
+    #[test_case(false; "native")]
+    #[test_case(true; "external")]
+    fn archived_file_round_trips(external: bool) {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path();
         let mut session: TestSession = Session::new("model", "/p");
+        session.meta.external = external.then(|| external_meta(&session.cwd));
         let pre: Vec<Value> = (0..3).map(|i| user_message(&format!("turn {i}"))).collect();
         for msg in &pre {
             session.push_message(msg.clone());
@@ -4059,6 +4293,14 @@ mod tests {
         .unwrap();
         let archived = TestSession::load_from(session.id, scratch.path()).unwrap();
         assert_eq!(archived.messages(), pre.as_slice());
+        assert_eq!(archived.meta.external, session.meta.external);
+        if external {
+            let storage = StateDir::from_path(scratch.path().to_path_buf());
+            assert!(matches!(
+                archived.fork(MakiId::generate(), &session.cwd, &storage),
+                Err(StorageError::ExternalFork)
+            ));
+        }
     }
 
     /// Nothing prunes an archive any more, so every shrink rewrite leaves its
@@ -4621,6 +4863,7 @@ mod tests {
         session.push_message(user_message("hi"));
 
         let claim = SessionClaim::acquire_in(session.id, dir).expect("an unprotected claim");
+        assert!(!claim.is_locked());
         session.save_to(&claim, dir).unwrap();
 
         assert_eq!(
@@ -5109,6 +5352,133 @@ mod tests {
         assert!(!meta.fast);
         assert!(!meta.workflow);
         assert!(meta.yolo.is_none());
+    }
+
+    fn external_meta(cwd: &str) -> ExternalMeta {
+        ExternalMeta {
+            identity: ExternalIdentity {
+                agent: "fake".into(),
+                plugin: "driver".into(),
+                profile: "read".into(),
+                ..Default::default()
+            },
+            project: cwd.into(),
+            status: "completed".into(),
+            remote_id: Some("local-only".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test_case(false, "@driver/fake"; "no_owner")]
+    #[test_case(true, "@other/fake"; "wrong_plugin")]
+    #[test_case(true, "@driver/other"; "wrong_agent")]
+    fn external_route_requires_matching_metadata(external: bool, model: &str) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new(model, "/project");
+        session.meta.external = external.then(|| external_meta(&session.cwd));
+        session.push_message(user_message("saved"));
+        assert!(matches!(
+            session.save_to(&claim_for(dir, &session), dir),
+            Err(SessionError::ExternalIdentity)
+        ));
+    }
+
+    #[test_case(true; "external")]
+    #[test_case(false; "native")]
+    fn copied_session_cannot_use_another_ids_claim(external: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut original: TestSession = Session::new("", "/project");
+        original.meta.external = external.then(|| external_meta(&original.cwd));
+        original.save_to(&claim_for(dir, &original), dir).unwrap();
+        let copy = MakiId::generate();
+        fs::copy(jsonl_path(dir, original.id), jsonl_path(dir, copy)).unwrap();
+        assert!(matches!(
+            TestSession::claim_and_load_from(copy, dir),
+            Err(SessionError::IdMismatch { log_id, given_id })
+                if log_id == original.id && given_id == copy
+        ));
+        assert!(matches!(
+            TestSession::read_only_from(copy, dir),
+            Err(SessionError::IdMismatch { .. })
+        ));
+        assert_eq!(TestSession::list_all_in(dir).unwrap().len(), 1);
+    }
+
+    #[test_case(Some("driver"), true; "canonical")]
+    #[test_case(None, true; "agent")]
+    #[test_case(Some("other"), false; "unavailable_owner")]
+    fn latest_for_agent_prefers_the_focused_session(plugin: Option<&str>, available: bool) {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_owned());
+        let dir = storage.ensure_subdir(SESSIONS_DIR).unwrap();
+        let mut first: TestSession = Session::new("@driver/fake", "/project");
+        first.meta.external = Some(external_meta(&first.cwd));
+        let mut second: TestSession = Session::new(&first.model, &first.cwd);
+        second.meta.external.clone_from(&first.meta.external);
+        save_with_time(&mut first, &dir, 1);
+        save_with_time(&mut second, &dir, 2);
+        claim_in(&storage, &first).mark_latest(&first.cwd).unwrap();
+        assert_eq!(
+            TestSession::latest_for_agent(&first.cwd, "fake", plugin, Some("read"), &storage)
+                .unwrap(),
+            available.then_some(first.id)
+        );
+    }
+
+    #[test_case(r#"{"t":"meta","external":"#; "truncated_meta")]
+    #[test_case(r#"{"t":"msg","d":"unsettled"}"#; "message_without_meta")]
+    fn incomplete_external_append_cannot_resume(tail: &str) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("", "/project");
+        session.meta.external = Some(external_meta(&session.cwd));
+        session.push_message(user_message("saved"));
+        session.save_to(&claim_for(dir, &session), dir).unwrap();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(jsonl_path(dir, session.id))
+            .unwrap();
+        write!(file, "{tail}").unwrap();
+        let listed = TestSession::list_in(&session.cwd, dir).unwrap();
+        assert_eq!(listed.first().map(|s| s.id), Some(session.id));
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.messages().first(), session.messages().first());
+        let meta = loaded.meta.external.unwrap();
+        assert_eq!(meta.remote_id, None);
+        assert_eq!(meta.status, "interrupted");
+    }
+
+    #[test_case(true; "external")]
+    #[test_case(false; "native")]
+    fn backend_log_version_survives_append_and_rewrite(external: bool) {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("", "/project");
+        session.meta.external = external.then(|| external_meta(&session.cwd));
+        let mut log = SessionLog::rewrite(dir, &claim_for(dir, &session), &session).unwrap();
+        session.set_title("changed".into());
+        write_through(&mut log, dir, &session);
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.external, session.meta.external);
+        SessionLog::rewrite(dir, &claim_for(dir, &loaded), &loaded).unwrap();
+        let path = jsonl_path(dir, session.id);
+        let data = fs::read_to_string(&path).unwrap();
+        let header = data.lines().next().unwrap();
+        let v = if external {
+            EXTERNAL_LOG_FORMAT
+        } else {
+            NATIVE_LOG_FORMAT
+        };
+        assert_eq!(serde_json::from_str::<Value>(header).unwrap()["v"], v);
+        if external {
+            fs::write(path, header).unwrap();
+            assert!(matches!(
+                TestSession::load_from(session.id, dir),
+                Err(SessionError::ExternalIdentity)
+            ));
+        }
     }
 
     #[test]

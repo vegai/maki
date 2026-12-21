@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
-use crate::provider::{ModelBatch, ProviderStatus, build_registry, fetch_built, provider_of};
+use crate::provider::{
+    ModelBatch, ProviderStatus, build_registry, fetch_built, provider_of, retain_native_models,
+};
 use crate::providers::custom;
 use crate::spec::ProviderRegistry;
 
@@ -219,7 +221,7 @@ async fn replay(path: &Path, policy: &ModelPolicy, fingerprint: &str, now_ms: u6
     // The policy is applied on replay, not trusted from the cache file:
     // exclusions can change between runs.
     let mut specs = cache.specs;
-    specs.retain(|spec| policy.allows(spec));
+    retain_native_models(&mut specs, policy);
     specs
 }
 
@@ -343,7 +345,13 @@ mod tests {
 
     #[tokio::test]
     async fn replay_applies_current_policy() {
-        let (_dir, path) = cache_file(&["kept/model-a", "banned/model-b", "kept/model-c"]);
+        let (_dir, path) = cache_file(&[
+            "kept/model-a",
+            "@kept/model-a",
+            "@removed/agent",
+            "banned/model-b",
+            "kept/model-c",
+        ]);
         let policy = ModelPolicy::new(&[], &["banned/*".to_string()]).unwrap();
         assert_eq!(
             replay(&path, &policy, FINGERPRINT, NOW).await,

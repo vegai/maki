@@ -1647,6 +1647,16 @@ pub fn auth_providers() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The credential state established at registration, without running auth hooks.
+pub(crate) fn startup_candidate(slug: &str) -> Option<bool> {
+    entry(slug).map(|entry| {
+        !matches!(
+            *entry.auth.keys.lock().unwrap(),
+            DeclaredKeys::Missing { .. }
+        )
+    })
+}
+
 pub fn is_registered(slug: &str) -> bool {
     entries().contains_key(slug)
 }

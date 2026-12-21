@@ -1,3 +1,4 @@
+use std::env;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -12,10 +13,11 @@ use tracing::{debug, warn};
 
 use maki_config::ModelPolicy;
 use maki_storage::StateDir;
+use maki_storage::auth::{load_provider_credentials, load_tokens};
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
 
-use crate::model::{Model, ModelInfo};
+use crate::model::{EXTERNAL_PREFIX, Model, ModelInfo};
 use crate::model_registry::{discovery_complete, set_known_models};
 use crate::providers::catalog::{
     ProviderData, available_if_warm, catalog_providers_if_available, shared_catalog, try_create,
@@ -224,21 +226,42 @@ pub(crate) fn provider_of(spec: &str) -> &str {
     spec.split_once('/').map_or(spec, |(provider, _)| provider)
 }
 
-/// The offline twin of [`fetch_all_models`]. It never waits for the catalog
-/// download, so catalog-backed providers only show up once the catalog has
-/// warmed in the background.
-pub fn available_model_specs(policy: &ModelPolicy) -> Vec<String> {
-    let mut specs: Vec<String> = ProviderRegistry::all()
+pub(crate) fn retain_native_models(specs: &mut Vec<String>, policy: &ModelPolicy) {
+    specs.retain(|spec| !spec.starts_with(EXTERNAL_PREFIX) && policy.allows(spec));
+}
+
+/// Local picker candidates before native services start. No provider, hook or network access.
+pub fn startup_model_specs(storage: &StateDir, policy: &ModelPolicy) -> Vec<String> {
+    let mut specs = registry_model_specs(|provider| {
+        plugin::startup_candidate(provider.slug).unwrap_or_else(|| {
+            env::var_os(provider.api_key_env).is_some_and(|key| !key.is_empty())
+                || load_provider_credentials(storage, provider.slug).is_some()
+                || load_tokens(storage, provider.slug).is_some()
+        })
+    });
+    specs.extend(custom::declared_model_specs());
+    retain_native_models(&mut specs, policy);
+    specs
+}
+
+fn registry_model_specs(available: impl Fn(&ProviderSpec) -> bool) -> Vec<String> {
+    ProviderRegistry::all()
         .into_iter()
-        .filter(|m| !m.catalog_is_authoritative)
-        .filter(|m| provider_available_offline(m.slug))
+        .filter(|m| !m.catalog_is_authoritative && available(m))
         .flat_map(|m| {
             m.models()
                 .iter()
                 .flat_map(|entry| entry.prefixes.iter())
                 .map(move |p| format!("{}/{}", m.slug, p))
         })
-        .collect();
+        .collect()
+}
+
+/// The offline twin of [`fetch_all_models`]. It never waits for the catalog
+/// download, so catalog-backed providers only show up once the catalog has
+/// warmed in the background.
+pub fn available_model_specs(policy: &ModelPolicy) -> Vec<String> {
+    let mut specs = registry_model_specs(|provider| provider_available_offline(provider.slug));
     for spec in custom::declared_model_specs() {
         if !specs.contains(&spec) {
             specs.push(spec);
@@ -266,7 +289,7 @@ pub fn available_model_specs(policy: &ModelPolicy) -> Vec<String> {
             }
         }
     }
-    specs.retain(|spec| policy.allows(spec));
+    retain_native_models(&mut specs, policy);
     specs
 }
 
@@ -342,7 +365,7 @@ pub(crate) async fn fetch_built(
     }));
 
     while let Some(mut batch) = rx.recv().await {
-        batch.models.retain(|spec| policy.allows(spec));
+        retain_native_models(&mut batch.models, policy);
         on_ready(batch);
     }
 }

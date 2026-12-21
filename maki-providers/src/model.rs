@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use jiff::Timestamp;
 use maki_config::ModelPolicy;
+pub use maki_storage::sessions::EXTERNAL_PREFIX;
 use maki_storage::sessions::{
     Effort, MIN_THINKING_BUDGET, StoredTokenUsage, THINKING_ADAPTIVE, THINKING_OFF,
 };
@@ -41,6 +42,31 @@ pub const FACT_SOURCE_LIKE: &str = "like";
 pub const FACT_SOURCE_CATALOG: &str = "catalog";
 pub const FACT_SOURCE_DEFAULT: &str = "default";
 pub const FACT_SOURCE_SESSION: &str = "session";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecutionTarget<'a> {
+    Native(&'a str),
+    External { plugin: &'a str, agent: &'a str },
+}
+
+impl<'a> ExecutionTarget<'a> {
+    pub fn parse(spec: &'a str) -> Result<Self, ModelError> {
+        let Some(route) = spec.strip_prefix(EXTERNAL_PREFIX) else {
+            return Ok(Self::Native(spec));
+        };
+        let (plugin, agent) = route.rsplit_once('/').ok_or(ModelError::InvalidFormat)?;
+        if plugin.split('/').chain([agent]).any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        }) || agent == "native"
+        {
+            return Err(ModelError::InvalidFormat);
+        }
+        Ok(Self::External { plugin, agent })
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelError {
@@ -1283,6 +1309,9 @@ impl Model {
     }
 
     pub fn from_spec(spec: &str) -> Result<Self, ModelError> {
+        if spec.starts_with(EXTERNAL_PREFIX) {
+            return Err(ModelError::InvalidFormat);
+        }
         let (slug, model_id) = spec.split_once('/').ok_or(ModelError::InvalidFormat)?;
 
         // The first two never fight over a slug. A plugin can't register a
@@ -1693,6 +1722,8 @@ mod tests {
     }
 
     #[test_case("no-slash-here", ModelError::InvalidFormat ; "invalid_format")]
+    #[test_case("@openai/gpt-4", ModelError::InvalidFormat ; "external_name_matches_native")]
+    #[test_case("@global/init.lua/fake", ModelError::InvalidFormat ; "external_init_owner")]
     #[test_case("foobar/gpt-4", ModelError::UnsupportedProvider("foobar".into()) ; "unsupported_provider")]
     fn from_spec_errors(spec: &str, expected: ModelError) {
         let err = Model::from_spec(spec).unwrap_err();

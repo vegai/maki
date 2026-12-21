@@ -8,7 +8,8 @@ use maki_storage::StateDir;
 use maki_storage::frame::StoredFrame;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{
-    SAVE_FAILED, Session, SessionClaim, SessionError, SessionMeta, StoredMode, StoredThinking,
+    ExternalIdentity, SAVE_FAILED, Session, SessionClaim, SessionError, SessionMeta, StoredMode,
+    StoredThinking,
 };
 use thiserror::Error;
 use tracing::warn;
@@ -62,6 +63,7 @@ pub fn save_new(
 /// `maki.session.read` answer with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionHeader {
+    pub external: Option<ExternalIdentity>,
     pub cwd: String,
     /// Empty until a turn picks one.
     pub model: String,
@@ -79,6 +81,7 @@ pub struct SessionHeader {
 impl SessionHeader {
     pub fn of(session: &StoredSession) -> Self {
         Self {
+            external: session.meta.external.as_ref().map(|e| e.identity.clone()),
             cwd: session.cwd.clone(),
             model: session.model.clone(),
             title: session.title.clone(),

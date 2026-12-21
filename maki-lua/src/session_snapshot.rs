@@ -8,7 +8,7 @@ use maki_agent::session::{SessionHeader, StoredSession};
 use maki_agent::{AgentEvent, Envelope};
 use maki_providers::{TokenUsage, add_cost};
 use maki_storage::id::MakiId;
-use maki_storage::sessions::StoredMode;
+use maki_storage::sessions::{ExternalIdentity, StoredMode};
 use serde::Serialize;
 
 use crate::EventHandle;
@@ -23,6 +23,8 @@ pub const STATUS_STORED: &str = "stored";
 
 #[derive(Serialize)]
 pub struct SessionSnapshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalIdentity>,
     pub id: String,
     /// Working directory the session runs against.
     pub cwd: String,
@@ -94,6 +96,7 @@ impl SessionSnapshot {
             cwd: header.cwd,
             title: Some(header.title),
             model: header.model,
+            external: header.external,
             mode: match header.mode {
                 Some(StoredMode::Plan) => MODE_PLAN,
                 _ => MODE_BUILD,
@@ -221,6 +224,7 @@ impl HeadlessSnapshot {
             let mode = mode();
             let totals = lock(&totals);
             serde_json::to_value(SessionSnapshot {
+                external: None,
                 id: meta.id.clone(),
                 cwd: meta.cwd.clone(),
                 title: None,

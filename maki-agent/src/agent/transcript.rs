@@ -12,9 +12,12 @@ use std::mem;
 use std::slice;
 use std::sync::Arc;
 
+use maki_providers::model::EXTERNAL_PREFIX;
 use maki_providers::{ContentBlock, Message, Role, TokenUsage};
 use maki_storage::frame::{PromptFacts, StoredFrame};
-use maki_storage::sessions::{StoredMode, StoredThinking, ThinkingParseError, normalize_title};
+use maki_storage::sessions::{
+    ExternalIdentity, ExternalMeta, StoredMode, StoredThinking, ThinkingParseError, normalize_title,
+};
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
@@ -26,6 +29,7 @@ use crate::session::{SessionHeader, StoredSession};
 /// Versions the envelope only. Messages inside it grow additively forever,
 /// so nothing here moves with the session log format.
 const FORMAT: u32 = 1;
+const EXTERNAL_FORMAT: u32 = 2;
 const CONTENT_KEY: &str = "content";
 
 pub const NEWER_FORMAT: &str = "exported by a newer maki";
@@ -46,6 +50,8 @@ pub struct Transcript {
     /// not be ignored is exactly what bumps it.
     #[serde(default = "current_format", deserialize_with = "known_format")]
     pub format: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalIdentity>,
     /// Stored as given and resolved when the session opens, like any resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -81,9 +87,9 @@ fn current_format() -> u32 {
 
 fn known_format<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
     let found = u32::deserialize(deserializer)?;
-    if found > FORMAT {
+    if found > EXTERNAL_FORMAT {
         return Err(de::Error::custom(format!(
-            "{NEWER_FORMAT} (format {found}, this build reads up to {FORMAT})"
+            "{NEWER_FORMAT} (format {found}, this build reads up to {EXTERNAL_FORMAT})"
         )));
     }
     Ok(found)
@@ -103,6 +109,10 @@ fn location(message: usize, block: Option<usize>) -> String {
 /// way.
 #[derive(Debug, thiserror::Error)]
 pub enum TranscriptError {
+    #[error("external transcript requires an agent identity")]
+    MissingIdentity,
+    #[error("external model does not match the transcript owner")]
+    WrongOwner,
     #[error("{at}: tool_use {id:?} {NO_TOOL_RESULT}")]
     MissingToolResult { at: String, id: String },
     #[error("{at}: {block} {MISPLACED_BLOCK} {role}")]
@@ -138,6 +148,17 @@ impl Transcript {
     /// bug fails loudly instead of changing what the model saw. Thinking goes:
     /// it is bound to the origin's prefix, which no fresh frame can match.
     pub fn into_session(self, mut base: StoredSession) -> Result<StoredSession, TranscriptError> {
+        if self.format == EXTERNAL_FORMAT && self.external.is_none() {
+            return Err(TranscriptError::MissingIdentity);
+        }
+        if let Some(spec) = self
+            .model
+            .as_deref()
+            .filter(|s| s.starts_with(EXTERNAL_PREFIX))
+            && !self.external.as_ref().is_some_and(|owner| owner.owns(spec))
+        {
+            return Err(TranscriptError::WrongOwner);
+        }
         let thinking = self
             .thinking
             .as_deref()
@@ -154,7 +175,17 @@ impl Transcript {
             self.facts
                 .map(|facts| Arc::new(StoredFrame::facts_only(facts))),
         );
-        if let Some(model) = self.model.filter(|model| !model.trim().is_empty()) {
+        let model = self.model.filter(|model| !model.trim().is_empty());
+        if let Some(identity) = self.external {
+            base.set_model(model.filter(|m| identity.owns(m)).unwrap_or_default());
+            base.set_frame(None);
+            base.meta.external = Some(ExternalMeta {
+                identity,
+                project: base.cwd.clone(),
+                status: "imported".into(),
+                ..ExternalMeta::default()
+            });
+        } else if let Some(model) = model {
             base.set_model(model);
         }
         let meta = &mut base.meta;
@@ -202,8 +233,18 @@ impl SessionExport {
     pub fn envelope(&self) -> Transcript {
         let header = &self.header;
         Transcript {
-            format: FORMAT,
-            model: (!header.model.is_empty()).then(|| header.model.clone()),
+            format: if header.external.is_some() {
+                EXTERNAL_FORMAT
+            } else {
+                FORMAT
+            },
+            external: header.external.clone(),
+            model: (!header.model.is_empty()
+                && header
+                    .external
+                    .as_ref()
+                    .is_none_or(|owner| owner.owns(&header.model)))
+            .then(|| header.model.clone()),
             mode: header.mode,
             thinking: header.thinking.map(|thinking| thinking.to_string()),
             fast: Some(header.fast),
@@ -796,9 +837,49 @@ mod tests {
         assert!(error.starts_with(&format!("{at}: ")), "{error}");
     }
 
+    #[test_case("", ""; "legacy")]
+    #[test_case(MODEL, ""; "discard_native_placeholder")]
+    #[test_case("@driver/fake", "@driver/fake"; "preserve_route")]
+    fn external_export_drops_attachment_authority(model: &str, expected: &str) {
+        let mut session = origin_session();
+        session.set_model(model.to_owned());
+        session.meta.external = Some(ExternalMeta {
+            identity: ExternalIdentity {
+                agent: "fake".into(),
+                plugin: "driver".into(),
+                profile: "read".into(),
+                ..Default::default()
+            },
+            project: session.cwd.clone(),
+            status: "completed".into(),
+            remote_id: Some("private-id".into()),
+            artifacts: vec!["private-review".into()],
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&SessionExport::stored(session)).unwrap();
+        assert!(!json.contains("private-id"));
+        assert!(!json.contains("private-review"));
+        let doc = serde_json::from_str::<Transcript>(&json).unwrap();
+        let imported = doc.into_session(StoredSession::new("", "/other")).unwrap();
+        let external = imported.meta.external.unwrap();
+        assert_eq!(external.project, "/other");
+        assert_eq!(external.remote_id, None);
+        assert_eq!(imported.model, expected);
+    }
+
+    #[test]
+    fn an_external_route_cannot_import_as_native() {
+        let mut doc = messages_only(Vec::new());
+        doc.model = Some("@driver/fake".into());
+        assert!(matches!(
+            doc.into_session(blank()),
+            Err(TranscriptError::WrongOwner)
+        ));
+    }
+
     #[test]
     fn newer_format_is_refused() {
-        let document = json!({ "format": FORMAT + 1, "messages": [] });
+        let document = json!({ "format": EXTERNAL_FORMAT + 1, "messages": [] });
         let error = serde_json::from_value::<Transcript>(document).unwrap_err();
         assert!(error.to_string().contains(NEWER_FORMAT), "{error}");
     }

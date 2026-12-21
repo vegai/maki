@@ -24,15 +24,19 @@ pub struct InputHistory {
 
 impl Default for InputHistory {
     fn default() -> Self {
-        Self {
-            entries: VecDeque::new(),
-            max_entries: MAX_ENTRIES,
-            file: None,
-        }
+        Self::in_memory(MAX_ENTRIES)
     }
 }
 
 impl InputHistory {
+    pub fn in_memory(max_entries: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_entries,
+            file: None,
+        }
+    }
+
     pub fn load(dir: &StateDir, cwd: &Path, max_entries: usize) -> Self {
         let file = history_path(dir, cwd);
         let mut history = Self {
@@ -50,8 +54,7 @@ impl InputHistory {
         history
     }
 
-    /// A history with no file behind it (the [`Default`] one tests build) has
-    /// nowhere to go, so saving it is a no-op rather than an error.
+    /// In-memory histories are reconstructed from their session transcript.
     pub fn save(&self) -> Result<(), StorageError> {
         let Some(file) = &self.file else {
             return Ok(());
@@ -71,7 +74,7 @@ impl InputHistory {
     }
 
     fn push_inner(&mut self, entry: String) {
-        if self.entries.back().is_some_and(|last| *last == entry) {
+        if self.max_entries == 0 || self.entries.back().is_some_and(|last| *last == entry) {
             return;
         }
         if self.entries.len() == self.max_entries {
@@ -194,9 +197,15 @@ mod tests {
         assert_eq!(loaded.get(0), Some("entry3"));
     }
 
-    #[test]
-    fn a_history_with_no_file_saves_nowhere() {
-        let history = InputHistory::default();
+    #[test_case(0, None; "disabled")]
+    #[test_case(1, Some("second"); "latest_only")]
+    #[test_case(2, Some("first"); "both_prompts")]
+    fn in_memory_history_respects_capacity(limit: usize, first: Option<&str>) {
+        let mut history = InputHistory::in_memory(limit);
+        history.push("first".into());
+        history.push("second".into());
+        assert_eq!(history.get(0), first);
+        assert_eq!(history.len(), limit);
         history.save().unwrap();
     }
 

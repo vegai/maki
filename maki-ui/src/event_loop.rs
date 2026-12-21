@@ -2139,6 +2139,7 @@ impl<'t> EventLoop<'t> {
         let rt = &self.sessions[idx];
         let app = &rt.app;
         let snapshot = SessionSnapshot {
+            external: None,
             id: rt.id().to_string(),
             cwd: app.state.session.cwd.clone(),
             title: Some(app.state.session.title.clone()),

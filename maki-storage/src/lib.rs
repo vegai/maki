@@ -66,6 +66,8 @@ impl StateDir {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    #[error("external sessions cannot be forked")]
+    ExternalFork,
     #[error("home directory not found")]
     HomeNotSet,
     #[error(transparent)]

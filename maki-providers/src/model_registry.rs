@@ -98,6 +98,10 @@ pub fn record_context_window(provider: &str, model_id: &str, window: u32) {
     }
 }
 
+pub fn assigned(tier: ModelTier) -> Option<String> {
+    read().overrides.get(&tier).cloned()
+}
+
 /// Tiers whose override points at `spec`, in descending tier order.
 pub fn override_tiers(spec: &str) -> Vec<ModelTier> {
     read().override_tiers(spec)

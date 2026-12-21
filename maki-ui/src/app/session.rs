@@ -255,6 +255,7 @@ impl App {
         let (draft, writers) = self.main_draft();
         let has_draft = !draft.is_empty();
         SessionMeta {
+            external: state.session.meta.external.clone(),
             mode: Some(state.mode.into()),
             plan_path: state.plan.path().map(|p| p.to_string_lossy().into_owned()),
             plan_written: state.plan.is_ready(),
@@ -565,6 +566,7 @@ impl App {
             &self.storage,
         );
         open.session.meta = SessionMeta {
+            external: None,
             mode: Some(self.state.mode.into()),
             thinking: Some(self.state.thinking_intent().into()),
             fast: self.state.fast_intent(),
