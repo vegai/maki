@@ -2095,16 +2095,19 @@ impl App {
         Ok(())
     }
 
+    fn set_cli_window(&mut self, gauge: Option<(u64, u64)>) {
+        if let Some(meta) = &mut self.state.session_mut().meta.external {
+            let usage = meta.last_usage.get_or_insert_default();
+            (usage.used, usage.size) = gauge.unzip();
+        }
+    }
+
     fn finish_compact(&mut self, result: Option<Outcome>, cancelled: bool) -> Result<()> {
         self.state.cli_mut().notice = match result {
             Some(outcome) if outcome.status == Status::Completed && !cancelled => {
                 let gauge = outcome.usage.and_then(|usage| usage.used.zip(usage.size));
                 let before = self.usage().and_then(|usage| usage.used);
-                if let Some(meta) = &mut self.state.session_mut().meta.external {
-                    let usage = meta.last_usage.get_or_insert_default();
-                    usage.used = gauge.map(|(used, _)| used);
-                    usage.size = gauge.map(|(_, size)| size);
-                }
+                self.set_cli_window(gauge);
                 self.save()?;
                 match (before, gauge) {
                     (Some(old), Some((new, _))) => format!("{COMPACTED}   {old} → {new} tokens"),
@@ -2160,8 +2163,6 @@ impl App {
         {
             bail!(CONTROL_BUSY);
         }
-        cli.review.text.clear();
-        cli.review.offer = None;
         if cli.turn.is_some() {
             if self.queue.len() >= QUEUE_LIMIT {
                 bail!("external input queue is full");
@@ -2169,21 +2170,12 @@ impl App {
             self.queue.push(text, writers);
             return Ok(());
         }
-        let session = self.state.session_mut();
-        let previous = session.messages().len();
-        session.push_message(Message::user(text.clone()));
-        session.update_title_if_default(None);
-        if let Some(meta) = &mut session.meta.external {
-            meta.status = "interrupted".into();
-            meta.last_usage = None;
-            meta.last_tools.clear();
-        }
+        self.save_prompt(&text)?;
+        let cli = self.state.cli_mut();
+        cli.review.text.clear();
+        cli.review.offer = None;
+        cli.tools.clear();
         self.chats[0].messages_panel.enable_auto_scroll();
-        self.state.cli_mut().tools.clear();
-        if let Err(err) = self.save() {
-            self.state.session_mut().truncate_messages(previous);
-            return Err(err);
-        }
         self.chats[0]
             .messages_panel
             .push(DisplayMessage::new(DisplayRole::User, visible(&text)));
@@ -2200,6 +2192,29 @@ impl App {
         }
         self.state.cli_mut().notice.clear();
         Ok(())
+    }
+
+    fn save_prompt(&mut self, text: &str) -> Result<()> {
+        let session = self.state.session_mut();
+        let previous = session.messages().len();
+        let title = session.title.clone();
+        let prior = session.meta.external.as_mut().map(|meta| {
+            (
+                mem::replace(&mut meta.status, "interrupted".into()),
+                meta.last_usage.take(),
+                mem::take(&mut meta.last_tools),
+            )
+        });
+        session.push_message(Message::user(text.to_owned()));
+        session.update_title_if_default(None);
+        self.save().inspect_err(|_| {
+            let session = self.state.session_mut();
+            session.truncate_messages(previous);
+            session.set_title(title);
+            if let (Some(meta), Some(prior)) = (&mut session.meta.external, prior) {
+                (meta.status, meta.last_usage, meta.last_tools) = prior;
+            }
+        })
     }
 
     fn progress(&mut self, event: Event) {
@@ -2246,6 +2261,7 @@ impl App {
             }
             Event::Progress(Progress::Compaction { active }) => {
                 if active {
+                    self.set_cli_window(None);
                     self.state.cli_mut().notice = COMPACTING.into();
                 } else if self.state.cli().notice == COMPACTING {
                     self.state.cli_mut().notice.clear();
@@ -3067,10 +3083,19 @@ maki.agent.register({
         let (_host, _dir, mut tabs) = echo_tabs().await;
         let tab = tabs.entries[0].app_mut();
         tab.send("first".into()).unwrap();
+        tab.progress(AgentEvent::Progress(Progress::Usage {
+            usage: Usage {
+                used: Some(98),
+                size: Some(100),
+                cached_read_tokens: Some(23),
+                ..Default::default()
+            },
+        }));
         tab.progress(AgentEvent::Progress(Progress::Compaction { active: true }));
         assert_eq!(tab.state.cli().notice, COMPACTING);
-        tab.progress(AgentEvent::Progress(Progress::Compaction { active: false }));
-        assert!(tab.state.cli().notice.is_empty() && tab.state.cli().tools.is_empty());
+        assert_eq!(tab.usage().unwrap().used, None);
+        assert_eq!(tab.usage().unwrap().size, None);
+        assert_eq!(tab.usage().unwrap().cached_read_tokens, Some(23));
         tab.progress(AgentEvent::Progress(Progress::Usage {
             usage: Usage {
                 used: Some(12),
@@ -3078,6 +3103,8 @@ maki.agent.register({
                 ..Default::default()
             },
         }));
+        tab.progress(AgentEvent::Progress(Progress::Compaction { active: false }));
+        assert!(tab.state.cli().notice.is_empty() && tab.state.cli().tools.is_empty());
         tab.next().await.unwrap().unwrap();
         let stats = tab.usage_stats();
         assert_eq!((stats.context_size, stats.context_window), (12, 100));
@@ -3635,6 +3662,45 @@ maki.agent.register({
         assert!(tab.state.cli().turn.is_none());
         assert!(tab.queue.is_empty());
         assert_eq!(tab.input_box.buffer.value(), "second\nthird\ndraft");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(true; "first_prompt")]
+    #[test_case(false; "follow_up")]
+    #[tokio::test]
+    async fn failed_prompt_save_keeps_the_draft_and_previous_turn(first: bool) {
+        const DRAFT: &str = "do not send";
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.focused_app();
+        if !first {
+            tab.send("first".into()).unwrap();
+            tab.report_tool("read".into(), "Read file", "completed", None);
+            tab.progress(AgentEvent::Progress(Progress::Usage {
+                usage: Usage {
+                    total_tokens: Some(42),
+                    ..Default::default()
+                },
+            }));
+            tab.next().await.unwrap().unwrap();
+        }
+        tab.input_box.handle_paste(DRAFT);
+        let project = mem::take(&mut tab.test_meta().project);
+        let title = tab.state.session.title.clone();
+        let last = tab.test_meta().clone();
+        let tools = tab.state.cli().tools.len();
+        assert!(tab.submit_cli_input(None).is_err());
+        assert_eq!(tab.input_box.buffer.value(), DRAFT);
+        assert_eq!(tab.state.session.title, title);
+        assert_eq!(tab.test_meta(), &last);
+        assert_eq!(tab.state.cli().tools.len(), tools);
+        assert!(tab.state.cli().turn.is_none());
+        tab.test_meta().project = project;
+        tab.submit_cli_input(None).unwrap();
+        assert_eq!(tab.next().await.unwrap().unwrap().text, DRAFT);
+        assert_eq!(
+            tab.state.session.messages().len(),
+            if first { 2 } else { 4 }
+        );
         tabs.shutdown().await.unwrap();
     }
 
