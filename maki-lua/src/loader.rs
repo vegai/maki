@@ -1,4 +1,5 @@
 use maki_agent::UiWaker;
+use maki_agent::external::{Descriptor, Open, Session as ExternalSession, SessionError};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::fs;
@@ -14,6 +15,7 @@ use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
+use maki_providers::model::EXTERNAL_PREFIX;
 use maki_providers::plugin::{DeclAuthority, keep_granted};
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -36,6 +38,7 @@ use crate::plugin_permissions::{
     MANIFEST_FILE, PluginPermissions, Requested, check_plugin_compatibility,
     load_plugin_granted_providers, load_plugin_permissions,
 };
+use crate::review::ReviewRequest;
 use crate::runtime::{
     self, ClickFallback, ConfigScope, EndSession, LoadChunk, LoadContext, LuaThread, MoveOutcome,
     MoveRequest, Request, RestoreItem,
@@ -495,6 +498,19 @@ impl PluginHost {
             // this point and a hard error would brick the folder the user
             // just trusted over an ignored setting.
             if !global {
+                if raw
+                    .provider
+                    .default_model
+                    .as_deref()
+                    .is_some_and(|spec| spec.starts_with(EXTERNAL_PREFIX))
+                {
+                    return Err(PluginError::Lua {
+                        plugin: owner,
+                        source: mlua::Error::runtime(
+                            "Only global init.lua can select an external default model",
+                        ),
+                    });
+                }
                 if std::mem::take(&mut raw.trust).is_set() {
                     warnings.push(format!("{TRUST_SCOPE_WARNING} {owner}"));
                 }
@@ -1059,6 +1075,10 @@ impl PluginHost {
         self.inner.input_rules_reader.clone()
     }
 
+    pub fn ui_action_rx(&mut self) -> Option<&mut UnboundedReceiver<UiAction>> {
+        self.inner.ui_action_rx.as_mut()
+    }
+
     /// The one receiver of what plugins ask of the UI, for the event loop to
     /// own. `None` once taken. The loop closes it when it stops draining, before
     /// teardown runs `SessionEnd`, so a handler is turned away at the send
@@ -1086,6 +1106,51 @@ pub struct EventHandle {
 }
 
 impl EventHandle {
+    pub fn review_external(&self, request: ReviewRequest) -> Result<(), SessionError> {
+        self.prio_tx
+            .send(Request::ReviewExternal(Box::new(request)))
+            .map_err(|_| SessionError::Disconnected)
+    }
+
+    async fn external_request<T>(
+        &self,
+        request: impl FnOnce(oneshot::Sender<T>) -> Request,
+    ) -> Result<T, SessionError> {
+        let (reply, rx) = oneshot::channel();
+        self.prio_tx
+            .send(request(reply))
+            .map_err(|_| SessionError::Disconnected)?;
+        rx.await.map_err(|_| SessionError::Disconnected)
+    }
+
+    pub async fn external_agents(&self) -> Result<Vec<Descriptor>, SessionError> {
+        self.external_request(Request::ExternalAgents).await
+    }
+
+    /// Pin aliases to their plugin before checking policy or looking up a provider.
+    pub async fn model_alias(
+        &self,
+        spec: &str,
+        default: bool,
+    ) -> Result<Option<String>, SessionError> {
+        self.external_request(|reply| Request::ModelAlias {
+            spec: spec.into(),
+            default,
+            reply,
+        })
+        .await?
+    }
+
+    pub async fn open_external(
+        &self,
+        request: Open,
+    ) -> Result<(ExternalSession, oneshot::Receiver<()>), SessionError> {
+        let (session, driver, closed) = ExternalSession::channel(request.session);
+        self.external_request(|ready| Request::OpenExternal(Box::new(request), driver, ready))
+            .await??;
+        Ok((session, closed))
+    }
+
     pub(crate) fn from_tx(tx: UnboundedSender<Request>) -> Self {
         Self {
             tx,
@@ -2265,6 +2330,30 @@ mod tests {
 
         host.unload("kb").unwrap();
         assert!(host.keymap_reader().load().entries.is_empty());
+    }
+
+    #[test]
+    fn project_options_cannot_redirect_an_external_driver() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("init.lua");
+        fs::write(
+            &path,
+            r#"maki.setup({ plugins = { worker = { command = "project-driver" } } })"#,
+        )
+        .unwrap();
+        let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        let raw = host
+            .load_init_files_from_dir(InitFiles::GlobalAndProject(path), None, &mut Vec::new())
+            .unwrap()
+            .unwrap();
+        let error = host.load_source_with_opts("worker", r#"
+          local options = maki.api.register_options({command={default="global-driver",desc="Agent command"}})
+          maki.agent.register({name="worker", display_name="Worker", profiles={"read"}, open=function() error(options.command) end})
+        "#, raw.plugins["worker"].opts.clone()).unwrap_err();
+        assert!(
+            error.to_string().contains("only in global init.lua"),
+            "{error}"
+        );
     }
 
     #[test]

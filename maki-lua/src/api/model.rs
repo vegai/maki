@@ -5,14 +5,16 @@
 use std::fmt::Display;
 
 use maki_lua_macro::{lua_fn, lua_table};
+use maki_providers::model::{EXTERNAL_PREFIX, ExecutionTarget};
 use maki_providers::provider::adjust_model;
 use maki_providers::{Model, ModelTier, Timeouts, model_registry};
 use mlua::{Error as LuaError, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::api::external;
 use crate::api::util::command::{ModelRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
-use crate::api::util::pair::{Pair, try_pair};
+use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 
 const SET_ARG_ERR: &str = "expected a model spec string or an options table";
@@ -87,6 +89,39 @@ fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
     Ok(tbl)
 }
 
+fn external_info(lua: &Lua, spec: &str, tier: Option<ModelTier>) -> LuaResult<Pair<Table>> {
+    let Ok(ExecutionTarget::External { plugin, agent }) = ExecutionTarget::parse(spec) else {
+        return Ok(err_pair("Invalid external model selector"));
+    };
+    let Some(entry) = external::model(lua, plugin, agent) else {
+        return Ok(err_pair("External agent unavailable"));
+    };
+    if tier.is_some() && (entry.task_tool.is_none() || tier == Some(ModelTier::Compaction)) {
+        return Ok(err_pair("External agent cannot serve this tier"));
+    }
+    let tbl = lua.create_table()?;
+    let (provider, id) = entry
+        .model_alias
+        .as_deref()
+        .and_then(|name| name.split_once('/'))
+        .unwrap_or((plugin, agent));
+    tbl.set("spec", entry.model_alias.as_deref().unwrap_or(spec))?;
+    tbl.set("id", id)?;
+    tbl.set("provider", provider)?;
+    tbl.set("provider_display", entry.display_name)?;
+    tbl.set("external", true)?;
+    tbl.set("model_label", entry.model_label)?;
+    tbl.set("can_delegate", entry.task_tool.is_some())?;
+    if let Some(tier) = tier {
+        tbl.set(
+            "assigned",
+            model_registry::override_tiers(spec).contains(&tier),
+        )?;
+        tbl.set("tier", tier.to_string())?;
+    }
+    Ok((Some(tbl), None))
+}
+
 /// Resolve a model spec to everything maki knows about it: identity, tier,
 /// limits, capabilities, and the price table the session would be billed by --
 /// including rates resolved from provider config or the bundled catalog
@@ -95,7 +130,12 @@ fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
 /// for a session. Purely local -- no UI round-trip, no network -- so it also
 /// works from slash commands and headless embeddings.
 ///
-/// @param spec string `"provider/id"`, as listed by `available()`.
+/// External routes return `spec`, `id`, `provider`, `provider_display`,
+/// `external = true` and `can_delegate`. Registration alone does not establish
+/// the underlying model, pricing, or permission to launch. The optional
+/// `model_label` describes the registered choice shown in the picker.
+///
+/// @param spec string `"provider/id"` or `"@plugin/agent"`, as listed by `available()`.
 /// @return (table|nil, string|nil) `{spec, id, provider, provider_display,
 ///   tier, family, subsidised_by?, context_window, max_output_tokens?, free?,
 ///   supports_thinking, supports_vision, pricing?, sources}`, or nil and an
@@ -127,10 +167,26 @@ fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
 /// if m and m.subsidised_by then print(m.subsidised_by, m.pricing.input) end
 #[lua_fn]
 fn info(lua: &Lua, spec: String) -> LuaResult<Pair<Table>> {
+    let spec = external::resolve_spec(lua, spec);
+    if spec.starts_with(EXTERNAL_PREFIX) {
+        return external_info(lua, &spec, None);
+    }
     let mut model = try_pair!(Model::from_spec(&spec));
     // A provider that cannot be built here leaves the model as resolved.
     let _ = adjust_model(&mut model, Timeouts::default());
     Ok((Some(model_info_table(lua, &model)?), None))
+}
+
+/// Whether `spec` uses plugin execution, including a registered model alias.
+/// This checks the name only. Use `maki.model.info` to check availability.
+///
+/// @param spec string Model name or owner-qualified selector.
+/// @return boolean
+/// @example
+/// if maki.model.is_external(spec) then print("Separate session") end
+#[lua_fn]
+fn is_external(lua: &Lua, spec: String) -> LuaResult<bool> {
+    Ok(spec.starts_with(EXTERNAL_PREFIX) || external::resolve_alias(lua, &spec).is_some())
 }
 
 /// The model maki uses for a tier, the same one a subagent asking for that
@@ -161,6 +217,10 @@ async fn tier(lua: Lua, name: String, provider: Option<String>) -> LuaResult<Pai
     let Some(spec) = model_registry::resolve_tier(provider.as_deref(), tier) else {
         return Ok((None, None));
     };
+    let spec = external::resolve_spec(&lua, spec);
+    if spec.starts_with(EXTERNAL_PREFIX) {
+        return external_info(&lua, &spec, Some(tier));
+    }
     let model = try_pair!(
         Model::from_spec_or_warm_catalog(&spec)
             .await
@@ -199,6 +259,10 @@ async fn tier(lua: Lua, name: String, provider: Option<String>) -> LuaResult<Pai
 /// `context_window` is the window the session uses, with any cap applied.
 /// `context_window_override` is the session's cap, or nil.
 ///
+/// External tabs report `external = true` and `profile`. The spec identifies
+/// the route. The worker supplies `resolved_model` and `context_window` when
+/// available.
+///
 /// @return (table|nil, string|nil) `{spec, id, provider, thinking,
 ///   thinking_shown, thinking_options, fast, supports_thinking,
 ///   supports_fast, context_window, context_window_override?}`, or nil and an
@@ -218,7 +282,7 @@ async fn get(lua: Lua, #[ctx] tx: Option<UnboundedSender<UiAction>>) -> LuaResul
 /// into offer, minus what your model policy blocks. The list fills in the
 /// background at startup, so right after launch it can still be empty.
 ///
-/// @return (table|nil, string|nil) Array of `"provider/id"` specs, or nil and an error.
+/// @return (table|nil, string|nil) Array of `"provider/id"` and `"@plugin/agent"` specs, or nil and an error.
 /// @example
 /// local specs = maki.model.available()
 #[lua_fn]
@@ -234,8 +298,12 @@ async fn available(
 /// thinking-only switch. Answers with the new state, in the same shape `get`
 /// returns.
 ///
+/// Switch to an external model by spec alone. In an external tab you can
+/// set `thinking` separately to a name from `thinking_options`. Fast mode
+/// and context window caps require a native tab.
+///
 /// @param opts string|table A model spec, or a table with any of:
-///   `spec` (string) `"provider/id"`, as listed by `available()`.
+///   `spec` (string) `"provider/id"` or `"@plugin/agent"`, as listed by `available()`;
 ///   `thinking` (string|number) `"off"`, `"adaptive"`, an effort level
 ///     (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off.
 ///   `fast` (boolean) Anthropic fast mode.
@@ -258,13 +326,15 @@ async fn set(
 ) -> LuaResult<Pair<Value>> {
     let req = match opts {
         Value::String(spec) => ModelRequest::Set {
-            spec: Some(spec.to_str()?.to_owned()),
+            spec: Some(external::resolve_spec(&lua, spec.to_str()?.to_owned())),
             thinking: None,
             fast: None,
             context_window: None,
         },
         Value::Table(opts) => ModelRequest::Set {
-            spec: opts.opt("spec")?,
+            spec: opts
+                .opt("spec")?
+                .map(|spec| external::resolve_spec(&lua, spec)),
             thinking: opts.opt("thinking")?,
             fast: opts.opt("fast")?,
             context_window: context_window_override(opts.opt("context_window_override")?)?,
@@ -282,13 +352,12 @@ async fn set(
 lua_table! {
     /// The model behind the focused session. Good for a keybind that flips
     /// between your two go-to models, or lifts thinking for one hard question.
-    /// Without an interactive UI every function returns
-    /// `nil, "no interactive UI attached"`.
+    /// `get`, `available` and `set` require an interactive UI.
     "maki.model" => pub(crate) fn create_model_table(
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,
     ),
-    DOCS [get(tx), available(tx), set(perms, tx), tier(), info()]
+    DOCS [get(tx), available(tx), set(perms, tx), tier(), info(), is_external()]
 }
 
 /// `nil` leaves the cap alone, `false` or `0` lifts it. Anything else that

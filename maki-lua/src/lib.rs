@@ -15,6 +15,7 @@ pub mod language;
 mod loader;
 mod pack;
 pub(crate) mod plugin_permissions;
+pub mod review;
 mod runtime;
 pub mod session_snapshot;
 

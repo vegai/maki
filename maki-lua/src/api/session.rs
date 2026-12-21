@@ -24,13 +24,14 @@ use serde_json::{Map, Value as JsonValue, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::{spawn_blocking, yield_now};
 
+use crate::api::external;
 use crate::api::image::LuaImage;
 use crate::api::util::command::{
     NO_UI_ERR, SessionRequest, UiAction, ui_json_roundtrip, ui_reachable, ui_roundtrip,
 };
 use crate::api::util::convert::{TableExt, json_to_lua, json_to_lua_exact, lua_to_json};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
-use crate::plugin_permissions::{Permission, PluginPermissions, require};
+use crate::plugin_permissions::{Permission, PluginPermissions, PluginReach, require};
 use crate::runtime::Lineage;
 use crate::session_snapshot::SessionSnapshot;
 
@@ -74,8 +75,9 @@ const EXIT_WORD: &str = "exit";
 /// What `new` takes from the export document. Anything else is ignored, like
 /// an importer ignores unknown envelope fields, so a newer export still goes
 /// back in.
-const DOCUMENT_KEYS: [&str; 8] = [
+const DOCUMENT_KEYS: [&str; 9] = [
     "format",
+    "external",
     "model",
     "mode",
     "thinking",
@@ -198,6 +200,7 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 /// ```text
 /// {
 ///   id, cwd, model, mode = "build" | "plan",
+///   external,          -- agent identity for external history only
 ///   thinking, fast,    -- nil under headless drivers
 ///   status = "idle" | "working" | "needs_input" | "stored",
 ///   focused, updated_at,
@@ -211,7 +214,9 @@ async fn unhosted_snapshot(lua: &Lua, raw: &str) -> Result<JsonValue, String> {
 /// ```
 ///
 /// `status` is `"stored"` for a session nothing here runs. Its `model` is the
-/// one it was saved with, resolved only when it opens.
+/// one it was saved with, resolved only when it opens. External history
+/// keeps the agent, plugin, profile and confirmed settings in `external`.
+/// The remote session ID stays private.
 ///
 /// `usage` and `cost` include subagent spend. `context_size` is the main
 /// session's own, since a subagent runs its own window. There is no
@@ -1042,6 +1047,13 @@ fn headless_cwd(lua: &Lua) -> Result<String, String> {
 /// Creates a session from the document `maki.session.export` returns, or
 /// from nothing.
 ///
+/// Headless imports of external transcripts preserve the agent identity
+/// as history only. The native TUI rejects external transcripts.
+///
+/// In a live external read tab, `{ focus = true }` alone opens a fresh
+/// conversation on the same selectable route. The worker starts when the
+/// user submits a prompt. A prompt or transcript cannot inherit that route.
+///
 /// Whatever the document leaves out is what a new tab would get: in the TUI
 /// the focused tab's project, model, mode, thinking, fast and workflow, under
 /// `maki -p` and sdk mode the project of the session they run, under ACP the
@@ -1065,9 +1077,10 @@ fn headless_cwd(lua: &Lua) -> Result<String, String> {
 /// the JSON document). A block of a known type that does not parse, or one
 /// without a `type`, is refused too, while one of a type this build does not
 /// know is kept. Thinking blocks and `thought_signature` are dropped: they
-/// are bound to a system prompt the new session will not have. `model` is
-/// stored as given and resolved when the session opens, falling back with a
-/// warning like any resume.
+/// are bound to a system prompt the new session will not have. Native models
+/// resolve when the session opens, falling back with a warning like any resume.
+/// A registered CLI alias or `@plugin/agent` selector requires a transcript
+/// from the matching CLI.
 ///
 /// Image sources may be a `maki.image.Image` or the
 /// `{ type = "base64", media_type, data }` table `maki.json` gives. An empty
@@ -1103,7 +1116,7 @@ fn headless_cwd(lua: &Lua) -> Result<String, String> {
 async fn new(
     lua: Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
-    #[ctx] grants: PluginPermissions,
+    #[ctx] caller: PluginReach,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
     let opts = match opts {
@@ -1113,7 +1126,7 @@ async fn new(
     let prompt: Option<String> = opts.opt(PROMPT_KEY)?;
     let focus = opts.opt_bool(FOCUS_KEY).unwrap_or(false);
     if prompt.is_some() {
-        require(&lua, &grants, Permission::Agent)?;
+        require(&lua, caller.permissions(), Permission::Agent)?;
     }
     let opens = prompt.is_some() || focus;
     // Asked once: a UI that detaches after this fails the roundtrip below
@@ -1123,16 +1136,21 @@ async fn new(
         return Ok(err_pair(NO_UI_ERR));
     }
     let doc = try_pair!(document_json(&lua, &opts).await?);
+    let blank = focus && prompt.is_none() && doc.as_object().is_some_and(Map::is_empty);
     // Off the Lua thread, since parsing a long history is real work.
     let parsed = spawn_blocking(move || serde_json::from_value::<Transcript>(doc))
         .await
         .map_err(mlua::Error::external)?;
-    let transcript = try_pair!(parsed.map_err(|e| e.to_string()));
+    let mut transcript = try_pair!(parsed.map_err(|e| e.to_string()));
+    transcript.model = transcript
+        .model
+        .map(|spec| external::resolve_spec(&lua, spec));
     if transcript.messages.iter().any(runs_on_enter) {
-        require(&lua, &grants, Permission::Agent)?;
+        require(&lua, caller.permissions(), Permission::Agent)?;
     }
     if has_ui {
         let req = SessionRequest::New {
+            blank,
             transcript: Box::new(transcript),
             prompt,
             focus,
@@ -1152,10 +1170,10 @@ async fn new(
     Ok((Some(id.to_string().into_lua(&lua)?), None))
 }
 
-/// Sends {text} as a regular user prompt to a live session. The text is
-/// never interpreted: slash commands, `exit`, and `!` shell prefixes are
-/// all sent to the model verbatim. If the session is currently streaming,
-/// the prompt is queued and picked up when the agent reaches it.
+/// Sends {text} as a regular user prompt to a live session. A streaming
+/// session queues it. Native models receive the text verbatim. Connected
+/// CLI models accept plain prompts only. They refuse slash commands,
+/// `exit`, shell prefixes and prompts with pending mode context.
 ///
 /// @param text string The prompt to send. Must not be blank.
 /// @param opts table? Optional fields: session (string) id of a live
@@ -1167,11 +1185,13 @@ async fn new(
 async fn prompt(
     lua: Lua,
     #[ctx] tx: Option<UnboundedSender<UiAction>>,
+    #[ctx] caller: PluginReach,
     text: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<Value>> {
     let id = opts.as_ref().opt("session")?;
-    roundtrip(lua, tx, SessionRequest::Prompt { id, text }).await
+    let caller = caller.now(&lua);
+    roundtrip(lua, tx, SessionRequest::Prompt { id, text, caller }).await
 }
 
 /// Reports {text} to a live session or one of its subagents without creating
@@ -1194,13 +1214,13 @@ async fn prompt(
 #[lua_fn(guard = SessionWrite)]
 fn notify(
     lua: &Lua,
-    #[ctx] grants: PluginPermissions,
+    #[ctx] caller: PluginReach,
     text: String,
     opts: Option<Table>,
 ) -> LuaResult<Pair<bool>> {
     let wake = opts.as_ref().opt_bool("wake").unwrap_or(false);
     if wake {
-        require(lua, &grants, Permission::Agent)?;
+        require(lua, caller.permissions(), Permission::Agent)?;
     }
     if text.trim().is_empty() {
         return Ok(err_pair(BLANK_NOTIFY_ERR));
@@ -1306,13 +1326,13 @@ lua_table! {
     "maki.session" => pub(crate) fn create_session_table(
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,
-        grants: PluginPermissions,
+        caller: PluginReach,
         plugin: Arc<str>,
     ),
     DOCS [
         list(tx), live(tx), current(tx), read(tx), export(perms, tx), messages(perms, tx),
         windows(perms, tx), subagents(perms, tx), focus(tx), delete(perms, tx),
-        new(perms, tx, grants), prompt(perms, tx), notify(perms, grants), set_mode(perms, tx),
+        new(perms, tx, caller), prompt(perms, tx, caller), notify(perms, caller), set_mode(perms, tx),
         request_compact(perms), set_title(perms, tx), data_dir(plugin, tx),
     ]
 }
@@ -1326,13 +1346,15 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
     use maki_agent::agent::{
-        History, HistorySnapshot, SharedHeader, SharedMessages, publish_live_history,
-        publish_live_session,
+        History, HistorySnapshot, SharedHeader, SharedMessages, TranscriptError,
+        publish_live_history, publish_live_session,
     };
     use maki_agent::session::{NOTHING_TO_STORE, SessionHeader};
     use maki_providers::{ImageMediaType, ImageSource, MessageKind, Role};
     use maki_storage::frame::{FactsUpdate, PromptFacts, StoredFrame};
-    use maki_storage::sessions::{SessionClaim, StoredMode, StoredSubagent, StoredThinking};
+    use maki_storage::sessions::{
+        ExternalIdentity, ExternalMeta, SessionClaim, StoredMode, StoredSubagent, StoredThinking,
+    };
     use tempfile::TempDir;
     use tokio::sync::mpsc::UnboundedSender;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1342,6 +1364,7 @@ mod tests {
     use crate::api::image::create_image_table;
     use crate::api::json::create_json_table;
     use crate::api::top::add_top_methods;
+    use crate::api::util::command::as_plugin_load;
     use crate::api::util::fake_picker::{DOWN, ESC, PAGE_DOWN, UP, load_picker};
     use crate::plugin_permissions::denied_error;
     use crate::session_snapshot::{MODE_PLAN, STATUS_IDLE, STATUS_STORED};
@@ -1385,7 +1408,14 @@ mod tests {
 
     fn lua_granted(tx: Option<UnboundedSender<UiAction>>, grants: PluginPermissions) -> Lua {
         let lua = Lua::new();
-        let t = create_session_table(&lua, tx, &grants, grants.clone(), PLUGIN.into()).unwrap();
+        let t = create_session_table(
+            &lua,
+            tx,
+            &grants,
+            PluginReach::new(grants.clone()),
+            PLUGIN.into(),
+        )
+        .unwrap();
         lua.globals().set("session", t).unwrap();
         lua
     }
@@ -1488,7 +1518,7 @@ mod tests {
         let expected_id = expected_id.map(str::to_owned);
         let checker = std::thread::spawn(move || {
             let Some(UiAction::Session {
-                req: SessionRequest::Prompt { id, text },
+                req: SessionRequest::Prompt { id, text, .. },
                 reply_tx,
             }) = rx.blocking_recv()
             else {
@@ -2322,6 +2352,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_history_round_trips_without_resume_authority() {
+        const PRIVATE: &str = "private-remote-id";
+        let (lua, _dir) = headless();
+        let mut session = StoredSession::new("", FACTS_CWD);
+        let identity = ExternalIdentity {
+            agent: "fake".into(),
+            plugin: "driver".into(),
+            profile: "read".into(),
+            model: Some(MODEL.into()),
+            ..Default::default()
+        };
+        session.meta.external = Some(ExternalMeta {
+            identity: identity.clone(),
+            project: FACTS_CWD.into(),
+            remote_id: Some(PRIVATE.into()),
+            status: "completed".into(),
+            ..Default::default()
+        });
+        session.push_message(Message::user(TEXT.into()));
+        let origin = store_new(session, &storage(&lua)).unwrap();
+        lua.globals().set("origin", origin.to_string()).unwrap();
+        let (snapshot, doc, copy): (Value, Value, String) = eval(
+            &lua,
+            r#"
+            local snapshot = assert(session.read({ session = origin }))
+            local doc = assert(session.export({ session = origin }))
+            return snapshot, doc, assert(session.new(doc))
+        "#,
+        )
+        .await;
+        for value in [snapshot, doc] {
+            let json = json_of(&lua, value);
+            assert_eq!(json["external"], json!(identity));
+            assert!(!json.to_string().contains(PRIVATE));
+        }
+        let imported = StoredSession::read_only(copy.parse().unwrap(), &storage(&lua)).unwrap();
+        let meta = imported.meta.external.unwrap();
+        assert_eq!(meta.identity, identity);
+        assert_eq!(meta.remote_id, None);
+        assert_eq!(meta.status, "imported");
+    }
+
+    #[tokio::test]
     async fn messages_reads_the_tail_of_a_stored_transcript() {
         let (lua, _dir) = headless();
         let history = rich_history();
@@ -2579,6 +2652,28 @@ mod tests {
         assert!(StoredSession::list_all(&storage(&lua)).unwrap().is_empty());
     }
 
+    #[test_case("local-cli/fast"; "registered_alias")]
+    #[test_case("@test/fast"; "owner_selector")]
+    #[tokio::test]
+    async fn new_cannot_import_a_cli_model_as_native(model: &str) {
+        let (lua, _dir) = headless();
+        let registration = r#"return {
+            name="fast", display_name="Fast", profiles={"read"}, selectable=true,
+            model_alias="local-cli/fast", open=function() end,
+        }"#;
+        let spec = eval(&lua, registration).await;
+        as_plugin_load(async {
+            external::register(&lua, PLUGIN, PluginPermissions::trusted(), spec)
+        })
+        .await
+        .unwrap();
+        let code = format!("return session.new({{ model = '{model}', messages = one_message }})");
+        let (id, err): (Value, Option<String>) = eval(&lua, &code).await;
+        assert_eq!(err, Some(TranscriptError::WrongOwner.to_string()));
+        assert!(id.is_nil());
+        assert!(StoredSession::list_all(&storage(&lua)).unwrap().is_empty());
+    }
+
     /// Rewind brings a turn that runs back as written by a plugin that
     /// could send prompts, so importing one takes `agent` as well.
     #[test_case("hi" => true ; "a_plain_turn")]
@@ -2653,6 +2748,7 @@ mod tests {
             let Some(UiAction::Session {
                 req:
                     SessionRequest::New {
+                        blank: false,
                         transcript,
                         prompt,
                         focus,

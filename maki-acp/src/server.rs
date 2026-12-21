@@ -627,9 +627,9 @@ async fn list_sessions(raw: &Value, storage: &StateDir) -> Result<AgentResponse,
     // The scan stats every session file and tail-reads those with a cold
     // cache, so it runs on a blocking thread, like the TUI picker.
     let storage = storage.clone();
-    let summaries = spawn_blocking(move || match req.cwd {
-        Some(cwd) => StoredSession::list(&cwd.to_string_lossy(), &storage),
-        None => StoredSession::list_all(&storage),
+    let summaries = spawn_blocking(move || {
+        let cwd = req.cwd.as_ref().map(|p| p.to_string_lossy());
+        StoredSession::list_native(cwd.as_deref(), &storage)
     })
     .await
     .map_err(|e| internal_error(&e))?
@@ -1014,6 +1014,7 @@ async fn reload_history(
     spawn_blocking(move || StoredSession::load_claimed(&held, &storage))
         .await
         .map_err(|e| internal_error(&e))?
+        .and_then(StoredSession::into_native)
         .map_err(|e| load_error(e, claim.id()))
 }
 
@@ -1508,7 +1509,7 @@ mod tests {
     use maki_config::{AgentConfig, Effect, ToolKey, TrustFileConfig};
     use maki_providers::{ContentBlock as MsgBlock, Message, Role, Timeouts, TokenUsage};
     use maki_storage::StateDir;
-    use maki_storage::sessions::{Session, StoredTokenUsage};
+    use maki_storage::sessions::{ExternalIdentity, ExternalMeta, Session, StoredTokenUsage};
     use maki_storage::trusted_folders::{CanonicalFolder, TrustStatus, TrustedFolders};
     use std::future;
     use std::iter;
@@ -3686,6 +3687,43 @@ mod tests {
             .unwrap();
         let restored = claim_history(&dir, session.id).await.unwrap().0;
         assert_eq!(recorded_cwd(&restored), None);
+    }
+
+    #[tokio::test]
+    async fn external_history_is_unavailable_to_native_acp() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_owned());
+        let cwd = tmp.path().to_str().unwrap();
+        let mut session = StoredSession::new("", cwd);
+        session.meta.external = Some(ExternalMeta {
+            identity: ExternalIdentity {
+                agent: "fixture".into(),
+                plugin: "driver".into(),
+                profile: "read".into(),
+                ..Default::default()
+            },
+            project: cwd.into(),
+            status: "completed".into(),
+            ..Default::default()
+        });
+        session.push_message(Message::user("external only".into()));
+        session
+            .save(&SessionClaim::acquire(session.id, &dir).unwrap(), &dir)
+            .unwrap();
+        assert!(claim_history(&dir, session.id).await.is_err());
+        let raw = serde_json::json!({"params": {}});
+        let AgentResponse::ListSessionsResponse(list) = list_sessions(&raw, &dir).await.unwrap()
+        else {
+            panic!("expected session list");
+        };
+        assert!(list.sessions.is_empty());
+        assert_eq!(
+            StoredSession::read_only(session.id, &dir)
+                .unwrap()
+                .meta
+                .external,
+            session.meta.external
+        );
     }
 
     #[tokio::test]

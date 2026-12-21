@@ -300,6 +300,18 @@ impl Parked {
         }
     }
 
+    pub fn call_ctx(
+        &self,
+        reg: &Arc<ToolRegistry>,
+        chat: MakiId,
+        run: &CancelToken,
+        call_id: &str,
+    ) -> (ToolContext, UnboundedReceiver<Envelope>) {
+        let (mut ctx, events) = call_ctx(reg, chat, run, call_id);
+        ctx.inference.as_mut().unwrap().provider = Arc::clone(&self.provider);
+        (ctx, events)
+    }
+
     pub fn wait_started(&self) {
         self.started.recv_timeout(WAIT).expect("subagent turn");
     }

@@ -17,14 +17,19 @@ use common::{
     Chat, Parked, WAIT, call_ctx, done_text, end_session, exec, next_event, next_task_done,
     poll_until, request_move, wait_live_buf, wait_movable,
 };
+use maki_agent::permissions::{PermissionAnswer, PermissionManager, TaggedAnswer};
 use maki_agent::tools::test_support::stub_ctx;
 use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{
     AgentEvent, AgentMode, BufferSnapshot, CancelToken, Envelope, SharedBuf, SpanStyle,
     ToolDoneEvent, ToolOutput,
 };
+use maki_config::project::{self, TrustMode};
+use maki_config::{DefaultEffect, PermissionsConfig, ToolOutputLines};
 use maki_lua::test_support::{BundledLoad, FINISHED_MARK, load_source_as_bundled, runtime};
-use maki_lua::{MoveOutcome, PluginError, PluginHost, SessionEndReason, UiAction};
+use maki_lua::{
+    MoveOutcome, PluginError, PluginHost, RestoreItem, RestoreReason, SessionEndReason, UiAction,
+};
 use maki_providers::provider::{BoxFuture, Provider};
 use maki_providers::{
     AgentError, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
@@ -33,7 +38,9 @@ use maki_providers::{
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::paths::{session_data_dir, state_dir};
 use serde_json::{Deserializer, Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tempfile::tempdir;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 const TASK_PLUGIN: &str = "task";
 const TASK_PLUGIN_SRC: &str = include_str!("../../plugins/task/init.lua");
@@ -49,6 +56,12 @@ const SCHEMA_ROOT_ERROR: &str = "output_schema must have type object";
 const STRUCTURED_MISSING_ERROR: &str = "subagent finished without calling structured_output";
 const STRUCTURED_INVALID_ERROR: &str = "subagent result does not match output_schema";
 const SUMMARY_MISSING_ERROR: &str = "subagent finished without providing a summary";
+const EXTERNAL_MODEL: &str = "@fixture/worker";
+const EXTERNAL_OPTION_ERR: &str = "External workers do not support task option";
+const BILLING_UNKNOWN: &str = "billing unverified";
+const WORKER_USAGE: &str = "7 external tokens";
+const WORKER_REVIEW: &str = "artifact r1";
+const ALLOW_MODEL_OPTION: &str = "plugins.task.allow_model";
 const UNKNOWN_SUBAGENT_ERR: &str = "unknown subagent type: bogus";
 const SUB_AGENT_ERROR_PREFIX: &str = "sub-agent error: ";
 const SUB_AGENT_INTERRUPTED_PREFIX: &str = "sub-agent interrupted: ";
@@ -195,6 +208,9 @@ end
 
 maki.agent.resolve_model = function(ctx, opts)
   recorder.resolve_opts = opts
+  if opts.spec == "@EXTERNAL_MODEL@" then
+    return { spec = opts.spec, task_tool = "worker", task_args = {} }
+  end
   return { spec = "test/model", assigned_tier = opts.tier }
 end
 
@@ -453,6 +469,7 @@ fn try_load_task_host_with_opts(
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
+        .replace("@EXTERNAL_MODEL@", EXTERNAL_MODEL)
         .replace("@PLAIN_TEXT@", PLAIN_TEXT)
         .replace("@RECOVERED_TEXT@", RECOVERED_TEXT)
         .replace("@PROMPT_ERR@", PROMPT_ERR_MSG)
@@ -623,6 +640,306 @@ fn model_spec_ignored_when_allow_model_off() {
         opts.get("spec").is_none_or(Value::is_null),
         "spec should not be forwarded when allow_model is off"
     );
+}
+
+#[test]
+fn disabled_exact_worker_does_not_run_on_parent() {
+    let (reg, _host) = load_task_host();
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    input["model"] = json!(EXTERNAL_MODEL);
+    let error = exec_tool(&reg, TASK_TOOL, input).unwrap_err();
+    assert!(error.contains(ALLOW_MODEL_OPTION), "{error}");
+}
+
+#[test_case::test_case("mcp", json!(true); "mcp")]
+#[test_case::test_case("tools", json!(["grep"]); "required_tools")]
+#[test_case::test_case("local_tools", json!({}); "local_tools")]
+#[test_case::test_case("steering", json!(true); "steering")]
+#[test_case::test_case("thinking", json!("high"); "thinking")]
+#[test_case::test_case("output_schema", answer_schema(); "structured_output")]
+fn unsupported_worker_constraints_fail_before_dispatch(key: &str, value: Value) {
+    let opts = [("allow_model".into(), json!(true))].into_iter().collect();
+    let (reg, _host) = load_task_host_with_opts(opts);
+    let mut input = task_input(SCENARIO_PLAIN, None);
+    input["model"] = json!(EXTERNAL_MODEL);
+    input[key] = value;
+    let err = exec_tool(&reg, TASK_TOOL, input).unwrap_err();
+    assert_eq!(err, format!("{EXTERNAL_OPTION_ERR} {key}"));
+    let snap = probe(&reg);
+    assert_eq!(snap["acquired"], 0);
+    assert_eq!(snap["sessions"], 0);
+}
+
+const WORKER_PLUGIN: &str = r#"
+maki.agent.register({
+  name = "worker", display_name = "Worker", selectable = true, sandbox_checks = true,
+  profiles = { "read", "code" }, profile_scopes = { read = "study", code = "change" },
+  task_tool = "delegate", task_args = { profile = "read" }, task_edit_args = { profile = "code" },
+  open = function() error("unexpected direct launch") end, review = function() end,
+})
+maki.api.register_tool({
+  name = "delegate", description = "test worker", permission = "run",
+  permission_scopes = function(input)
+    return { scopes = { input.profile == "code" and "change" or "study" } }
+  end,
+  schema = { type = "object", properties = { task = { type = "string" }, profile = { type = "string" } } },
+  handler = function(input, ctx)
+    ctx:on_background(function() return "worker moved" end)
+    if input.task == "gate" then return input.profile end
+    if input.task == "capabilities" then
+      local tools = ctx:external_search_tools() or {}
+      return maki.json.encode({
+        ctx:external_checks(), ctx:external_commands() ~= nil,
+        ctx:external_code_execution(), tools.grep or false, tools.glob or false,
+      })
+    end
+    if input.task == "check" then
+      local function ask(id)
+        return ctx:ask_external_check({
+          id = id,
+          check = { argv = { "/usr/bin/cargo", "test" }, cwd = "/project", revision = string.rep("a", 64) },
+        })
+      end
+      assert(ask("first") == "cancelled")
+      assert(not ctx:external_checks())
+      return ask("second")
+    end
+    local progress = maki.ui.buf()
+    progress:line({ { input.profile } })
+    ctx:live_buf(progress)
+    if input.task == "wait" then
+      while not ctx:cancelled() do maki.async.sleep(0) end
+      return { is_error = true, llm_output = "revoked" }
+    end
+    return { llm_output = input.profile, state = maki.json.decode(input.task) }
+  end,
+})
+"#;
+
+fn worker_context(
+    dir: &Path,
+    chat: &Chat,
+    default: DefaultEffect,
+) -> (PluginHost, ToolContext, UnboundedReceiver<Envelope>) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let opts = [("allow_model".into(), json!(true))].into_iter().collect();
+    load_source_as_bundled(
+        &host,
+        TASK_PLUGIN,
+        TASK_PLUGIN_SRC,
+        BundledLoad {
+            opts,
+            ..BundledLoad::default()
+        },
+    )
+    .unwrap();
+    host.load_source("fixture", WORKER_PLUGIN).unwrap();
+    let (mut ctx, events) = call_ctx(&reg, chat.id, &CancelToken::none(), FIRST_CALL_ID);
+    ctx.permissions = Arc::new(PermissionManager::new(
+        PermissionsConfig {
+            default,
+            ..Default::default()
+        },
+        dir.canonicalize().unwrap(),
+        project::resolve_noninteractive(dir, TrustMode::Session).project_config,
+        host.plugin_rules(),
+    ));
+    ctx.event_tx = ctx.event_tx.with_check_prompts();
+    (host, ctx, events)
+}
+
+fn worker_input(prompt: &str, background: bool) -> Value {
+    json!({
+        "description": SCENARIO_PLAIN, "model": EXTERNAL_MODEL,
+        "subagent_type": "general", "prompt": prompt, "background": background,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test_case::test_case(&[], [true, true, true, true, true]; "all_available")]
+#[test_case::test_case(&["bash", "grep"], [false, false, true, false, true]; "no_shell_or_grep")]
+#[test_case::test_case(&["code_execution"], [true, true, false, false, false]; "no_python")]
+fn delegated_tools_respect_parent_exclusions(disabled: &[&str], expected: [bool; 5]) {
+    let dir = tempdir().unwrap();
+    let chat = Chat::live();
+    let (host, mut ctx, _events) = worker_context(dir.path(), &chat, DefaultEffect::Allow);
+    for name in ["bash", "code_execution", "grep", "glob"] {
+        host.load_source(
+            name,
+            &format!(
+                r#"
+            maki.api.register_tool({{
+                name="{name}", description="fixture", schema={{type="object", properties={{}}}},
+                handler=function() error("unexpected dispatch") end,
+            }})
+        "#
+            ),
+        )
+        .unwrap();
+    }
+    ctx.config.disabled_tools = disabled.iter().map(|name| name.to_string()).collect();
+    let result = exec(
+        &ctx.registry,
+        TASK_TOOL,
+        worker_input("capabilities", false),
+        &ctx,
+    );
+    let (text, error) = done_text(&result);
+    assert!(!error, "{text}");
+    assert_eq!(serde_json::from_str::<[bool; 5]>(&text).unwrap(), expected);
+}
+
+#[test]
+fn a_background_worker_asks_for_its_scope_before_moving() {
+    let dir = tempdir().unwrap();
+    let chat = Chat::live();
+    let (mut host, mut ctx, mut events) = worker_context(dir.path(), &chat, DefaultEffect::Prompt);
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let (tx, rx) = unbounded_channel();
+    ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(rx)));
+    let run =
+        thread::spawn(move || exec(&ctx.registry, TASK_TOOL, worker_input("gate", true), &ctx));
+    let id = next_event(&mut events, |event| match event {
+        AgentEvent::PermissionRequest { id, .. } => Some(id),
+        AgentEvent::ToolMovable { movable: true, .. } => panic!("worker moved before permission"),
+        _ => None,
+    });
+    tx.send(TaggedAnswer::new(id, PermissionAnswer::AllowOnce).encode())
+        .unwrap();
+    let receipt = run.join().unwrap();
+    assert!(receipt.backgrounded, "{:?}", done_text(&receipt));
+    assert!(!receipt.output.as_text().contains("task_message"));
+    assert_eq!(done_text(&next_task_done(&mut ui)), ("code".into(), false));
+}
+
+#[test]
+fn moving_a_worker_withdraws_its_check_and_prevents_another() {
+    let dir = tempdir().unwrap();
+    let chat = Chat::live();
+    let (mut host, ctx, mut events) = worker_context(dir.path(), &chat, DefaultEffect::Allow);
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let run =
+        thread::spawn(move || exec(&ctx.registry, TASK_TOOL, worker_input("check", false), &ctx));
+    let reply = next_event(&mut events, |event| match event {
+        AgentEvent::ExternalCheck { reply, .. } => Some(reply),
+        _ => None,
+    });
+    assert_eq!(
+        request_move(&host.event_handle(), FIRST_CALL_ID),
+        MoveOutcome::Moved
+    );
+    assert!(run.join().unwrap().backgrounded);
+    assert_eq!(
+        done_text(&next_task_done(&mut ui)),
+        ("cancelled".into(), false)
+    );
+    assert!(reply.is_closed());
+}
+
+#[test_case::test_case(true ; "moves_itself")]
+#[test_case::test_case(false ; "moved_by_user")]
+fn a_moved_edit_worker_stops_when_its_chat_enters_plan_mode(background: bool) {
+    let dir = tempdir().unwrap();
+    let chat = Chat::live();
+    let (mut host, ctx, mut events) = worker_context(dir.path(), &chat, DefaultEffect::Allow);
+    let mut ui = host.take_ui_action_rx().unwrap();
+    let run = thread::spawn(move || {
+        exec(
+            &ctx.registry,
+            TASK_TOOL,
+            worker_input("wait", background),
+            &ctx,
+        )
+    });
+    if !background {
+        wait_live_buf(&mut events, FIRST_CALL_ID);
+        assert_eq!(
+            request_move(&host.event_handle(), FIRST_CALL_ID),
+            MoveOutcome::Moved
+        );
+    }
+    assert!(run.join().unwrap().backgrounded);
+    chat.seed.set_chat_settings(
+        Default::default(),
+        &AgentMode::Plan(dir.path().join("plan.md")),
+    );
+    assert_eq!(
+        done_text(&next_task_done(&mut ui)),
+        ("revoked".into(), true)
+    );
+}
+
+#[test_case::test_case("research", "read", "worker", "read", true, false; "research_has_no_review")]
+#[test_case::test_case("general", "code", "worker", "code", true, true; "owned_code_review")]
+#[test_case::test_case("general", "code", "other", "code", false, false; "foreign_worker")]
+#[test_case::test_case("general", "code", "worker", "read", false, false; "foreign_profile")]
+fn external_task_keeps_display_state_with_its_worker(
+    kind: &str,
+    profile: &str,
+    owner: &str,
+    reported: &str,
+    usage: bool,
+    review: bool,
+) {
+    let dir = tempdir().unwrap();
+    let chat = Chat::live();
+    let (host, ctx, mut events) = worker_context(dir.path(), &chat, DefaultEffect::Allow);
+    let child = json!({ "agent": owner, "profile": reported, "tokens": 7, "review": "r1", "private": true });
+    let input = json!({
+        "description": SCENARIO_PLAIN, "model": EXTERNAL_MODEL,
+        "subagent_type": kind, "prompt": child.to_string(),
+    });
+    let done = exec(&ctx.registry, TASK_TOOL, input.clone(), &ctx);
+    assert_eq!(done_text(&done), (profile.to_owned(), false));
+    let totals = ctx.ledger.totals();
+    assert_eq!(totals.usage, TokenUsage::default());
+    assert_eq!(totals.cost, None);
+    let state = done.output.state().unwrap();
+    assert_eq!(state["worker"], EXTERNAL_MODEL);
+    assert_eq!(state["profile"], profile);
+    assert!(state.get("private").is_none());
+    let header = |events: &mut UnboundedReceiver<Envelope>| {
+        iter::from_fn(|| events.try_recv().ok())
+            .find_map(|env| match env.event {
+                AgentEvent::ToolHeaderSnapshot { id, snapshot, .. } if id == FIRST_CALL_ID => {
+                    Some(snapshot.text())
+                }
+                _ => None,
+            })
+            .expect("task header")
+    };
+    assert_eq!(
+        buf_text(&wait_live_buf(&mut events, FIRST_CALL_ID)),
+        profile
+    );
+    let live = header(&mut events);
+    assert!(
+        live.contains(EXTERNAL_MODEL) && live.contains(BILLING_UNKNOWN),
+        "{live}"
+    );
+    assert_eq!(live.contains(WORKER_USAGE), usage, "{live}");
+    assert_eq!(live.contains(WORKER_REVIEW), review, "{live}");
+    let handle = host.event_handle();
+    handle.request_restore(
+        RestoreItem {
+            tool: Arc::from(TASK_TOOL),
+            tool_use_id: FIRST_CALL_ID.into(),
+            output: done.output.as_text(),
+            input,
+            is_error: false,
+            tool_output_lines: ToolOutputLines::DEFAULT,
+            theme_gen: None,
+            clicks: Vec::new(),
+            state: Some(state.clone()),
+            session_id: ctx.session_id.clone(),
+            task_id: None,
+            reason: RestoreReason::Load,
+        },
+        ctx.event_tx.clone(),
+    );
+    handle.wait_restore_complete_for_test();
+    assert_eq!(header(&mut events), live);
 }
 
 fn answer_schema() -> Value {
@@ -1327,7 +1644,7 @@ fn start_live_task(
         TASK_TOOL,
         LIVE_CALL_ID,
         task_input(LIVE_NAME, None),
-        |ctx| ctx.provider = provider,
+        |ctx| ctx.inference.as_mut().unwrap().provider = provider,
     )
 }
 
@@ -1504,7 +1821,7 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
     ]);
     let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
     first.timeouts.retry.max_retries = 0;
-    first.provider = Arc::clone(&script);
+    first.inference.as_mut().unwrap().provider = Arc::clone(&script);
     let mut input = task_input(LIVE_NAME, None);
     input["background"] = json!(background);
     let mut finish = |done: ToolDoneEvent| {
@@ -1534,7 +1851,7 @@ fn rate_limited_task_resumes_after_its_completed_tool_call(
     let refused = exec(&reg, TASK_TOOL, resume.clone(), &foreign);
     assert!(refused.is_error && refused.output.as_text().contains(NO_CHECKPOINT));
     let (mut second, _events) = call_ctx(&reg, chat.id, &run, SECOND_CALL_ID);
-    second.provider = script;
+    second.inference.as_mut().unwrap().provider = script;
     let mut invalid = resume.clone();
     invalid["subagent_type"] = json!("general");
     let refused = exec(&reg, TASK_TOOL, invalid, &second);
@@ -1557,7 +1874,7 @@ fn holds_the_round(file: &Path) -> bool {
 fn assert_resumes(reg: &Arc<ToolRegistry>, chat: &Chat, resume: Value) {
     let (_trigger, run) = CancelToken::new();
     let (mut ctx, _events) = call_ctx(reg, chat.id, &run, THIRD_CALL_ID);
-    ctx.provider = scripted(vec![Turn::Resume(CONTINUE_PROMPT)]);
+    ctx.inference.as_mut().unwrap().provider = scripted(vec![Turn::Resume(CONTINUE_PROMPT)]);
     assert_eq!(reply_text(exec(reg, TASK_TOOL, resume, &ctx)), LIVE_ANSWER);
 }
 
@@ -1581,7 +1898,7 @@ fn a_task_cut_mid_run_resumes_from_the_rounds_it_saved(tool: &'static str, input
     let (cut, run) = CancelToken::new();
     let script = hangs_after_a_saved_round();
     let mut first = ModelCall::start_shaped(&reg, &chat, &run, tool, FIRST_CALL_ID, input, |ctx| {
-        ctx.provider = script
+        ctx.inference.as_mut().unwrap().provider = script
     });
     poll_until("the finished round never reached disk", || {
         saved_files(chat.id)
@@ -1637,7 +1954,7 @@ fn hang_in_background(
     run: &CancelToken,
 ) -> UnboundedReceiver<Envelope> {
     let (mut ctx, events) = call_ctx(reg, chat.id, run, LIVE_CALL_ID);
-    ctx.provider = hangs_after_a_saved_round();
+    ctx.inference.as_mut().unwrap().provider = hangs_after_a_saved_round();
     let receipt = exec(reg, TASK_TOOL, background_input(LIVE_NAME, None), &ctx);
     assert!(receipt.backgrounded, "{}", receipt.output.as_text());
     let [transcript, _] = checkpoint_files(chat.id, LIVE_CALL_ID);
@@ -1718,7 +2035,8 @@ fn a_resume_cancelled_while_queued_keeps_its_checkpoint() {
     let chat = Chat::live();
     let (_trigger, run) = CancelToken::new();
     let (mut first, _events) = call_ctx(&reg, chat.id, &run, FIRST_CALL_ID);
-    first.provider = scripted(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)]);
+    first.inference.as_mut().unwrap().provider =
+        scripted(vec![Turn::Call(peek_call()), Turn::Fault(FAULT_MSG)]);
     exec(&reg, TASK_TOOL, task_input(LIVE_NAME, None), &first);
     let _running = hang_in_background(&reg, &chat, &run);
 

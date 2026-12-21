@@ -17,10 +17,11 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use strum::{Display, VariantArray};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tracing::warn;
 
 use crate::SessionControl;
+use crate::external::Decision;
 pub const NO_FILES_FOUND: &str = "No files found";
 const UNPRICED_UNDER_CAP: &str =
     "maki has no price for this model, so --max-budget-usd does not count its turns";
@@ -862,6 +863,15 @@ pub enum AgentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Only the interactive owner can reply. A general tool rule, plugin
+    /// answer or replayed event cannot approve a check on a private copy.
+    ExternalCheck {
+        id: String,
+        tool: ToolKey,
+        target: String,
+        #[serde(skip)]
+        reply: oneshot::Sender<Decision>,
+    },
     /// A `permission.prompt` layer allowed a call that would have prompted.
     /// The prompt is where the user learns what the agent is about to do, so
     /// a frontend marks the row instead. `id` is the closest row the user can
@@ -1521,11 +1531,25 @@ pub struct SubagentInfo {
 pub struct EventSender {
     tx: UnboundedSender<Envelope>,
     run_id: u64,
+    check_prompts: bool,
 }
 
 impl EventSender {
     pub fn new(tx: UnboundedSender<Envelope>, run_id: u64) -> Self {
-        Self { tx, run_id }
+        Self {
+            tx,
+            run_id,
+            check_prompts: false,
+        }
+    }
+
+    pub fn with_check_prompts(mut self) -> Self {
+        self.check_prompts = true;
+        self
+    }
+
+    pub fn supports_check_prompts(&self) -> bool {
+        self.check_prompts
     }
 
     pub fn send(&self, event: impl Into<AgentEvent>) -> Result<(), AgentError> {
@@ -1558,8 +1582,8 @@ impl EventSender {
     /// without keeping the [`EventStreamGuard`] in scope.
     pub fn with_run_id(&self, run_id: u64) -> Self {
         Self {
-            tx: self.tx.clone(),
             run_id,
+            ..self.clone()
         }
     }
 }

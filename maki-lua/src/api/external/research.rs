@@ -1,0 +1,228 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use maki_agent::agent::tool_dispatch;
+use maki_agent::external::{Descriptor, Open, READ, RESEARCH, Research};
+use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
+use maki_agent::tools::{
+    CallOrigin, Deadline, FileAccess, TASK_TOOL_NAME, ToolFilter, execution_ctx,
+};
+use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender};
+use maki_config::ToolKey;
+use maki_storage::id::MakiId;
+use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Table};
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::{Mutex, mpsc::unbounded_channel};
+use tokio::time::{sleep, timeout};
+
+use super::{ACCESS_INTERVAL, Access, AccessScope, TurnPermissions, with_registration};
+use crate::api::util::pair::{Pair, pair};
+
+const MAX_PROMPT: usize = 512;
+const MAX_ANSWER: usize = 8192;
+const MAX_REQUESTS: usize = 4;
+const LIMIT: Duration = Duration::from_secs(180);
+const STOP_GRACE: Duration = Duration::from_secs(1);
+const RUN_ID: u64 = 0;
+const UNAVAILABLE: &str = "Read-only research is unavailable or declined. Do not retry.";
+const FAILED: &str = "Research did not finish. Do not retry.";
+
+pub(super) struct Parent {
+    session: MakiId,
+    instructions: Arc<str>,
+}
+
+impl Parent {
+    pub(super) fn new(request: &Open) -> Self {
+        Self {
+            session: request.session,
+            instructions: request.instructions.as_str().into(),
+        }
+    }
+}
+
+pub(super) struct Target<'a> {
+    parent: &'a Parent,
+    agent: &'a Descriptor,
+    tool: &'a str,
+    scope: &'a str,
+}
+
+impl Access {
+    pub(super) fn research_target(&self, lua: &Lua) -> Option<Target<'_>> {
+        let parent = self.parent.as_ref()?;
+        let AccessScope::Registered(agent, _) = &self.scope else {
+            return None;
+        };
+        let tool = agent.task_tool.as_deref()?;
+        let scope = agent.profile_scopes.get(READ)?;
+        if !agent.selectable
+            || !self.builtin(TASK_TOOL_NAME)
+            || self.registry.get(tool)?.source.plugin.as_ref() != agent.plugin
+            || self.permissions.cwd().as_ref() != &self.cwd
+            || !self.permissions.allows_external_research(&self.registry)
+            || !with_registration(lua, agent, READ, |entry| {
+                Ok(entry.task_args.get("profile").is_some_and(|p| p == READ))
+            })
+            .ok()?
+        {
+            return None;
+        }
+        self.check(lua).ok()?;
+        agent.check_profile_scope(&self.permissions, READ).ok()?;
+        Some(Target {
+            parent,
+            agent,
+            tool,
+            scope,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct Answer {
+    text: String,
+    tokens: Option<u64>,
+}
+
+pub(super) fn install(
+    lua: &Lua,
+    turn: &Table,
+    permissions: &Arc<TurnPermissions>,
+    model: String,
+) -> LuaResult<()> {
+    let permissions = Arc::clone(permissions);
+    let requests = AtomicUsize::new(0);
+    turn.set(
+        "research",
+        lua.create_async_function(move |lua, (_, id, prompt): (Table, String, String)| {
+            let permissions = Arc::clone(&permissions);
+            let model = model.clone();
+            let allowed = requests.fetch_add(1, Ordering::Relaxed) < MAX_REQUESTS;
+            async move {
+                let result = if allowed {
+                    permissions.research(&lua, id, model, prompt).await
+                } else {
+                    Err(UNAVAILABLE)
+                };
+                let (answer, err): Pair<Answer> = pair(result);
+                Ok((answer.map(|value| lua.to_value(&value)).transpose()?, err))
+            }
+        })?,
+    )
+}
+
+impl TurnPermissions {
+    async fn research(
+        &self,
+        lua: &Lua,
+        id: String,
+        model: String,
+        prompt: String,
+    ) -> Result<Answer, &'static str> {
+        if !self.claim(&id)
+            || prompt.trim().is_empty()
+            || prompt.len() > MAX_PROMPT
+            || prompt.contains(char::is_control)
+        {
+            return Err(UNAVAILABLE);
+        }
+        let access = &self.access;
+        let agent = access.research_target(lua).ok_or(UNAVAILABLE)?.agent;
+        let label = agent.model_alias.as_deref().unwrap_or(&agent.name);
+        let target =
+            format!("{label} ({model}) · read-only checkout, excludes private edits · {prompt}");
+        if self.approve(lua, id, RESEARCH.into(), target).await != "allow_once" {
+            return Err(UNAVAILABLE);
+        }
+        let Target {
+            parent,
+            agent,
+            tool,
+            scope,
+        } = access.research_target(lua).ok_or(UNAVAILABLE)?;
+        let (events, mut rx) = unbounded_channel();
+        let (reply, answers) = unbounded_channel();
+        let (stop, cancel) = CancelToken::new();
+        let mut ctx = execution_ctx(
+            &AgentMode::Build,
+            &EventSender::new(events, RUN_ID),
+            cancel,
+            Arc::clone(&access.permissions),
+            FileAccess::fresh(),
+            Some(Arc::new(Mutex::new(answers))),
+            Arc::clone(&access.registry),
+        );
+        ctx.session_id = Some(parent.session.into());
+        ctx.deadline = Deadline::after(LIMIT);
+        ctx.tool_filter = Arc::new(ToolFilter::Only(vec![TASK_TOOL_NAME.into(), tool.into()]));
+        ctx.external_research = Some(Arc::new(Research {
+            agent: agent.clone(),
+            model,
+            instructions: Arc::clone(&parent.instructions),
+        }));
+        let input = json!({"description": "Read-only research", "subagent_type": RESEARCH, "prompt": prompt});
+        let call = tool_dispatch::run(
+            MakiId::generate().to_string(),
+            TASK_TOOL_NAME,
+            &input,
+            &ctx,
+            CallOrigin::Nested,
+        );
+        tokio::pin!(call);
+        let mut answered = false;
+        let revoked = async {
+            loop {
+                sleep(ACCESS_INTERVAL).await;
+                if access.research_target(lua).is_none() {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(revoked);
+        let deadline = sleep(LIMIT);
+        tokio::pin!(deadline);
+        let done = loop {
+            tokio::select! {
+                biased;
+                _ = self.expired.cancelled() => break None,
+                _ = self.cancel.cancelled() => break None,
+                _ = &mut revoked => break None,
+                _ = &mut deadline => break None,
+                done = &mut call => break Some(done),
+                Some(event) = rx.recv() => {
+                    if let AgentEvent::PermissionRequest { id, tool: name, scopes, reason } = event.event {
+                        if answered || name != ToolKey::native(tool) || scopes != [scope]
+                            || reason.is_some() || access.research_target(lua).is_none() {
+                            break None;
+                        }
+                        answered = true;
+                        let answer = TaggedAnswer::new(&id, PermissionAnswer::AllowOnce).encode();
+                        reply.send(answer).map_err(|_| FAILED)?;
+                    }
+                }
+            }
+        };
+        let Some(done) = done else {
+            stop.cancel();
+            let _ = timeout(STOP_GRACE, call).await;
+            return Err(FAILED);
+        };
+        if done.is_error || done.backgrounded || access.research_target(lua).is_none() {
+            return Err(FAILED);
+        }
+        let tokens = done
+            .output
+            .state()
+            .and_then(|state| state.get("tokens")?.as_u64());
+        let mut text = done.output.as_text();
+        if text.len() > MAX_ANSWER {
+            const CLIPPED: &str = " … [truncated]";
+            text.truncate(text.floor_char_boundary(MAX_ANSWER - CLIPPED.len()));
+            text.push_str(CLIPPED);
+        }
+        Ok(Answer { text, tokens })
+    }
+}

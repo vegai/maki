@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use maki_agent::agent::tool_dispatch::silent_mutation_check;
 use maki_agent::cancel::CancelToken;
 use maki_agent::tools::{
-    Deadline, FileKey, MAIN_TASK_ID, ToolAudience, ToolContext, ToolLive, ToolOutputMode,
+    BackgroundFor, Deadline, FileKey, MAIN_TASK_ID, ToolAudience, ToolContext, ToolLive,
+    ToolOutputMode,
 };
 use maki_agent::{AgentEvent, AgentSeed, TaskLabel, ToolPart};
 use maki_config::{AgentConfig, ToolOutputLines};
@@ -18,6 +19,7 @@ use mlua::{
 use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 
+use crate::api::external::{Access, MODEL_RESTRICTED, model_restricted};
 use crate::api::tool::{LuaOutputFormat, ToolCallReply, extract_format};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::{TableExt, json_to_lua};
@@ -28,6 +30,7 @@ use crate::runtime::{
     move_self,
 };
 
+const PLAN_EDIT_DENIED: &str = "External edits are unavailable in plan mode";
 const DEADLINE_ALREADY_SET_MSG: &str = "ctx:set_deadline() already called";
 const WRITE_TOOL: &str = "write";
 const BACKGROUND_HOOK_ALREADY_SET_MSG: &str = "ctx:on_background() already called";
@@ -139,6 +142,11 @@ impl From<&ToolContext> for AgentContext {
         let mut c = ctx.clone();
         c.deadline = Deadline::default();
         c.tool_output_lines = ToolOutputLines::default();
+        if matches!(c.background_for, BackgroundFor::None)
+            && let Some(call) = &c.call
+        {
+            c.background_for = BackgroundFor::Call(Arc::clone(call));
+        }
         Self(c)
     }
 }
@@ -175,6 +183,7 @@ pub(crate) struct LuaCtx {
     /// re-rendered.
     session_id: Option<SessionRef>,
     task_id: Option<Arc<str>>,
+    pub(crate) worker: Option<Arc<Access>>,
     pub(crate) finish_tx: Mutex<Option<oneshot::Sender<ToolCallReply>>>,
 }
 
@@ -215,6 +224,7 @@ impl LuaCtx {
             tool_output_lines: ctx.tool_output_lines,
             session_id: ctx.session_id.clone(),
             task_id: ctx.task_id.clone(),
+            worker: None,
             finish_tx: Mutex::default(),
         }
     }
@@ -250,6 +260,7 @@ impl LuaCtx {
             tool_output_lines: ctx.tool_output_lines,
             session_id: ctx.session_id,
             task_id: ctx.task_id,
+            worker: None,
             finish_tx: Mutex::default(),
         }
     }
@@ -337,6 +348,103 @@ impl UserData for LuaCtx {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("cancelled", |_, this, ()| Ok(this.cancel.is_cancelled()));
 
+        #[cfg(target_os = "linux")]
+        methods.add_async_method(
+            "external_source",
+            |lua, this, (root, request): (AnyUserData, Table)| async move {
+                let Some(worker) = &this.worker else {
+                    return Ok(this.cap_err_pair("external_source"));
+                };
+                worker
+                    .source(&lua, root, request, || this.cancel.is_cancelled())
+                    .await
+            },
+        );
+
+        methods.add_method("external_research_model", |_, this, ()| {
+            Ok(this
+                .agent()
+                .and_then(|ctx| ctx.external_research.as_ref())
+                .map(|r| r.model.clone()))
+        });
+        methods.add_method("external_code_execution", |lua, this, ()| {
+            Ok(!this.cancel.is_cancelled()
+                && this
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.code_execution(lua)))
+        });
+        methods.add_method("external_search_tools", |lua, this, ()| {
+            let Some(worker) = &this.worker else {
+                return Ok(None);
+            };
+            worker.search_tools(lua)
+        });
+        methods.add_method("external_checks", |_, this, ()| {
+            Ok(this
+                .worker
+                .as_ref()
+                .is_some_and(|access| access.worker_checks()))
+        });
+        methods.add_method("external_commands", |lua, this, ()| {
+            let Some(worker) = &this.worker else {
+                return Ok(None);
+            };
+            worker.command_options(lua)
+        });
+        methods.add_async_method(
+            "ask_external_check",
+            |lua, this, request: Table| async move {
+                let (Some(worker), Some(agent)) = (&this.worker, this.agent()) else {
+                    return Ok("cancelled");
+                };
+                worker
+                    .ask_check(&lua, &agent.event_tx, &this.cancel, request)
+                    .await
+            },
+        );
+
+        methods.add_method(
+            "check_external_workspace",
+            |lua, this, (edit, local, scope): (bool, Option<bool>, Option<String>)| {
+                let Some(agent) = this.agent() else {
+                    return Ok(this.cap_err_pair("check_external_workspace"));
+                };
+                if !agent
+                    .permissions
+                    .project_still_trusted(&agent.permissions.cwd())
+                {
+                    return Ok(err_pair("External workers require a trusted project"));
+                }
+                if !local.unwrap_or(false)
+                    && (agent.model_policy.is_restrictive() || model_restricted(lua))
+                {
+                    return Ok(err_pair(MODEL_RESTRICTED));
+                }
+                if edit
+                    && let Some(chat) = agent.background_for.chat()
+                    && let Some(reason) = AgentSeed::background_write_block(chat)
+                {
+                    return Ok(err_pair(reason));
+                }
+                if edit && agent.mode.plan_path().is_some() {
+                    return Ok(err_pair(PLAN_EDIT_DENIED));
+                }
+                if let Some(scope) = scope {
+                    let Some(worker) = &this.worker else {
+                        return Ok(err_pair("No external worker monitor for this tool"));
+                    };
+                    return Ok(pair(worker.bind(lua, edit, scope).map(|()| true)));
+                }
+                Ok(pair(
+                    agent
+                        .permissions
+                        .check_external_tools(edit, &agent.registry)
+                        .map(|()| true),
+                ))
+            },
+        );
+
         methods.add_method("output_mode", |_, this, ()| Ok(this.output_mode().as_str()));
 
         methods.add_method("workflow", |_, this, ()| {
@@ -368,13 +476,16 @@ impl UserData for LuaCtx {
         // fills its own window, so it must never gauge its room against
         // the parent session's.
         methods.add_method("context_usage", |lua, this, ()| {
-            let Some(agent) = this.agent() else {
-                return Ok(this.cap_err_pair("context_usage"));
-            };
-            let usage = lua.create_table()?;
-            usage.set("size", agent.context_size)?;
-            usage.set("window", agent.model.context_window)?;
-            Ok((Some(usage), None))
+            if let Some(agent) = this.agent()
+                && let Some(inference) = &agent.inference
+            {
+                let usage = lua.create_table()?;
+                usage.set("size", agent.context_size)?;
+                usage.set("window", inference.model.context_window)?;
+                Ok((Some(usage), None))
+            } else {
+                Ok(this.cap_err_pair("context_usage"))
+            }
         });
 
         methods.add_method("tool_use_id", |_, this, ()| {
@@ -676,10 +787,14 @@ mod tests {
     use std::path::PathBuf;
     use tokio::sync::mpsc::unbounded_channel;
 
-    use maki_agent::tools::test_support::stub_ctx_with;
+    use maki_agent::SessionMailbox;
+    use maki_agent::permissions::PermissionManager;
+    use maki_agent::tools::test_support::{stub_ctx_with, stub_seed};
     use maki_agent::tools::{LocalTool, ToolAudience};
     use maki_agent::{AgentMode, InstructionBlock};
+    use maki_config::project::{self, TrustMode};
     use mlua::Lua;
+    use tempfile::tempdir;
     use test_case::test_case;
 
     use super::*;
@@ -696,6 +811,61 @@ mod tests {
 
     fn session_ref() -> SessionRef {
         SESSION_ID.parse().expect("valid session id")
+    }
+
+    fn trusted_ctx(cwd: &Path, mode: &AgentMode) -> ToolContext {
+        let project = project::resolve_noninteractive(cwd, TrustMode::Session);
+        let mut ctx = stub_ctx_with(mode, None, None);
+        ctx.permissions = Arc::new(PermissionManager::new(
+            Default::default(),
+            cwd.to_owned(),
+            project.project_config,
+            Arc::default(),
+        ));
+        ctx
+    }
+
+    #[test_case(true ; "planning_owner")]
+    #[test_case(false ; "building_owner")]
+    fn external_background_edits_follow_chat_mode(planning: bool) {
+        let dir = tempdir().unwrap();
+        let chat = MakiId::generate();
+        let mailbox = SessionMailbox::register(chat);
+        let seed = mailbox.publish_seed(stub_seed(chat));
+        if planning {
+            seed.set_chat_settings(
+                Default::default(),
+                &AgentMode::Plan(dir.path().join("plan.md")),
+            );
+        }
+        let mut ctx = trusted_ctx(dir.path(), &AgentMode::Build);
+        ctx.background_for = BackgroundFor::Chat(chat);
+        let result: Pair<bool> = Lua::new()
+            .load("local ctx = ... return ctx:check_external_workspace(true)")
+            .call(LuaCtx::handler(&ctx))
+            .unwrap();
+        assert_eq!(result.0, (!planning).then_some(true));
+        assert_eq!(result.1, AgentSeed::background_write_block(chat));
+    }
+
+    #[test_case(true ; "edit_refused")]
+    #[test_case(false ; "research_allowed")]
+    fn external_workspace_in_plan_mode(edit: bool) {
+        let dir = tempdir().unwrap();
+        let ctx = trusted_ctx(dir.path(), &AgentMode::Plan(dir.path().join("plan.md")));
+        let lua = Lua::new();
+        let result: Pair<bool> = lua
+            .load("local ctx, edit = ... return ctx:check_external_workspace(edit)")
+            .call((LuaCtx::handler(&ctx), edit))
+            .unwrap();
+        assert_eq!(
+            result,
+            if edit {
+                err_pair(PLAN_EDIT_DENIED)
+            } else {
+                (Some(true), None)
+            }
+        );
     }
 
     fn populated_ctx() -> ToolContext {
@@ -764,7 +934,10 @@ mod tests {
         let size: u32 = usage.get("size").unwrap();
         let window: u32 = usage.get("window").unwrap();
         assert_eq!(size, USED);
-        assert_eq!(window, tool_ctx.model.context_window);
+        assert_eq!(
+            window,
+            tool_ctx.inference.as_ref().unwrap().model.context_window
+        );
     }
 
     #[test]

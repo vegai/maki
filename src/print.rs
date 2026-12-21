@@ -298,6 +298,7 @@ impl Printer<'_> {
             | AgentEvent::AuthRequired
             | AgentEvent::AllowedByPlugin { .. }
             | AgentEvent::PermissionRequest { .. }
+            | AgentEvent::ExternalCheck { .. }
             | AgentEvent::SubagentHistory { .. }
             | AgentEvent::ToolSnapshot { .. }
             | AgentEvent::ToolHeaderSnapshot { .. }

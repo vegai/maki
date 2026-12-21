@@ -10,6 +10,8 @@ mod native;
 pub(crate) mod private_dir;
 #[cfg(target_os = "linux")]
 mod snapshot;
+#[cfg(target_os = "linux")]
+pub(crate) mod source;
 
 use mlua::{Lua, Result as LuaResult, Table};
 

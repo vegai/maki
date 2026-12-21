@@ -8,7 +8,7 @@ use std::iter;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use common::{Chat, Parked, WAIT, call_ctx, done_text, exec, next_task_event, request_move};
+use common::{Chat, Parked, WAIT, done_text, exec, next_task_event, request_move};
 use maki_agent::cancel::{CancelToken, CancelTrigger};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::tools::test_support::stub_ctx;
@@ -134,8 +134,7 @@ impl Running {
     /// scope under the run token, in the chat {chat}.
     fn start(host: &Host, chat: MakiId, tool: &str, parked: &Parked) -> Self {
         let (run, run_token) = CancelToken::new();
-        let (mut ctx, events) = call_ctx(&host.reg, chat, &run_token, CALL_ID);
-        ctx.provider = Arc::clone(&parked.provider);
+        let (ctx, events) = parked.call_ctx(&host.reg, chat, &run_token, CALL_ID);
         let cancels = Arc::clone(&ctx.subagent_cancels);
         let reg = Arc::clone(&host.reg);
         let tool = tool.to_owned();

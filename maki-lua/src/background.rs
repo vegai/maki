@@ -479,8 +479,11 @@ impl BackgroundTasks {
             .await
             .ok()
             .and_then(Result::ok);
+        // A successful send can wake us before the receipt is settled.
+        // Rejoin the delivery lock on both the reply and timeout paths.
+        let mut waiters = lock(&self.waiters);
         stopped.output = arrived.or_else(|| {
-            lock(&self.waiters).remove(id);
+            waiters.remove(id);
             reply.try_recv().ok()
         });
         Ok(stopped)
@@ -536,9 +539,7 @@ impl BackgroundTasks {
         task.cancel.finish();
         if let Some(mailbox) = &task.mailbox {
             let output = done.output.as_text();
-            if self.hand_to_waiter(id, &output) {
-                mailbox.settle(id, None);
-            } else {
+            if !self.hand_to_waiter(id, &output, mailbox) {
                 let (text, display, end) = task.notice(&done, &output);
                 mailbox.settle(
                     id,
@@ -634,10 +635,16 @@ impl BackgroundTasks {
 
     /// Under the lock the timeout path takes to withdraw, so the output goes to
     /// exactly one of the stop and the run's mailbox.
-    fn hand_to_waiter(&self, id: &str, output: &str) -> bool {
-        lock(&self.waiters)
-            .remove(id)
-            .is_some_and(|waiter| waiter.send(output.to_owned()).is_ok())
+    fn hand_to_waiter(&self, id: &str, output: &str, mailbox: &SessionMailbox) -> bool {
+        let mut waiters = lock(&self.waiters);
+        let Some(waiter) = waiters.remove(id) else {
+            return false;
+        };
+        if waiter.send(output.to_owned()).is_err() {
+            return false;
+        }
+        mailbox.settle(id, None);
+        true
     }
 
     /// A moved call whose receipt never reached the model: the dispatcher

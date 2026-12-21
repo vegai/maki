@@ -623,6 +623,20 @@ pub(crate) fn layer_plugins(lua: &Lua, name: &str) -> String {
         .join(", ")
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn owned_callable(lua: &Lua, name: &str, owner: &str) -> LuaResult<Option<Function>> {
+    let owned = lua.app_data_ref::<SlotStore>().is_some_and(|store| {
+        store
+            .slots
+            .get(name)
+            .and_then(|entry| entry.owner.as_deref())
+            == Some(owner)
+    });
+    owned
+        .then(|| make_callable(lua, name.to_owned()))
+        .transpose()
+}
+
 /// The callable closes over `name` only and reads the store on every call,
 /// so a handle given out before a reload keeps working after it.
 fn make_callable(lua: &Lua, name: String) -> LuaResult<Function> {

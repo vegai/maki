@@ -17,6 +17,8 @@ end
 
 local DEFAULT_OUTPUT_LINES = 3
 local STAT_SEP = " · "
+local MAX_TOKEN_COUNT = 2 ^ 53 - 1
+local MAX_REVIEW_BYTES = 128
 -- A task waiting for a slot has no subagent yet, so this is the one frame the
 -- plugin draws on the card itself.
 local WAIT_MARK = "○ "
@@ -45,7 +47,7 @@ local description = [[Launch an autonomous subagent to perform tasks independent
 
 Subagent types (set via `subagent_type`):
 - `research` (default): Read-only tools. For codebase exploration or gathering context.
-- `general`: Full tool access. For delegating implementation work.
+- `general`: Can edit files. External workers return changes for review.
 
 Notes:
 1. Launch multiple tasks concurrently when possible.
@@ -119,6 +121,53 @@ local function failure_body(output, ctx, frame)
     view:toggle()
   end)
   return buf
+end
+
+local function worker_header(input, state)
+  local fields = { state.worker, state.profile, "billing unverified" }
+  if state.tokens then
+    fields[#fields + 1] = tostring(state.tokens) .. " external tokens"
+  end
+  if state.review then
+    fields[#fields + 1] = "artifact " .. state.review
+  end
+  local header = maki.ui.buf({ scratch = true })
+  header:line({ { input.description }, { " · " .. table.concat(fields, " · "), "dim" } })
+  return header
+end
+
+local function run_worker(worker, input, ctx, on_movable)
+  local state = { worker = worker.spec, profile = worker.profile }
+  local text, err, format = maki.agent.call_tool(ctx, worker.task_tool, worker.task_args, {
+    on_movable = on_movable,
+    on_live_buf = Runner.live and function(buf)
+      ctx:live_buf(buf)
+    end or nil,
+    on_state = function(child)
+      if type(child) ~= "table" or child.agent ~= worker.id or child.profile ~= worker.profile then
+        return
+      end
+      local tokens, review = child.tokens, child.review
+      if type(tokens) == "number" and tokens >= 0 and tokens <= MAX_TOKEN_COUNT and tokens % 1 == 0 then
+        state.tokens = tokens
+      end
+      if
+        worker.profile == "code"
+        and type(review) == "string"
+        and #review <= MAX_REVIEW_BYTES
+        and review:match("^[%w_-]+$")
+      then
+        state.review = review
+      end
+    end,
+  })
+  return {
+    llm_output = err or text,
+    is_error = err ~= nil,
+    format = format,
+    header = worker_header(input, state),
+    state = state,
+  }
 end
 
 -- A deploy or a crash can end the process in the middle of a task. So every
@@ -248,18 +297,25 @@ local function run_task(input, ctx, token)
   -- Opened before the slot wait, so a moved task waiting for a slot can
   -- already take messages: they ride with its first prompt.
   if previous then
+    if prepared.worker then
+      return { llm_output = "Cannot resume a native task with an external worker.", is_error = true }
+    end
     prepared.options.checkpoint = previous.checkpoint
     prepared.message = (input.prompt and input.prompt ~= "") and input.prompt or CONTINUE
     if prepared.capture then
       prepared.capture.value = previous.record.value
     end
   end
-  local sess, sess_err = maki.agent.session(ctx, prepared.options)
-  if sess_err then
-    return { llm_output = prepared.error_context .. sess_err, is_error = true }
+  local sess
+  if not prepared.worker then
+    local sess_err
+    sess, sess_err = maki.agent.session(ctx, prepared.options)
+    if sess_err then
+      return { llm_output = prepared.error_context .. sess_err, is_error = true }
+    end
   end
-  local id = sess:id()
-  local saved = saved_paths(sid, id)
+  local id = sess and sess:id()
+  local saved = id and saved_paths(sid, id)
   -- A provider may repeat call ids. Whoever holds the files keeps them, and this
   -- task runs unsaved.
   if saved and not claim(saved, token) then
@@ -279,9 +335,14 @@ local function run_task(input, ctx, token)
     end
     drop_expired(saved)
   end
+  local name = task_input.description
+  local worker_movable
   local function receipt()
-    local note = Runner.allow_background and STEER_NOTE or ""
-    return string.format(MOVED_RECEIPT, prepared.options.name) .. note
+    if worker_movable == false then
+      return nil, "The worker cannot move right now"
+    end
+    local note = sess and Runner.allow_background and STEER_NOTE or ""
+    return string.format(MOVED_RECEIPT, name) .. note
   end
 
   -- pcall so a raised error cannot leak the permit or the session: left to
@@ -289,18 +350,20 @@ local function run_task(input, ctx, token)
   -- idle VM.
   local foreground_note, permit
   local run_in_background = Runner.allow_background and input.background == true
-  local ok, out, counts = pcall(function()
-    -- A background task moves before it waits for a slot, so a full house
-    -- never holds the model's turn. Once moved it still queues for a slot
-    -- like any other task. A blocking task only gets its hook once it holds a
-    -- slot. Moving fails where background work is off (a zero
-    -- --background-timeout), and then the task simply runs blocking.
+  local function allow_move()
+    ctx:on_background(receipt)
     if run_in_background then
-      ctx:on_background(receipt)
       local moved, move_err = ctx:background()
       if not moved then
         foreground_note = string.format(FOREGROUND_NOTE, tostring(move_err))
       end
+    end
+  end
+  local ok, out, counts = pcall(function()
+    -- Native sessions can move before waiting for a slot. A worker first
+    -- needs the foreground channel for its own tool's permission prompt.
+    if sess and run_in_background then
+      allow_move()
     end
 
     -- Shown only while every slot is taken, moved subagents included.
@@ -310,8 +373,19 @@ local function run_task(input, ctx, token)
     end)
     card:set_lines({})
 
+    if prepared.worker then
+      return run_worker(prepared.worker, input, ctx, function(movable)
+        if worker_movable ~= nil then
+          worker_movable = movable
+          ctx:set_movable(movable)
+        elseif movable then
+          worker_movable = true
+          allow_move()
+        end
+      end)
+    end
     if not run_in_background then
-      ctx:on_background(receipt)
+      allow_move()
     end
     if Runner.live then
       ctx:live_buf(card)
@@ -320,7 +394,9 @@ local function run_task(input, ctx, token)
   end)
 
   -- Closing finishes the transcript file, so only now is it known to exist.
-  sess:close(ok and out or { llm_output = tostring(out), is_error = true })
+  if sess then
+    sess:close(ok and out or { llm_output = tostring(out), is_error = true })
+  end
   if permit then
     permit:release()
   end
@@ -375,7 +451,7 @@ local function header(input)
   return input.description or input.resume
 end
 
-local function restore(_input, output, is_error, ctx)
+local function restore_body(output, is_error, ctx)
   if is_error then
     -- Older builds put the hint last. The failure body leaves it out, so the
     -- host would print the whole reply again below it. With no body, the
@@ -393,6 +469,15 @@ local function restore(_input, output, is_error, ctx)
     return failure_body(output, ctx)
   end
   return result_body(output, ctx)
+end
+
+local function restore(input, output, is_error, ctx)
+  local body = restore_body(output, is_error, ctx)
+  local state = ctx:state()
+  if state and state.worker then
+    return { body = body, header = worker_header(input, state) }
+  end
+  return body
 end
 
 maki.api.register_tool({

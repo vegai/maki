@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{debug, error, info, warn};
 
+use maki_providers::model::EXTERNAL_PREFIX;
 use maki_providers::provider::Provider;
 use maki_providers::{
     ContentBlock, ContextGauge, FactSource, IMAGE_PLACEHOLDER, ImageSource, InputTransformation,
@@ -35,7 +36,7 @@ use crate::prompt::ResolvedPrompts;
 use crate::tools::hook::Verdict;
 use crate::tools::{
     BackgroundFor, Deadline, FileAccess, LocalTools, ToolAudience, ToolContext, ToolFilter,
-    ToolOutputMode, ToolRegistry,
+    ToolInference, ToolOutputMode, ToolRegistry,
 };
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, DoneReason, EventSender,
@@ -69,6 +70,8 @@ const STOP_FINISHED: &str = "finished";
 const STOP_MAX_TOKENS: &str = "max_tokens";
 const EMPTIED_MESSAGE: &str = "A plugin emptied the message, so there was nothing to send.";
 const NO_FRAME: &str = "no prompt frame to send the request under";
+const EXTERNAL_COMPACTION: &str =
+    "External agents cannot compact native history. Clear the compaction tier in /model.";
 /// The reason the API gives when it drops the old model's thinking after a
 /// switch. That is expected and does not mean the prefix moved.
 const MODEL_BINDING_MISMATCH: &str = "model_binding_mismatch";
@@ -88,20 +91,29 @@ pub async fn resolve_compaction_model(
     model: &Model,
     timeouts: maki_providers::Timeouts,
     model_policy: &ModelPolicy,
-) -> (Arc<dyn Provider>, Model) {
+) -> Result<(Arc<dyn Provider>, Model), AgentError> {
     // When the tier names the session model, the session's own copy wins,
     // since a rebuild would forget what it learned at runtime, like the
     // context window the server really serves.
-    if let Some(spec) = model_registry::resolve_tier(Some(&*model.provider), ModelTier::Compaction)
+    let selected = model_registry::resolve_tier(Some(&model.provider), ModelTier::Compaction);
+    if selected
+        .as_ref()
+        .is_some_and(|spec| spec.starts_with(EXTERNAL_PREFIX))
+    {
+        return Err(AgentError::Config {
+            message: EXTERNAL_COMPACTION.into(),
+        });
+    }
+    if let Some(spec) = selected
         && spec != model.spec()
         && let Ok(mut m) = Model::from_spec_with_policy(&spec, model_policy).await
         && let Ok(p) = maki_providers::provider::from_model_async(&mut m, timeouts)
             .await
             .inspect_err(|err| warn!(provider = %m.provider, model = %m.id, error = %err, "compaction model unavailable, falling back to the session model"))
     {
-        return (Arc::from(p), m);
+        return Ok((Arc::from(p), m));
     }
-    (Arc::clone(provider), model.clone())
+    Ok((Arc::clone(provider), model.clone()))
 }
 
 /// The model and provider a frontend is running. Shared, so a picker can swap
@@ -1163,8 +1175,11 @@ impl<'h> Agent<'h> {
 
     fn tool_context(&self, tool_filter: Arc<ToolFilter>) -> ToolContext {
         ToolContext {
-            provider: Arc::clone(&self.provider),
-            model: Arc::clone(&self.model),
+            external_research: None,
+            inference: Some(ToolInference {
+                provider: Arc::clone(&self.provider),
+                model: Arc::clone(&self.model),
+            }),
             event_tx: self.event_tx.clone(),
             mode: self.mode.clone(),
             session_id: self.session_id.clone(),
@@ -1277,7 +1292,7 @@ impl<'h> Agent<'h> {
             self.timeouts,
             &self.model_policy,
         )
-        .await;
+        .await?;
         let hooks = self.hooks();
         let facts = next.facts.clone();
         let frame = new_frame(next, self.mcp.as_ref(), &self.model);
@@ -6041,6 +6056,39 @@ mod tests {
         assistant_response(vec![ContentBlock::Text {
             text: SUMMARY.into(),
         }])
+    }
+
+    #[test_case(None ; "session_model")]
+    #[test_case(Some("@removed/worker") ; "missing_external_owner")]
+    #[test_case(Some("@invalid") ; "malformed_external_selector")]
+    #[tokio::test]
+    async fn compaction_tier_checks_the_owner_before_sending_history(external: Option<&str>) {
+        let _home = isolated_home();
+        let mock = MockProvider::new(vec![summary_response()]);
+        let requests = Arc::clone(&mock.requests);
+        let mut history = History::new(vec![Message::user(CARRIED.into())]);
+        let (mut agent, _events) = make_agent(mock, &mut history);
+        agent.carry_from = agent.history.len();
+        model_registry::set(
+            external.map_or_else(|| agent.model.spec(), str::to_owned),
+            ModelTier::Compaction,
+        );
+        let result = agent.do_compact(CompactSteer::manual()).await;
+        if external.is_some() {
+            assert!(
+                matches!(result, Err(AgentError::Config { message }) if message == EXTERNAL_COMPACTION)
+            );
+            assert!(requests.lock().unwrap().is_empty());
+            assert_eq!(
+                agent.history.as_slice()[0].first_text_content(),
+                Some(CARRIED)
+            );
+        } else {
+            result.unwrap();
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].model, agent.model.id);
+        }
     }
 
     /// The continuation lands after the summary, so measuring before it would

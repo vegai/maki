@@ -156,6 +156,26 @@ local function bounded_errors(errors)
   return table.concat(out, "\n")
 end
 
+local function prepare_worker(model, subagent_type, input, ctx)
+  for key in pairs(input) do
+    if key == "thinking" or key == "output_schema" or not schema.properties[key] then
+      return nil, "External workers do not support task option " .. key
+    end
+  end
+  local edit = subagent_type == "general"
+  if edit and not model.task_edit_args then
+    return nil, "This worker supports read-only research. Select a file-editing worker for general tasks."
+  end
+  local allowed, err = ctx:check_external_workspace(edit)
+  if not allowed then
+    return nil, err
+  end
+  model.profile = edit and "code" or "read"
+  model.task_args = edit and model.task_edit_args or model.task_args
+  model.task_args.task = input.prompt
+  return { worker = model }
+end
+
 function Runner.prepare(input, ctx)
   local subagent_type = input.subagent_type or "research"
   if subagent_type ~= "research" and subagent_type ~= "general" then
@@ -179,12 +199,19 @@ function Runner.prepare(input, ctx)
     end
   end
 
+  if not opts.allow_model and type(input.model) == "string" and maki.model.is_external(input.model) then
+    return nil, "External model selection requires plugins.task.allow_model"
+  end
   local model, model_err = maki.agent.resolve_model(ctx, {
     tier = input.model_tier or opts.default_tier,
     spec = opts.allow_model and input.model or nil,
   })
   if model_err then
     return nil, model_err
+  end
+
+  if model.task_tool then
+    return prepare_worker(model, subagent_type, input, ctx)
   end
 
   local audience = subagent_type == "research" and "research_sub" or "general_sub"

@@ -142,6 +142,9 @@ pub async fn run(
         Some(hook) => hook.filter_input(&id, input).await,
         None => Verdict::Unchanged,
     };
+    if ctx.inference.is_none() && matches!(verdict, Verdict::Replaced(_) | Verdict::Ask { .. }) {
+        return ToolDoneEvent::error(id, "input hook changed or escalated the reviewed command");
+    }
     let (input, ask) = match verdict {
         Verdict::Unchanged => (Cow::Borrowed(input), None),
         Verdict::Replaced(value) => {
@@ -701,6 +704,10 @@ fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     Resolved { name, route }
 }
 
+pub fn resolves_to_plugin(ctx: &ToolContext, name: &str, plugin: &str) -> bool {
+    matches!(resolve(ctx, name).route, Route::Native(entry) if entry.source.plugin.as_ref() == plugin)
+}
+
 /// One callable name, as [`resolve`] would route it.
 pub struct Callable {
     /// The name to dispatch. Always what `resolve` was asked, never an alias.
@@ -1076,6 +1083,12 @@ fn emit_raw_start(
     let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }
 
+fn tool_deferral(ctx: &ToolContext) -> ToolDeferral {
+    ctx.inference
+        .as_ref()
+        .map_or(ToolDeferral::Client, |i| ToolDeferral::for_model(&i.model))
+}
+
 /// Runs without a permission gate: search only reveals names the deferred
 /// catalog already showed the model.
 fn run_tool_search(
@@ -1088,8 +1101,8 @@ fn run_tool_search(
     let tool_id: Arc<str> = Arc::from(TOOL_SEARCH_TOOL_NAME);
     let view = RoutedView::tool_search(input);
     emit_raw_start(ctx, origin, &id, &tool_id, view.summary.clone(), input);
-    let deferral = ToolDeferral::for_model(&ctx.model);
-    let (output, is_error) = match mcp.search_tools(search_query(input), origin, deferral) {
+    let (output, is_error) = match mcp.search_tools(search_query(input), origin, tool_deferral(ctx))
+    {
         Ok(found) => (found, false),
         Err(e) => (e.into(), true),
     };
@@ -1334,7 +1347,7 @@ async fn execute_mcp_tool(
     }
 
     // Only a permitted call loads the tool.
-    let loaded_tools = mcp.load_called(&tool, origin, ToolDeferral::for_model(&ctx.model));
+    let loaded_tools = mcp.load_called(&tool, origin, tool_deferral(ctx));
     let (reply, is_error) = match mcp.call_tool(&tool, input).await {
         Ok(reply) => (reply, false),
         Err(e) => (
@@ -3183,9 +3196,11 @@ mod tests {
         ctx.registry = registry_with(&[PROBE_WIRE]);
 
         assert!(matches!(resolve(&ctx, PROBE_WIRE).route, Route::Local(_)));
+        assert!(!resolves_to_plugin(&ctx, PROBE_WIRE, TEST_PLUGIN));
 
         ctx.local_tools = Arc::default();
         assert!(matches!(resolve(&ctx, PROBE_WIRE).route, Route::Native(_)));
+        assert!(resolves_to_plugin(&ctx, PROBE_WIRE, TEST_PLUGIN));
 
         ctx.registry = Arc::new(ToolRegistry::new());
         assert!(matches!(resolve(&ctx, PROBE_WIRE).route, Route::Mcp(..)));
@@ -3244,7 +3259,7 @@ mod tests {
         let tools = RequestTools::build(
             &ctx.registry,
             &Vars::new(),
-            &ctx.model,
+            &ctx.inference.as_ref().unwrap().model,
             &ctx.config,
             excluded,
             false,
@@ -3282,7 +3297,7 @@ mod tests {
         let tools = RequestTools::assembled(
             serde_json::json!([{ TOOL_NAME_FIELD: OTHER_WIRE }]),
             &ctx.config,
-            &ctx.model,
+            &ctx.inference.as_ref().unwrap().model,
         );
         ctx.tool_filter = Arc::clone(tools.filter());
 

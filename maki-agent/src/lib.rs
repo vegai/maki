@@ -4,6 +4,7 @@ pub mod agent;
 pub mod call_scope;
 pub mod cancel;
 pub mod child_guard;
+pub mod external;
 pub use child_guard::ChildGuard;
 pub mod file_index;
 pub use file_index::{

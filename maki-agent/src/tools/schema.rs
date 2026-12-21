@@ -554,6 +554,17 @@ pub fn validate(schema: &ParamSchema, input: Value) -> Result<Value, ToolInputEr
     walk(schema, input, &mut JsonPath::default())
 }
 
+/// Keep extra top-level arguments when a plugin must reject unsupported
+/// constraints after choosing an execution target.
+pub fn validate_with_extras(schema: &ParamSchema, input: Value) -> Result<Value, ToolInputError> {
+    match schema {
+        ParamSchema::Object { properties, .. } => {
+            validate_object(properties, input, &mut JsonPath::default(), true)
+        }
+        _ => validate(schema, input),
+    }
+}
+
 fn walk(schema: &ParamSchema, value: Value, path: &mut JsonPath) -> Result<Value, ToolInputError> {
     match schema {
         ParamSchema::Any { .. } => Ok(value),
@@ -565,7 +576,7 @@ fn walk(schema: &ParamSchema, value: Value, path: &mut JsonPath) -> Result<Value
             ..
         } => validate_enum(variants, aliases, hint, value, path),
         ParamSchema::Array { items, .. } => validate_array(items, value, path),
-        ParamSchema::Object { properties, .. } => validate_object(properties, value, path),
+        ParamSchema::Object { properties, .. } => validate_object(properties, value, path, false),
         ParamSchema::OpenObject { .. } => coerce_container(value, ParamKind::Object, path),
     }
 }
@@ -670,6 +681,7 @@ fn validate_object(
     properties: &'static [Property],
     value: Value,
     path: &mut JsonPath,
+    keep_extras: bool,
 ) -> Result<Value, ToolInputError> {
     let Value::Object(mut map) = coerce_container(value, ParamKind::Object, path)? else {
         unreachable!("coerce_container(_, Object) returns an Object")
@@ -715,6 +727,10 @@ fn validate_object(
             }
             None => {}
         }
+    }
+    if keep_extras {
+        out.extend(map.into_iter().filter(|(_, value)| !value.is_null()));
+        return Ok(Value::Object(out));
     }
     for (extra_key, _) in map {
         warn!(path = %path, key = %extra_key, "dropped unknown tool parameter");

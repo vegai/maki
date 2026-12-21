@@ -14,7 +14,9 @@ use crate::cancel::CancelToken;
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
 use crate::tools::registry::HeaderFuture;
-use crate::tools::{BackgroundFor, FileAccess, ToolContext, ToolRegistry, interpreter_ctx};
+use crate::tools::{
+    BackgroundFor, FileAccess, ToolContext, ToolInference, ToolRegistry, execution_ctx,
+};
 use crate::{AgentConfig, AgentMode, EventSender, ModelSlot, ToolOutputLines};
 
 pub const BACKGROUND_PLAN_WRITE_DENIED: &str =
@@ -816,8 +818,10 @@ impl AgentSeed {
         let (sink, _) = unbounded_channel();
         let slot = self.model_slot.load();
         ToolContext {
-            provider: Arc::clone(&slot.provider),
-            model: Arc::new(slot.model.clone()),
+            inference: Some(ToolInference {
+                provider: Arc::clone(&slot.provider),
+                model: Arc::new(slot.model.clone()),
+            }),
             session_id: Some(self.session_id.clone()),
             background_for: BackgroundFor::Chat(self.session_id.id()),
             mcp: self.mcp.clone(),
@@ -827,7 +831,7 @@ impl AgentSeed {
             opts: self.chat_opts(),
             model_policy: Arc::clone(&self.model_policy),
             instruction_files: self.instruction_files.load_full(),
-            ..interpreter_ctx(
+            ..execution_ctx(
                 &AgentMode::Build,
                 &EventSender::new(sink, UNATTENDED_RUN_ID),
                 cancel,

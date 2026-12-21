@@ -13,7 +13,7 @@ use common::{
     request_move,
 };
 use maki_agent::permissions::PermissionManager;
-use maki_agent::tools::ToolRegistry;
+use maki_agent::tools::{ToolContext, ToolRegistry};
 use maki_agent::{
     AgentEvent, CancelToken, Cutter, EndReason, Envelope, PermissionsConfig, SessionMailbox,
     ToolDoneEvent,
@@ -107,6 +107,7 @@ maki.api.register_tool({
     return tostring(ok) .. ": " .. tostring(err)
   end,
 })
+local parked
 maki.api.register_tool({
   name = "deadline_mover",
   description = "moves itself when its deadline passes",
@@ -257,8 +258,7 @@ fn a_background_task_returns_a_receipt_and_its_reply_arrives_as_the_notice() {
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, _events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
 
     let result = exec(&host.reg, TASK_TOOL, task_input(), &ctx);
 
@@ -285,10 +285,8 @@ fn a_background_task_waiting_for_a_slot_returns_its_receipt_at_once() {
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut first, _first_events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    first.provider = Arc::clone(&parked.provider);
-    let (mut second, _second_events) = call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
-    second.provider = Arc::clone(&parked.provider);
+    let (first, _first_events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    let (second, _second_events) = parked.call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
 
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &first).backgrounded);
     parked.wait_started();
@@ -318,23 +316,10 @@ fn a_background_task_waiting_for_a_slot_returns_its_receipt_at_once() {
     }
 }
 
-/// A ctx session has its own answer channel, so its prompt reaches the user.
-/// One opened inside another subagent is denied instead, because the answer
-/// would go to the outer one. The subagent dispatches through the global
-/// registry, so the tools live there.
-#[test_case(false ; "top_level_session_asks_the_user")]
-#[test_case(true ; "nested_session_is_denied_as_unattended")]
-fn a_subagent_asks_for_permission_only_where_the_answer_comes_back(nested: bool) {
-    let reg = Arc::clone(ToolRegistry::global_arc());
-    let mut host = Host::task(Arc::clone(&reg));
-    host.host.load_source(GUARDED_PLUGIN, GUARDED_SRC).unwrap();
-    let chat = Chat::live();
-    let project = TempDir::new().unwrap();
-    let (_run, run_token) = CancelToken::new();
-    let (mut ctx, mut events) = call_ctx(&reg, chat.id, &run_token, CALL_ID);
+fn guard_first_turn(ctx: &mut ToolContext, project: &TempDir) {
     // The rest of `Parked` drops here, and without a release sender no turn
     // waits.
-    ctx.provider = Parked::with_first_turn(
+    ctx.inference.as_mut().unwrap().provider = Parked::with_first_turn(
         RESULT,
         Some(ContentBlock::tool_use(
             GUARDED_CALL_ID,
@@ -349,6 +334,23 @@ fn a_subagent_asks_for_permission_only_where_the_answer_comes_back(nested: bool)
         ProjectConfig::discover(project.path()),
         Arc::default(),
     ));
+}
+
+/// A ctx session has its own answer channel, so its prompt reaches the user.
+/// One opened inside another subagent is denied instead, because the answer
+/// would go to the outer one. The subagent dispatches through the global
+/// registry, so the tools live there.
+#[test_case(false ; "top_level_session_asks_the_user")]
+#[test_case(true ; "nested_session_is_denied_as_unattended")]
+fn a_subagent_asks_for_permission_only_where_the_answer_comes_back(nested: bool) {
+    let reg = Arc::clone(ToolRegistry::global_arc());
+    let mut host = Host::task(Arc::clone(&reg));
+    host.host.load_source(GUARDED_PLUGIN, GUARDED_SRC).unwrap();
+    let chat = Chat::live();
+    let project = TempDir::new().unwrap();
+    let (_run, run_token) = CancelToken::new();
+    let (mut ctx, mut events) = call_ctx(&reg, chat.id, &run_token, CALL_ID);
+    guard_first_turn(&mut ctx, &project);
     let (_answer_tx, answer_rx) = unbounded_channel::<String>();
     ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(answer_rx)));
     if nested {
@@ -482,8 +484,7 @@ fn a_message_reaches_a_running_background_task_at_its_next_turn() {
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, _events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
 
     let (receipt, _) = done_text(&exec(&host.reg, TASK_TOOL, task_input(), &ctx));
     assert!(receipt.contains(CALL_ID), "{receipt}");
@@ -517,10 +518,8 @@ fn a_message_to_a_task_waiting_for_a_slot_rides_with_its_first_prompt() {
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut first, _first_events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    first.provider = Arc::clone(&parked.provider);
-    let (mut second, _second_events) = call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
-    second.provider = Arc::clone(&parked.provider);
+    let (first, _first_events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
+    let (second, _second_events) = parked.call_ctx(&host.reg, chat.id, &run_token, SECOND_CALL_ID);
 
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &first).backgrounded);
     parked.wait_started();
@@ -546,8 +545,7 @@ fn an_interrupt_cuts_a_background_tasks_turn_and_it_goes_on() {
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, _events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
 
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
     parked.wait_started();
@@ -576,8 +574,7 @@ fn a_message_is_refused_by_a_task_the_user_just_stopped() {
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, _events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
 
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
     parked.wait_started();
@@ -595,8 +592,7 @@ fn a_message_is_refused_by_tasks_the_caller_cannot_reach() {
     let other = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, _events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
 
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
     parked.wait_started();
@@ -618,8 +614,7 @@ fn a_task_moved_without_allow_background_has_no_message_tool_and_still_reports()
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, _events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
 
     let reg = Arc::clone(&host.reg);
     let call = thread::spawn(move || {
@@ -655,8 +650,7 @@ fn the_tasks_of_a_moved_batch_are_reached_by_the_batchs_id_or_their_own() {
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, _events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, _events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
     let tasks = [NAME, SECOND_NAME].map(|name| {
         json!({
             "tool": TASK_TOOL,
@@ -766,8 +760,7 @@ fn a_headless_background_task_reports_to_its_chats_stream(background: bool) {
     let chat = Chat::live();
     let parked = Parked::new(RESULT);
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, mut events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, mut events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
 
     let reg = Arc::clone(&host.reg);
     let input = json!({ "description": NAME, "prompt": PROMPT, "background": background });
@@ -810,8 +803,7 @@ fn a_headless_background_task_stops_through_its_reported_control() {
         )),
     );
     let (_run, run_token) = CancelToken::new();
-    let (mut ctx, mut events) = call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Arc::clone(&parked.provider);
+    let (ctx, mut events) = parked.call_ctx(&host.reg, chat.id, &run_token, CALL_ID);
 
     assert!(exec(&host.reg, TASK_TOOL, task_input(), &ctx).backgrounded);
     parked.wait_started();
@@ -843,21 +835,7 @@ fn a_headless_background_task_asks_on_its_chats_stream(answerable: bool) {
     let project = TempDir::new().unwrap();
     let (_run, run_token) = CancelToken::new();
     let (mut ctx, mut events) = call_ctx(&reg, chat.id, &run_token, CALL_ID);
-    ctx.provider = Parked::with_first_turn(
-        RESULT,
-        Some(ContentBlock::tool_use(
-            GUARDED_CALL_ID,
-            GUARDED_TOOL,
-            json!({ "target": "x" }),
-        )),
-    )
-    .provider;
-    ctx.permissions = Arc::new(PermissionManager::new(
-        PermissionsConfig::default(),
-        project.path().to_owned(),
-        ProjectConfig::discover(project.path()),
-        Arc::default(),
-    ));
+    guard_first_turn(&mut ctx, &project);
     let (_answer_tx, answer_rx) = unbounded_channel::<String>();
     if answerable {
         ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(answer_rx)));

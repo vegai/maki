@@ -254,7 +254,7 @@ impl AgentLoop {
             self.seed.timeouts,
             &self.seed.model_policy,
         )
-        .await;
+        .await?;
         let hooks = AgentHooks {
             registry: ToolRegistry::global(),
             session_id: Some(&self.seed.session_id),

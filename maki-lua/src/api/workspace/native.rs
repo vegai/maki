@@ -15,7 +15,7 @@ use super::checkout::{
 };
 use super::fd::directory;
 use super::private_dir::{PrivateDir, create_private_dir};
-use super::{blobs, object_id_lengths__doc, snapshot};
+use super::{blobs, object_id_lengths__doc, snapshot, source::Source};
 use crate::api::fs::blocking;
 use crate::api::util::pair::{Pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
@@ -311,6 +311,18 @@ async fn private_dir(
     ))
 }
 
+/// Pin a directory for the read-only tools of a CLI session or worker.
+/// Pass the returned handle to `turn:external_source` or `ctx:external_source`.
+/// Use the project root for Plan and the private copy for Build. The peer
+/// supplies only a relative file name. Links and nested mounts are refused.
+/// @param root string Absolute directory selected by the plugin.
+/// @param denied table Project-relative globs to exclude, including directories.
+/// @return (userdata?, string?) Opaque source handle or nil and an error.
+#[lua_fn(guard = FsRead)]
+async fn open_source(_lua: Lua, root: PathBuf, denied: Vec<String>) -> LuaResult<Pair<Source>> {
+    Ok(pair(blocking(move || Source::open(root, denied)).await?))
+}
+
 lua_table! {
     /// Agent-neutral helpers for running a coding agent on a private copy of
     /// a checkout: path escaping, checkout and Git inspection, snapshot
@@ -325,7 +337,7 @@ lua_table! {
     /// ```
     "maki.workspace" => pub(super) fn create_workspace_fns(perms: &PluginPermissions), DOCS [
         escape_path, project_git_dir(perms), sanitize_git(perms), unpack_blobs(perms),
-        resolve_root(perms), checkout_files(perms), private_dir(perms),
+        resolve_root(perms), checkout_files(perms), open_source(perms), private_dir(perms),
         manual object_id_lengths,
     ]
 }
@@ -379,6 +391,7 @@ mod tests {
     #[test_case("project_git_dir", Permission::FsRead ; "git_dir_requires_read")]
     #[test_case("resolve_root", Permission::FsRead ; "resolve_root_requires_read")]
     #[test_case("checkout_files", Permission::FsRead ; "checkout_files_require_read")]
+    #[test_case("open_source", Permission::FsRead ; "source_requires_read")]
     #[test_case("sanitize_git", Permission::FsWrite ; "sanitize_requires_write")]
     #[test_case("unpack_blobs", Permission::FsWrite ; "unpack_requires_write")]
     #[test_case("private_dir", Permission::FsWrite ; "private_dir_requires_write")]

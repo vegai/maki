@@ -43,6 +43,7 @@ use tokio::sync::Mutex;
 use crate::agent::{CallInstructions, LoadedInstructions, default_instruction_files};
 use crate::call_scope::CallScope;
 use crate::cancel::{CancelMap, CancelToken};
+use crate::external::Research;
 use crate::live_session::SessionMailbox;
 use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
@@ -162,6 +163,12 @@ impl ToolFilter {
     }
 
     pub fn from_config(config: &AgentConfig, model: &Model, extra_exclude: &[&str]) -> Self {
+        Self::configured(config)
+            .excluding(capability_exclusions(model))
+            .excluding(extra_exclude)
+    }
+
+    pub fn configured(config: &AgentConfig) -> Self {
         let base = if config.allowed_tools.is_empty() {
             Self::All
         } else {
@@ -174,10 +181,8 @@ impl ToolFilter {
                     .collect(),
             )
         };
-        let mut exclude: Vec<&str> = extra_exclude.to_vec();
-        exclude.extend(capability_exclusions(model));
-        exclude.extend(config.disabled_tools.iter().map(|s| s.as_str()));
-        base.excluding(&exclude)
+        let disabled: Vec<_> = config.disabled_tools.iter().map(String::as_str).collect();
+        base.excluding(&disabled)
     }
 }
 
@@ -301,6 +306,9 @@ pub fn is_tool_enabled(disabled_tools: &[String], name: &str) -> bool {
 }
 
 pub const BASH_TOOL_NAME: &str = "bash";
+pub const CODE_EXECUTION_TOOL_NAME: &str = "code_execution";
+pub const EDIT_TOOL_NAME: &str = "edit";
+pub const GLOB_TOOL_NAME: &str = "glob";
 pub const GREP_TOOL_NAME: &str = "grep";
 pub const QUESTION_TOOL_NAME: &str = "question";
 pub const READ_TOOL_NAME: &str = "read";
@@ -355,9 +363,15 @@ where
 }
 
 #[derive(Clone)]
-pub struct ToolContext {
+pub struct ToolInference {
     pub provider: Arc<dyn Provider>,
     pub model: Arc<Model>,
+}
+
+#[derive(Clone)]
+pub struct ToolContext {
+    pub inference: Option<ToolInference>,
+    pub external_research: Option<Arc<Research>>,
     pub event_tx: EventSender,
     pub mode: AgentMode,
     /// The session this run belongs to. A subagent inherits its parent's,
@@ -654,9 +668,34 @@ pub fn interpreter_ctx(
     static PROVIDER: LazyLock<Arc<dyn Provider>> = LazyLock::new(|| Arc::new(NullProvider));
     static MODEL: LazyLock<Arc<Model>> =
         LazyLock::new(|| Arc::new(Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap()));
-    ToolContext {
+    let mut ctx = execution_ctx(
+        mode,
+        event_tx,
+        cancel,
+        permissions,
+        file_access,
+        user_response_rx,
+        registry,
+    );
+    ctx.inference = Some(ToolInference {
         provider: Arc::clone(&PROVIDER),
         model: Arc::clone(&MODEL),
+    });
+    ctx
+}
+
+pub fn execution_ctx(
+    mode: &AgentMode,
+    event_tx: &EventSender,
+    cancel: CancelToken,
+    permissions: Arc<PermissionManager>,
+    file_access: Arc<FileAccess>,
+    user_response_rx: Option<Arc<Mutex<UnboundedReceiver<String>>>>,
+    registry: Arc<ToolRegistry>,
+) -> ToolContext {
+    ToolContext {
+        inference: None,
+        external_research: None,
         event_tx: event_tx.clone(),
         mode: mode.clone(),
         session_id: None,
@@ -889,9 +928,10 @@ pub mod test_support {
 
     pub fn stub_seed(id: MakiId) -> AgentSeed {
         let ctx = stub_ctx(&AgentMode::Build);
+        let inference = ctx.inference.unwrap();
         let slot = ModelSlot {
-            model: (*ctx.model).clone(),
-            provider: ctx.provider,
+            model: (*inference.model).clone(),
+            provider: inference.provider,
         };
         AgentSeed::new(
             SessionRef::from(id),

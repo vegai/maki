@@ -8,12 +8,17 @@ use jiff::ZonedDateTime;
 const ENVIRONMENT: &str =
     "Environment:\n- Working directory: {cwd}\n- Platform: {platform}\n- Date: {date}";
 
-/// `{environment}` goes first, so the placeholders it brings in are filled by
-/// the vars after it.
 pub fn env_vars() -> Vars {
     let cwd = env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".into());
+    env_vars_for(&cwd)
+}
+
+/// [`env_vars`] for a session whose directory is not the process one.
+/// `{environment}` goes first, so the placeholders it brings in are filled by
+/// the vars after it.
+pub fn env_vars_for(cwd: &str) -> Vars {
     let date = ZonedDateTime::now().strftime("%Y-%m-%d").to_string();
     Vars::new()
         .set("{environment}", ENVIRONMENT)

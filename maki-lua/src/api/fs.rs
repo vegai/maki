@@ -564,6 +564,27 @@ fn read_line_page(mut reader: impl BufRead, query: &PageQuery) -> IoResult<LineP
     Ok(LinePage { lines, cut, total })
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn source_page(
+    text: &str,
+    offset: u64,
+    limit: u64,
+    line_bytes: u64,
+) -> IoResult<(Vec<String>, u64, bool)> {
+    let query = PageQuery {
+        offset,
+        limit: Some(limit),
+        max_line_bytes: Some(line_bytes),
+        count: true,
+    };
+    let page = read_line_page(text.as_bytes(), &query)?;
+    Ok((
+        page.lines,
+        page.total.unwrap_or_default(),
+        !page.cut.is_empty(),
+    ))
+}
+
 /// Read a window of lines from the file at `path`.
 ///
 /// `offset` is a 1-based line number; a negative `offset` counts back from the last

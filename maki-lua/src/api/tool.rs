@@ -11,11 +11,13 @@ use maki_agent::permissions::is_universal_scope;
 use maki_agent::prompt::{PromptId, Slot, SlotKind, ValidNames};
 use maki_agent::tools::Tool;
 use maki_agent::tools::registry::{Header, RegisteredTool, ToolRegistry};
-use maki_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, validate};
+use maki_agent::tools::schema::{
+    ParamSchema, to_json_schema, try_from_json, validate, validate_with_extras,
+};
 use maki_agent::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, MovedCall, ParseError,
-    PermissionScopes, ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation,
-    ToolReach, is_tool_enabled, timeout_annotation,
+    PermissionScopes, TASK_TOOL_NAME, ToolAudience, ToolContext, ToolExecResult, ToolFilter,
+    ToolInvocation, ToolReach, is_tool_enabled, timeout_annotation,
 };
 use maki_agent::{
     AgentEvent, BufferSnapshot, CallScope, ImageMediaType, ImageSource, SharedBuf, TextOutput,
@@ -371,7 +373,11 @@ impl Tool for LuaTool {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        let validated = validate(self.meta.schema, input.clone())?;
+        let validated = if self.meta.name.as_ref() == TASK_TOOL_NAME {
+            validate_with_extras(self.meta.schema, input.clone())?
+        } else {
+            validate(self.meta.schema, input.clone())?
+        };
         let permission_state = match self.permission.as_ref().and_then(DeclaredReach::scopes) {
             Some(PermissionScopeKind::Field(field)) => {
                 let scope = validated.get(field.as_ref()).and_then(|v| v.as_str());
@@ -784,6 +790,30 @@ fn register_prompt(
 /// function. The handler receives `(input, ctx)` and returns either a plain
 /// string or a table with richer output fields.
 /// Invalid UTF-8 in the returned text becomes U+FFFD.
+///
+/// `ctx:check_external_workspace(edit, local_only, scope)` returns true or `nil, error`.
+/// Call it before giving a separate process access to a workspace.
+/// It checks trust, model policy and read restrictions. Set `local_only` to
+/// true only for local artifact operations that never contact a model. Pass true for a writable copy
+/// to also check plan mode and file edit restrictions. Tool approval still applies.
+/// For a tool with kind `agent`, pass its resolved permission scope as the third
+/// argument to monitor access during the call, including when defaults apply.
+///
+/// On Linux, a worker with a verified scope can call
+/// `ctx:external_source(handle, request)` with a handle from
+/// `maki.workspace.open_source`. Pass `{path=path}` for an outline or add
+/// `offset` and `limit` for a line range, as in `maki.agent.register`.
+/// Check `ctx:external_code_execution()` before offering or running
+/// sandboxed Python over those reads and before returning its output.
+///
+/// A registered coding worker may offer offline checks when
+/// `ctx:external_checks()` is true. For disposable Bash commands also
+/// require `ctx:external_commands()` to return the Bash output limits.
+/// Ask before each invocation with
+/// `ctx:ask_external_check({id=id, check={argv=argv, cwd=cwd, revision=digest}})`.
+/// Use the same frozen revision and command as in `maki.agent.register`.
+/// Only `allow_once` authorizes that invocation. Cancel if the worker,
+/// call, command or revision changes while the user is deciding.
 ///
 /// `ctx:output_mode()` returns "compact" when the result goes to the model and
 /// "full" when code such as `code_execution` made the call. Apply output limits

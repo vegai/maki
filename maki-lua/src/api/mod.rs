@@ -7,6 +7,7 @@ pub(crate) mod card;
 pub(crate) mod checkpoint_file;
 pub(crate) mod claude;
 pub(crate) mod env;
+pub(crate) mod external;
 pub(crate) mod r#fn;
 pub(crate) mod fs;
 pub(crate) mod image;
@@ -136,7 +137,7 @@ pub(crate) fn create_maki_global(
             lua,
             ui_action_tx.clone(),
             permissions,
-            permissions.clone(),
+            reach.clone(),
             Arc::clone(&plugin),
         )?,
     )?;

@@ -234,6 +234,7 @@ fn validate_user_opts(
 /// Declare the options your plugin accepts under `plugins.<name>` in
 /// `maki.setup`, and get back what the user set merged with your defaults.
 /// Call it once, at the top level of your plugin file.
+/// Pass true as the second argument to refuse project overrides for launch settings.
 ///
 /// An unknown key, a wrong type, or a value below `min` fails the plugin
 /// load with a clear message, so users catch typos right away. Bad specs
@@ -244,6 +245,7 @@ fn validate_user_opts(
 ///   type    (string) Required when there is no default: "boolean", "integer", "number", or "string".
 ///   min     (number) Optional. Minimum accepted value, numeric options only.
 ///   desc    (string) Required. One line shown in the configuration docs.
+/// @param global_only boolean? Reject options from a project init.lua.
 /// @return (table) Merged options: the user's value where set, otherwise the default, or nil when neither exists.
 /// @example
 /// local opts = maki.api.register_options({
@@ -256,7 +258,11 @@ fn register_options(
     #[ctx] plugin: Arc<str>,
     #[ctx] opts: PluginOpts,
     spec: Table,
+    global_only: Option<bool>,
 ) -> LuaResult<Table> {
+    if global_only.unwrap_or(false) {
+        super::external::require_global_options(lua, &plugin)?;
+    }
     let mut entries: Vec<(String, Table)> = spec
         .pairs::<String, Table>()
         .collect::<LuaResult<_>>()

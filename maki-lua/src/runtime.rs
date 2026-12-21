@@ -1,3 +1,6 @@
+use crate::api::external;
+use crate::review::ReviewRequest;
+use maki_agent::external::{Descriptor, Driver, Open, SessionError};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -441,6 +444,14 @@ pub enum MoveOutcome {
 /// Load/clear drain in-flight tools first so we never mutate a
 /// plugin environment while a tool call is still running.
 pub enum Request {
+    ReviewExternal(Box<ReviewRequest>),
+    ExternalAgents(oneshot::Sender<Vec<Descriptor>>),
+    ModelAlias {
+        spec: String,
+        default: bool,
+        reply: oneshot::Sender<Result<Option<String>, SessionError>>,
+    },
+    OpenExternal(Box<Open>, Driver, oneshot::Sender<Result<(), SessionError>>),
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
     WarmJit,
@@ -2574,7 +2585,7 @@ pub(crate) async fn run_command_scoped<F: Future>(lua: &Lua, depth: u8, fut: F) 
     run_scoped(lua, scope, fut).await
 }
 
-async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -> F::Output {
+pub(crate) async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -> F::Output {
     let handle = Arc::clone(scope.handle());
     let (owner, cancel) = {
         let cell = lock_cell(&handle);
@@ -4026,6 +4037,7 @@ impl LuaRuntime {
     }
 
     fn drop_plugin_keys(&mut self, name: &str) -> Option<Arc<maki_pack::lock::Lock>> {
+        external::clear(&self.lua, Some(name));
         self.warm_tools.borrow_mut().clear();
         with_jobs(&self.lua, |store| {
             store.kill_owner(&self.lua, &JobOwner::Plugin(Arc::from(name)));
@@ -4649,7 +4661,15 @@ impl LuaRuntime {
             }),
         )
         .await?;
-        Ok(config_store.lock().unwrap().take())
+        let config = config_store.lock().unwrap().take();
+        if let Some(raw) = &config {
+            crate::api::external::record_config(
+                &self.lua,
+                raw,
+                matches!(scope, ConfigScope::Project),
+            );
+        }
+        Ok(config)
     }
 
     async fn run_pack_loader(
@@ -5718,6 +5738,22 @@ async fn run_tool_call(
         return ToolCallReply::err("plugin host shutting down");
     }
 
+    let watch = if let Some(agent) = ctx.agent()
+        && let Some(access) = external::worker_access(&lua, &plugin, &tool, &input, agent)
+    {
+        if access.registered() && agent.model_policy.is_restrictive() {
+            return ToolCallReply::err(external::MODEL_RESTRICTED);
+        }
+        if let Err(err) = access.check(&lua) {
+            return ToolCallReply::err(err.to_string());
+        }
+        let (trigger, child) = ctx.cancel.child();
+        ctx.cancel = child;
+        ctx.worker = Some(Arc::clone(&access));
+        Some((access, trigger))
+    } else {
+        None
+    };
     let (finish_tx, mut finish_rx) = oneshot::channel::<ToolCallReply>();
     ctx.finish_tx = Mutex::new(Some(finish_tx));
     let cancel = ctx.cancel.clone();
@@ -5828,10 +5864,19 @@ async fn run_tool_call(
         expire_to_background(&lua, &handle, task.as_deref(), &plugins).await;
         pending().await
     };
+    let revoked = async {
+        if let Some((access, trigger)) = &watch {
+            let error = access.revoked(&lua).await;
+            tracing::warn!(%plugin, %tool, %error, "external worker permission revoked");
+            trigger.handle().fire();
+        }
+        pending().await
+    };
     let reply = tokio::select! {
         biased;
         reply = call_future => reply,
         reply = expired => reply,
+        reply = revoked, if watch.is_some() => reply,
     };
     if let Some(id) = &live_id {
         live_tasks.borrow_mut().remove(id);
@@ -6060,7 +6105,24 @@ pub fn spawn(
                         None => break,
                     };
                     match msg {
-                        Request::Shutdown => break,
+                        Request::ReviewExternal(request) => {
+                            spawn_local(external::review(rt.lua.clone(), Arc::clone(&rt.registry), *request));
+                        }
+                        Request::ExternalAgents(reply) => {
+                            let _ = reply.send(external::list(&rt.lua));
+                        }
+                        Request::ModelAlias { spec, default, reply } => {
+                            let _ = reply.send(external::startup_alias(&rt.lua, &spec, default));
+                        }
+                        Request::OpenExternal(request, driver, ready) => {
+                            spawn_local(external::drive(
+                                rt.lua.clone(), *request, Arc::clone(&rt.registry), driver, ready,
+                            ));
+                        }
+                        Request::Shutdown => {
+                            external::clear(&rt.lua, None);
+                            break;
+                        }
                         Request::WarmJit => codegen_armed = true,
                         Request::InstallSessionSnapshot { provider } => {
                             rt.lua

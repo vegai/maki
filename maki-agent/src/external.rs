@@ -1,0 +1,426 @@
+//! External conversations. Each turn has its own event stream and a single
+//! completion sender, so a delayed callback cannot answer the next prompt.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::CancelToken;
+use crate::permissions::{PermissionCheck, PermissionManager};
+use maki_config::{ModelPolicy, ToolKey};
+use maki_providers::model::{EXTERNAL_PREFIX, ExecutionTarget};
+use maki_storage::id::MakiId;
+pub use maki_storage::sessions::ExternalUsage as Usage;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+const QUEUE_LIMIT: usize = 16;
+const EVENT_LIMIT: usize = 128;
+pub const READ: &str = "read";
+pub const CODE: &str = "code";
+pub const RESEARCH: &str = "research";
+
+pub struct Research {
+    pub agent: Descriptor,
+    pub model: String,
+    pub instructions: Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Descriptor {
+    pub name: String,
+    pub display_name: String,
+    pub plugin: String,
+    pub generation: MakiId,
+    pub profiles: Vec<String>,
+    pub selectable: bool,
+    pub unlisted: bool,
+    pub sandbox_checks: bool,
+    pub inline_review: bool,
+    pub model_alias: Option<String>,
+    pub model_label: Option<String>,
+    pub task_tool: Option<String>,
+    pub profile_scopes: BTreeMap<String, String>,
+}
+
+impl Descriptor {
+    pub fn supports_profile(&self, profile: &str) -> bool {
+        self.profiles.iter().any(|p| p == profile)
+    }
+
+    pub fn allows_profile(&self, permissions: &PermissionManager, profile: &str) -> bool {
+        self.supports_profile(profile) && self.check_access(permissions, profile).is_ok()
+    }
+
+    pub fn default_profile(&self, permissions: &PermissionManager) -> Option<&'static str> {
+        [CODE, READ]
+            .into_iter()
+            .find(|p| self.allows_profile(permissions, p))
+    }
+
+    pub fn check_access(
+        &self,
+        permissions: &PermissionManager,
+        profile: &str,
+    ) -> Result<(), String> {
+        permissions.check_external_workspace(profile == CODE)?;
+        self.check_profile_scope(permissions, profile)
+    }
+
+    pub fn check_profile_scope(
+        &self,
+        permissions: &PermissionManager,
+        profile: &str,
+    ) -> Result<(), String> {
+        if let Some(tool) = &self.task_tool {
+            let scope = self
+                .profile_scopes
+                .get(profile)
+                .filter(|scope| !scope.trim().is_empty())
+                .ok_or("External agent is missing a permission scope for this profile")?;
+            if let PermissionCheck::Denied(reason) =
+                permissions.check(&ToolKey::native(tool), scope, None)
+            {
+                return Err(reason);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn model_spec(&self, policy: &ModelPolicy) -> Option<String> {
+        if !self.selectable || policy.is_restrictive() || !self.supports_profile(READ) {
+            return None;
+        }
+        self.selector()
+    }
+
+    pub fn matches_model(&self, policy: &ModelPolicy, spec: &str) -> bool {
+        self.model_spec(policy).as_deref() == Some(spec)
+    }
+
+    fn selector(&self) -> Option<String> {
+        let spec = format!("{EXTERNAL_PREFIX}{}/{}", self.plugin, self.name);
+        ExecutionTarget::parse(&spec).ok()?;
+        Some(spec)
+    }
+
+    /// Resolve a display name once, before routing. Saved choices and sessions
+    /// keep the owner-qualified selector even if the alias later moves.
+    pub fn resolve_alias<'a>(
+        agents: impl IntoIterator<Item = &'a Self>,
+        spec: &str,
+    ) -> Option<String> {
+        agents
+            .into_iter()
+            .find(|agent| agent.model_alias.as_deref() == Some(spec))?
+            .selector()
+    }
+
+    pub fn public_model(&self, policy: &ModelPolicy) -> Option<String> {
+        if self.unlisted {
+            return None;
+        }
+        let spec = self.model_spec(policy)?;
+        Some(self.model_alias.clone().unwrap_or(spec))
+    }
+}
+
+pub struct Open {
+    pub stop: CancelToken,
+    pub interactive: bool,
+    pub resume_id: Option<String>,
+    pub agent: Descriptor,
+    pub session: MakiId,
+    pub cwd: PathBuf,
+    pub profile: String,
+    pub instructions: String,
+    pub permissions: Arc<PermissionManager>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Completed,
+    Cancelled,
+    Refused,
+    Limited,
+    Failed,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Outcome {
+    pub status: Status,
+    pub text: String,
+    pub usage: Option<Usage>,
+    pub artifact: Option<String>,
+    pub checks: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Progress {
+    Text {
+        delta: String,
+    },
+    Tool {
+        id: String,
+        title: String,
+        state: String,
+        locations: Option<Vec<String>>,
+    },
+    Options {
+        choices: BTreeMap<String, String>,
+    },
+    Usage {
+        usage: Usage,
+    },
+    Compaction {
+        active: bool,
+    },
+}
+
+#[derive(Debug)]
+pub enum Decision {
+    AllowOnce,
+    RejectOnce,
+    Cancelled,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Progress(Progress),
+    Permission {
+        tool_id: String,
+        action: String,
+        target: String,
+        reply: oneshot::Sender<Decision>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tag {
+    pub session: MakiId,
+    pub connection: MakiId,
+    pub run: MakiId,
+}
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("CLI model queue is full")]
+    Full,
+    #[error("CLI model disconnected")]
+    Disconnected,
+    #[error("CLI shutdown unconfirmed after setup failed")]
+    ShutdownUnconfirmed,
+    #[error("{0}")]
+    Driver(String),
+}
+
+fn queue_error<T>(error: TrySendError<T>) -> SessionError {
+    match error {
+        TrySendError::Full(_) => SessionError::Full,
+        TrySendError::Closed(_) => SessionError::Disconnected,
+    }
+}
+
+pub struct Turn {
+    pub operation: Operation,
+    pub tag: Tag,
+    pub events: mpsc::Receiver<Event>,
+    pub result: oneshot::Receiver<Result<Outcome, SessionError>>,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Choice {
+    pub current: String,
+    pub values: Vec<String>,
+}
+
+pub type Choices = BTreeMap<String, Choice>;
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub remote_id: Option<String>,
+    pub choices: Choices,
+}
+
+pub struct Configure {
+    pub option: String,
+    pub value: String,
+    pub reply: oneshot::Sender<Result<(), SessionError>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Operation {
+    Prompt,
+    Usage,
+    Compact,
+}
+
+pub struct Prompt {
+    pub tag: Tag,
+    pub operation: Operation,
+    pub text: String,
+    pub events: mpsc::Sender<Event>,
+    pub result: oneshot::Sender<Result<Outcome, SessionError>>,
+    pub cancel: CancellationToken,
+}
+
+#[derive(Clone)]
+pub struct Session {
+    session: MakiId,
+    connection: MakiId,
+    prompts: mpsc::Sender<Prompt>,
+    config: mpsc::Sender<Configure>,
+    info: watch::Receiver<SessionInfo>,
+    close: CancellationToken,
+}
+
+pub struct Driver {
+    pub prompts: mpsc::Receiver<Prompt>,
+    pub config: mpsc::Receiver<Configure>,
+    pub info: watch::Sender<SessionInfo>,
+    pub close: CancellationToken,
+    pub closed: oneshot::Sender<()>,
+}
+
+impl Session {
+    pub fn channel(session: MakiId) -> (Self, Driver, oneshot::Receiver<()>) {
+        let (info, state) = watch::channel(SessionInfo::default());
+        let (changes, config) = mpsc::channel(1);
+        let (tx, prompts) = mpsc::channel(QUEUE_LIMIT);
+        let (closed, done) = oneshot::channel();
+        let close = CancellationToken::new();
+        let handle = Self {
+            session,
+            connection: MakiId::generate(),
+            prompts: tx,
+            info: state,
+            config: changes,
+            close: close.clone(),
+        };
+        (
+            handle,
+            Driver {
+                prompts,
+                config,
+                info,
+                close,
+                closed,
+            },
+            done,
+        )
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.close.is_cancelled() || self.prompts.is_closed()
+    }
+
+    pub fn info(&self) -> SessionInfo {
+        self.info.borrow().clone()
+    }
+
+    pub async fn configure(&self, option: &str, value: &str) -> Result<(), SessionError> {
+        if self.close.is_cancelled() {
+            return Err(SessionError::Disconnected);
+        }
+        let (reply, rx) = oneshot::channel();
+        self.config
+            .try_send(Configure {
+                option: option.into(),
+                value: value.into(),
+                reply,
+            })
+            .map_err(queue_error)?;
+        rx.await.map_err(|_| SessionError::Disconnected)?
+    }
+
+    pub fn prompt(&self, text: String) -> Result<Turn, SessionError> {
+        self.submit(Operation::Prompt, text)
+    }
+
+    pub fn usage(&self) -> Result<Turn, SessionError> {
+        self.submit(Operation::Usage, String::new())
+    }
+
+    pub fn compact(&self, instructions: String) -> Result<Turn, SessionError> {
+        self.submit(Operation::Compact, instructions)
+    }
+
+    fn submit(&self, operation: Operation, text: String) -> Result<Turn, SessionError> {
+        if self.close.is_cancelled() {
+            return Err(SessionError::Disconnected);
+        }
+        let permit = self.prompts.try_reserve().map_err(queue_error)?;
+        let tag = Tag {
+            session: self.session,
+            connection: self.connection,
+            run: MakiId::generate(),
+        };
+        let (events, rx) = mpsc::channel(EVENT_LIMIT);
+        let (result, answer) = oneshot::channel();
+        let cancel = self.close.child_token();
+        permit.send(Prompt {
+            tag: tag.clone(),
+            operation: operation.clone(),
+            text,
+            events,
+            result,
+            cancel: cancel.clone(),
+        });
+        Ok(Turn {
+            operation,
+            tag,
+            events: rx,
+            result: answer,
+            cancel,
+        })
+    }
+
+    pub fn close(&self) {
+        self.close.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EVENT_LIMIT, Event, Progress, QUEUE_LIMIT, Session, SessionError};
+    use maki_storage::id::MakiId;
+    use test_case::test_case;
+
+    #[test_case(true; "cancel_turn")]
+    #[test_case(false; "close_session")]
+    fn control_bypasses_full_queues(cancel_turn: bool) {
+        let (session, mut driver, _done) = Session::channel(MakiId::generate());
+        let turn = session.prompt("first".into()).unwrap();
+        let active = driver.prompts.try_recv().unwrap();
+        for _ in 0..EVENT_LIMIT {
+            active
+                .events
+                .try_send(Event::Progress(Progress::Text { delta: "a".into() }))
+                .unwrap();
+        }
+        let queued: Vec<_> = (0..QUEUE_LIMIT)
+            .map(|_| session.prompt("next".into()).unwrap())
+            .collect();
+        assert!(matches!(
+            session.prompt(String::new()),
+            Err(SessionError::Full)
+        ));
+        if cancel_turn {
+            turn.cancel.cancel();
+        } else {
+            session.close();
+        }
+        assert!(active.cancel.is_cancelled());
+        assert_eq!(queued[0].cancel.is_cancelled(), !cancel_turn);
+        drop(turn);
+        assert!(active.result.send(Err(SessionError::Disconnected)).is_err());
+        assert_ne!(queued[0].tag, active.tag);
+    }
+}

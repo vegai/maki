@@ -3,19 +3,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::ready;
+use std::io::Result as IoResult;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use maki_agent::agent::{LoadedInstructions, tool_dispatch};
+use maki_agent::agent::{LoadedInstructions, load_instruction_text, tool_dispatch};
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::tools::interpreter_bridge;
 use maki_agent::tools::registry::ToolRegistry;
 use maki_agent::tools::schema::sanitize_tool_input_schema;
 use maki_agent::tools::{
-    Authority, BackgroundFor, CallOrigin, Deadline, DescriptionContext, LocalTool, LocalTools,
-    RequestTools, ToolAudience, ToolContext, ToolFilter, ToolLive, ToolOutputMode,
+    Authority, CallOrigin, Deadline, DescriptionContext, LocalTool, LocalTools, RequestTools,
+    ToolAudience, ToolContext, ToolFilter, ToolLive, ToolOutputMode,
 };
 use maki_agent::types::ALLOWED_BY;
 use maki_agent::{
@@ -26,8 +28,9 @@ use maki_agent::{
     SessionStub, SubagentInfo, TaskHome, ToolDoneEvent, TurnHost, UNAVAILABLE_RESULT, event_stream,
     run_turns,
 };
+use maki_config::InstructionsConfig;
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
-use maki_providers::model::ModelTier;
+use maki_providers::model::{ExecutionTarget, ModelTier};
 use maki_providers::model_registry;
 use maki_providers::provider;
 use maki_providers::{
@@ -50,7 +53,7 @@ use tracing::info;
 
 use crate::api::card::{Card, Painter, SessionActivity, View, owed_paints};
 use crate::api::checkpoint_file::{self, CheckpointFile};
-use crate::api::fs::make_absolute;
+use crate::api::fs::{canonical_path, make_absolute};
 use crate::api::model::stale_tier_err;
 use crate::api::session::{not_live, required_session};
 use crate::api::tool::{audiences_to_lua, format_name, manifest_keys, parse_audience};
@@ -78,41 +81,89 @@ pub const UNPAID_REACH_ERR: &str = "this plugin does not hold what these tools r
 pub const UNDECLARED_REACH: &str = "declare no permission and need";
 const MCP_ENTRY: &str = "mcp = true";
 pub const MCP_HINT: &str = "pass mcp = false";
+const NO_INFERENCE: &str = "this tool execution has no model or provider";
 const GRANT_HINT: &str = "or grant the permissions in plugin.toml";
 const TASK_REQUIRED_ERR: &str = "maki.agent.session({ session = id }) and its prompts must run \
      in a task: maki.async.spawn, an autocmd callback or a tool handler";
 
-/// Also returns the tier when the user's assignment picked the model. A curated
-/// default that does not resolve falls back quietly. An assigned model is an
-/// error instead, because running some other model would hide the stale
-/// assignment from the user. Headless loads the models.dev catalog only for
-/// the main model, so a catalog provider's spec has to warm it here first.
 async fn resolve_model_from_ctx(
+    lua: &Lua,
     ctx: &AgentContext,
+    spec: Option<String>,
     tier: Option<&str>,
-) -> Result<(Model, Option<ModelTier>), String> {
-    let Some(tier_str) = tier else {
-        return Ok((Model::clone(&ctx.model), None));
-    };
-    let requested = tier_str.parse::<ModelTier>().map_err(|e| e.to_string())?;
-    let effective = requested.capped_at(ctx.model.tier);
-    if effective == ctx.model.tier {
-        return Ok((Model::clone(&ctx.model), None));
-    }
-    let slug = &ctx.model.provider;
-    if let Some(spec) = model_registry::resolve_tier(Some(slug), effective)
-        .filter(|spec| ctx.model_policy.allows(spec))
-    {
-        let assigned = model_registry::override_tiers(&spec).contains(&effective);
-        match Model::from_spec_or_warm_catalog(&spec).await {
-            Ok(model) => return Ok((model, assigned.then_some(effective))),
-            Err(e) if assigned => return Err(stale_tier_err(effective, &spec, e)),
-            Err(_) => {}
+) -> LuaResult<Pair<Table>> {
+    if let Some(research) = &ctx.external_research {
+        let Some(selector) = research.agent.model_spec(&ctx.model_policy) else {
+            return Ok(err_pair(NO_INFERENCE));
+        };
+        if spec.is_some_and(|spec| spec != selector) {
+            return Ok(err_pair(NO_INFERENCE));
         }
+        return Ok(pair(super::external::worker_model(
+            lua,
+            ctx,
+            &selector,
+            &research.agent.name,
+        )));
     }
-    Model::from_tier_with_policy(slug, effective, &ctx.model_policy)
-        .map(|model| (model, None))
-        .map_err(|e| e.to_string())
+    let current = &try_pair!(ctx.inference.as_ref().ok_or(NO_INFERENCE)).model;
+    if let Some(spec) = spec {
+        return resolve_named_model(lua, ctx, spec, None).await;
+    }
+    let Some(tier) = tier else {
+        return Ok((Some(model_to_lua_table(lua, current)?), None));
+    };
+    let tier = try_pair!(tier.parse::<ModelTier>()).capped_at(current.tier);
+    if let Some(spec) = model_registry::assigned(tier) {
+        return resolve_named_model(lua, ctx, spec, Some(tier)).await;
+    }
+    if tier == current.tier {
+        return Ok((Some(model_to_lua_table(lua, current)?), None));
+    }
+    // A curated default can fall back if it no longer resolves. An assignment cannot.
+    let slug = &current.provider;
+    let model = if let Some(spec) = model_registry::resolve_tier(Some(slug), tier)
+        && let Ok(model) = Model::from_spec_with_policy(&spec, &ctx.model_policy).await
+    {
+        model
+    } else {
+        try_pair!(Model::from_tier_with_policy(slug, tier, &ctx.model_policy))
+    };
+    Ok((Some(model_to_lua_table(lua, &model)?), None))
+}
+
+async fn resolve_named_model(
+    lua: &Lua,
+    ctx: &AgentContext,
+    spec: String,
+    assigned: Option<ModelTier>,
+) -> LuaResult<Pair<Table>> {
+    let spec = super::external::resolve_spec(lua, spec);
+    let table = match try_pair!(ExecutionTarget::parse(&spec)) {
+        ExecutionTarget::External { agent, .. } => {
+            if assigned == Some(ModelTier::Compaction) {
+                return Ok(err_pair("External agent cannot serve the compaction tier"));
+            }
+            let table = try_pair!(super::external::worker_model(lua, ctx, &spec, agent));
+            if let Some(tier) = assigned {
+                table.set("tier", tier.to_string())?;
+            }
+            table
+        }
+        ExecutionTarget::Native(spec) => {
+            let model = try_pair!(
+                Model::from_spec_with_policy(spec, &ctx.model_policy)
+                    .await
+                    .map_err(|err| match assigned {
+                        Some(tier) => stale_tier_err(tier, spec, err),
+                        None => err.to_string(),
+                    })
+            );
+            model_to_lua_table(lua, &model)?
+        }
+    };
+    table.set("assigned_tier", assigned.map(|tier| tier.to_string()))?;
+    Ok((Some(table), None))
 }
 
 fn model_to_lua_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
@@ -710,7 +761,9 @@ fn unattended_answer(event: &AgentEvent) -> Option<String> {
 /// You might want a cheaper model for simple subtasks (summaries, classification)
 /// without hard-coding a model name.
 ///
-/// The returned table has fields: `id` (string), `tier` (string),
+/// External task targets return `spec`, `id`, `provider`, `task_tool` and
+/// `task_args`, plus `task_edit_args` for file-only coding workers. Run the tool through `call_tool` with the task text.
+/// Native targets have fields: `id` (string), `tier` (string),
 /// `provider` (string), `spec` (string), `assigned_tier` (string?).
 /// `assigned_tier` is set when the user assigned this model to that tier, and
 /// nil for an explicit `spec`, the inherited model or a curated default. Mention
@@ -719,15 +772,15 @@ fn unattended_answer(event: &AgentEvent) -> Option<String> {
 ///
 /// @param ctx LuaCtx Agent context.
 /// @param opts table? Optional fields:
-///   `tier` (string?) - target tier, e.g. `"fast"`, `"mid"`, `"best"`. Clamped to
-///     the parent tier so you cannot escalate. Resolved by
-///     `maki.model.tier`, so a `/model` pick for the tier wins over the
-///     session provider's curated default.
+///   `tier` (string?) - `"weak"`, `"medium"` or `"strong"`. Maki caps this at
+///     the parent tier, then checks the assignment for that tier. A pick in
+///     `/model` wins even at the parent tier. Omit both selectors to inherit
+///     the parent model.
 ///   `spec` (string?) - exact model spec string, e.g. `"claude-3-5-haiku-20241022"`.
 ///     Takes precedence over `tier`.
 /// @return (table?, string?) Model table on success, or `(nil, err)` on failure.
 /// @example
-/// local model, err = maki.agent.resolve_model(ctx, { tier = "fast" })
+/// local model, err = maki.agent.resolve_model(ctx, { tier = "weak" })
 /// if err then error(err) end
 /// print(model.spec, model.tier)
 #[lua_fn]
@@ -737,29 +790,50 @@ async fn resolve_model(
     opts: Option<Table>,
 ) -> LuaResult<Pair<Table>> {
     let agent = try_pair!(dispatch_ctx(&ctx, "resolve_model"));
-    let tier_str = opts
-        .as_ref()
-        .and_then(|t| t.opt::<String>("tier").ok().flatten());
-    let spec_str = opts
-        .as_ref()
-        .and_then(|t| t.opt::<String>("spec").ok().flatten());
+    let spec = opts.as_ref().opt::<String>("spec")?;
+    let tier = opts.as_ref().opt::<String>("tier")?;
+    resolve_model_from_ctx(&lua, agent, spec, tier.as_deref()).await
+}
 
-    let (model, assigned_tier) = match spec_str {
-        Some(ref spec) => (
-            try_pair!(Model::from_spec_with_policy(spec, &agent.model_policy).await),
-            None,
-        ),
-        None => try_pair!(resolve_model_from_ctx(agent, tier_str.as_deref()).await),
-    };
-    let tbl = model_to_lua_table(&lua, &model)?;
-    tbl.set("assigned_tier", assigned_tier.map(|tier| tier.to_string()))?;
-    Ok((Some(tbl), None))
+/// The calling session's canonical working directory. Under ACP it can differ from
+/// the process directory. Outside a handler, returns nil and an error.
+/// @param ctx LuaCtx Agent context.
+/// @return (string?, string?) Session directory, or nil and an error.
+#[lua_fn(guard = FsRead)]
+async fn cwd(_lua: Lua, ctx: UserDataRef<LuaCtx>) -> LuaResult<Pair<String>> {
+    let path = try_pair!(dispatch_ctx(&ctx, "cwd"))
+        .permissions
+        .cwd()
+        .to_path_buf();
+    drop(ctx);
+    Ok(pair(canonical_path(path).await))
+}
+
+/// Load the project and global instructions for the calling session's directory.
+/// Outside a handler, returns nil and an error.
+/// @param ctx LuaCtx Agent context.
+/// @return (string?, string?) Instruction text, or nil and an error.
+#[lua_fn(guard = FsRead)]
+async fn instructions(_lua: Lua, ctx: UserDataRef<LuaCtx>) -> LuaResult<Pair<String>> {
+    let agent = try_pair!(dispatch_ctx(&ctx, "instructions"));
+    if let Some(research) = &agent.external_research {
+        return Ok((Some(research.instructions.to_string()), None));
+    }
+    let config = agent.config.instructions.clone();
+    let path = agent.permissions.cwd().to_path_buf();
+    drop(ctx);
+    Ok(pair(instruction_text(path, config).await))
+}
+
+async fn instruction_text(path: PathBuf, config: InstructionsConfig) -> IoResult<String> {
+    let cwd = canonical_path(path).await?;
+    Ok(spawn_blocking(move || load_instruction_text(&cwd, &config)).await?)
 }
 
 /// Build a system prompt from the parent's resolved prompt catalogue.
 /// Plugin template and section replacements apply. Environment variables like
-/// `{cwd}` are substituted automatically. Use this when you need a ready-made
-/// prompt for a subagent session.
+/// `{cwd}`, the session directory, are substituted automatically. Use this
+/// when you need a ready-made prompt for a subagent session.
 ///
 /// @param ctx LuaCtx Agent context.
 /// @param opts table Required fields:
@@ -767,8 +841,8 @@ async fn resolve_model(
 /// Optional fields:
 ///   `instructions` (string|boolean?) - text inserted at the template's
 ///     `{{instructions}}` marker.
-///     `true` loads project instruction files.
-///     `false` or nil omits them.
+///     `true` loads the project instruction files of the session directory,
+///     which needs the `fs_read` permission. `false` or nil omits them.
 ///   `tools` (table[]?) - the definitions the session will get, as returned
 ///     by `maki.agent.tools`. A plugin's hints are dropped when none of its
 ///     tools are in it. Without it, the hints follow the config.
@@ -781,18 +855,25 @@ async fn resolve_model(
 /// })
 /// if err then error(err) end
 #[lua_fn]
-async fn system_prompt(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> LuaResult<Pair<String>> {
+async fn system_prompt(
+    lua: Lua,
+    #[ctx] perms: PluginPermissions,
+    ctx: UserDataRef<LuaCtx>,
+    opts: Table,
+) -> LuaResult<Pair<String>> {
     let agent = try_pair!(dispatch_ctx(&ctx, "system_prompt"));
+    let current = &try_pair!(agent.inference.as_ref().ok_or(NO_INFERENCE)).model;
     let slots = Arc::clone(&agent.prompt_slots);
     let instructions_config = agent.config.instructions.clone();
+    let session_dir = agent.permissions.cwd().to_path_buf();
     let filter = match opts.opt::<LuaValue>("tools")? {
         Some(tools) => match lua_to_json(&lua, &tools)? {
             defs @ JsonValue::Array(_) => {
-                Arc::clone(RequestTools::assembled(defs, &agent.config, &agent.model).filter())
+                Arc::clone(RequestTools::assembled(defs, &agent.config, current).filter())
             }
             _ => return Err(mlua::Error::runtime(TOOLS_ARRAY_ERR)),
         },
-        None => Arc::new(config_filter(ToolFilter::All, agent, &agent.model)),
+        None => Arc::new(config_filter(ToolFilter::All, agent, current)),
     };
     let prompt_id_str: String = opts.get("prompt_id")?;
     let prompt_id = match prompt_id_str.as_str() {
@@ -802,16 +883,13 @@ async fn system_prompt(lua: Lua, ctx: UserDataRef<LuaCtx>, opts: Table) -> LuaRe
         other => return Ok(err_pair(format!("unknown prompt_id: {other}"))),
     };
 
-    let vars = maki_agent::template::env_vars();
+    let vars = maki_agent::template::env_vars_for(&session_dir.to_string_lossy());
+    drop(ctx);
     let instructions_val: LuaValue = opts.get("instructions")?;
     let instructions = match instructions_val {
         LuaValue::Boolean(true) => {
-            let cwd = vars.apply("{cwd}").into_owned();
-            spawn_blocking(move || {
-                maki_agent::agent::load_instruction_text(&cwd, &instructions_config)
-            })
-            .await
-            .map_err(mlua::Error::external)?
+            require(&lua, &perms, Permission::FsRead)?;
+            try_pair!(instruction_text(session_dir, instructions_config).await)
         }
         LuaValue::Boolean(false) | LuaValue::Nil => String::new(),
         LuaValue::String(s) => s.to_str()?.to_owned(),
@@ -903,7 +981,12 @@ async fn tools(
             .ok(),
         None => None,
     };
-    let model = parsed.as_ref().unwrap_or(&agent.model);
+    let model = try_pair!(
+        parsed
+            .as_ref()
+            .or_else(|| agent.inference.as_ref().map(|i| i.model.as_ref()))
+            .ok_or(NO_INFERENCE)
+    );
 
     let base = match (only, except) {
         (Some(o), _) => ToolFilter::Only(o),
@@ -1007,9 +1090,12 @@ async fn callable_tools(lua: Lua, ctx: UserDataRef<LuaCtx>) -> LuaResult<Pair<Ta
 ///   `on_usage` (function?) - called with a subagent's running total cost
 ///     after each of its turns, like `"$0.072"`, or its token counts when the
 ///     model has no price. Must not yield.
+///   `on_state` (function?) - receives the child's saved display state once,
+///     if present, before the call returns. Must not yield.
 ///   `on_movable` (function?) - called with `true` when the child registers
 ///     `ctx:on_background`, so the caller knows it may outlive the turn, and
-///     `false` if it loses that. Must not yield.
+///     `false` if it loses that. You can move the parent with
+///     `ctx:background()` here. Don't wait for the child to finish.
 ///   `on_task` (function?) - called with the task id when the child runs as
 ///     a subagent, which `/tasks` then lists as a task of its own. Must not
 ///     yield.
@@ -1064,32 +1150,25 @@ async fn dispatch_child(
     // permission prompt, the user still has to see it somewhere.
     let (live_tx, live_rx) = unbounded_channel();
     tctx.live_sink = Some(live_tx);
-    let (mut on_buf, mut on_ann, mut on_usage, mut on_movable, mut on_task) =
-        (None, None, None, None, None);
-    if let Some(o) = opts {
-        if let Some(mode) = o.opt::<String>("output_mode")? {
-            let Some(mode) = ToolOutputMode::parse(&mode) else {
-                return Ok(Err(OUTPUT_MODE_ERR.into()));
-            };
-            tctx.output_mode = mode;
-        }
-        if let Some(secs) = o.opt::<u64>("timeout")? {
-            tctx.deadline = Deadline::after(Duration::from_secs(secs));
-        }
-        on_buf = o.opt::<Function>("on_live_buf")?;
-        on_ann = o.opt::<Function>("on_annotation")?;
-        on_usage = o.opt::<Function>("on_usage")?;
-        on_movable = o.opt::<Function>("on_movable")?;
-        on_task = o.opt::<Function>("on_task")?;
+    let opts = opts.as_ref();
+    if let Some(mode) = opts.opt::<String>("output_mode")? {
+        let Some(mode) = ToolOutputMode::parse(&mode) else {
+            return Ok(Err(OUTPUT_MODE_ERR.into()));
+        };
+        tctx.output_mode = mode;
     }
+    if let Some(secs) = opts.opt::<u64>("timeout")? {
+        tctx.deadline = Deadline::after(Duration::from_secs(secs));
+    }
+    let on_state = opts.opt::<Function>("on_state")?;
     let cbs = LiveCallbacks {
         tool: name,
         caller: ToolContext::clone(agent),
-        on_buf,
-        on_ann,
-        on_usage,
-        on_movable,
-        on_task,
+        on_buf: opts.opt("on_live_buf")?,
+        on_ann: opts.opt("on_annotation")?,
+        on_usage: opts.opt("on_usage")?,
+        on_movable: opts.opt("on_movable")?,
+        on_task: opts.opt("on_task")?,
     };
     drop(ctx);
     if let Err(e) = tctx.deadline.check() {
@@ -1104,6 +1183,11 @@ async fn dispatch_child(
         .or_else(|| (!done.is_error).then(|| done.output.annotation()).flatten());
     if let Some(a) = annotation {
         cbs.deliver(ToolLive::Annotation(a)).await;
+    }
+    if let (Some(callback), Some(state)) = (on_state, done.output.state())
+        && let Err(error) = callback.call_async::<()>(json_to_lua(lua, state)?).await
+    {
+        tracing::warn!(tool = name, %error, "call_tool state callback failed");
     }
     Ok(Ok(done))
 }
@@ -1239,6 +1323,7 @@ async fn session(
             (agent_ctx, opts, Some((session, task, cancel)))
         }
     };
+    let inference = try_pair!(agent_ctx.inference.as_ref().ok_or(NO_INFERENCE));
     let history = match opts.opt::<UserDataRef<SessionCheckpoint>>("checkpoint")? {
         Some(saved) => {
             require(&lua, &perms, Permission::SessionRead)?;
@@ -1268,8 +1353,8 @@ async fn session(
         (m, Arc::from(p))
     } else {
         (
-            Model::clone(&agent_ctx.model),
-            Arc::clone(&agent_ctx.provider),
+            Model::clone(&inference.model),
+            Arc::clone(&inference.provider),
         )
     };
     // Only a model other than the parent's is news. A standalone task shows
@@ -1277,7 +1362,7 @@ async fn session(
     // the same thing as a live annotation.
     let spec = model.spec();
     if let Some(sink) = &agent_ctx.live_sink
-        && let Some(label) = agent_ctx.model.subagent_label(&spec)
+        && let Some(label) = inference.model.subagent_label(&spec)
     {
         let _ = sink.send(ToolLive::Annotation(label.to_owned()));
     }
@@ -1519,12 +1604,7 @@ async fn session(
             tool_output_lines: maki_config::ToolOutputLines::default(),
             permissions: Arc::clone(&agent_ctx.permissions),
             session_id: agent_ctx.session_id.clone(),
-            // Once the call moves nobody watches its writes, so they honour
-            // plan mode from then on, as other background work does.
-            background_for: match (&agent_ctx.background_for, &agent_ctx.call) {
-                (BackgroundFor::None, Some(call)) => BackgroundFor::Call(Arc::clone(call)),
-                (inherited, _) => inherited.clone(),
-            },
+            background_for: agent_ctx.background_for.clone(),
             task_id: Some(Arc::from(cancellation.ui_id.as_str())),
             mailbox: Some(cancellation.mailbox.clone()),
             timeouts: agent_ctx.timeouts,
@@ -1634,6 +1714,147 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
     Ok((Some(out), None))
 }
 
+/// Register an external conversation driver at plugin load. Requires `run`.
+/// Opening calls `open(ctx, opts)` with the trusted project directory,
+/// session ID, instructions and selected profile. `ctx.interactive` is true
+/// for a terminal tab and false for print mode. Return a table with
+/// `prompt(self, turn, text)`, `cancel(self)` and `close(self)`.
+/// Use `turn:emit({kind="text", delta=text})` for progress. Return
+/// `{status="completed", text=answer}` for the final message.
+///
+/// On Linux, pin the workspace with `maki.workspace.open_source`. During a
+/// prompt, `turn:external_source(handle, {path=path})` returns the file outline
+/// or `nil, error`. Add both `offset` (first line, starting at 1) and `limit`
+/// (1 to 120) for numbered lines. Set `plain = true` on a range for
+/// the original text, including line endings. Plain reads fail if a line
+/// exceeds 500 bytes or the range needs clipping. Replies are limited to
+/// 8 KiB. Only use a project-relative path, with no links, for a UTF-8
+/// file up to 2 MiB.
+/// If `ctx.code_execution` is true, you can offer Python over those same
+/// reads. Check `turn:external_code_execution()` before running a script
+/// and returning its result. Use `maki.interpreter.run` without `files`
+/// and expose only checked source tools as callbacks.
+///
+/// `ctx.search_tools` lists the permitted search functions by name.
+/// In a worker call `ctx:external_search_tools()` instead. For each
+/// enabled function, call `turn:external_source(handle, {tool=name,
+/// pattern=pattern})`. Use a file pattern with `glob` and a line regex
+/// with `grep`. Both accept an optional relative directory in `path` and
+/// a result `limit` from 1 to 120. To restrict `grep` to matching paths,
+/// pass a file pattern in `include`. Results have one path per line or
+/// `path:line:text` for matches. An overlarge search returns `nil, error`.
+///
+/// If `ctx.research` is true in a tab with a confirmed model, you can
+/// offer a read-only task. Emit a pending tool first. Call
+/// `turn:research(id, prompt)` with its ID and one line up to 512 bytes.
+/// The user must approve each request. Up to four requests per turn
+/// return `{text=answer, tokens=count}` or `nil, error`. The answer is
+/// limited to 8 KiB. The token count may be absent.
+/// The registered worker must check `ctx:external_research_model()`
+/// against the confirmed model before sending the prompt. A nil return
+/// means the caller did not request same-model research.
+///
+/// Set `sandbox_checks = true` only for an isolated, offline check runner.
+/// Offer it only when `ctx.sandbox_checks` is true in a coding tab.
+/// Use `ctx.rtk` to decide whether to offer RTK filtering.
+/// After announcing a tool, call `turn:ask({id=id, action="check",
+/// check={argv=argv, cwd=cwd, revision=digest}})`. Use absolute paths,
+/// simple argument words and a 64-digit hex digest of the private copy.
+/// When `ctx.sandbox_commands` is present, you can also request
+/// `{"/usr/bin/bash", "--noprofile", "--norc", "-c", script}` on a
+/// disposable copy. Use one printable ASCII line. Apply any RTK rewrite
+/// before asking. The table gives the Bash limits `max_output_lines`
+/// and `max_output_bytes`.
+/// Only `allow_once` permits that exact invocation on the same revision.
+/// The driver enforces isolation, rejects changes and discards writes.
+///
+/// Send tool progress with `turn:emit({kind="tool", id=id, title=title, state=state})`.
+/// Reuse the call ID for updates. If `turn.tool_locations` is true, the event
+/// can include `locations`, a list of project-relative paths for the live
+/// display. Omit the list to keep earlier locations or pass an empty list
+/// to clear them. Keep raw tool arguments and results out of the list.
+///
+/// Set `selectable = true` to offer a read profile in the model picker.
+/// Only opt in after isolating launch settings and enforcing profile denials.
+/// Set `model_label` to a searchable description of the model or alias.
+/// Use `unlisted = true` to keep an old selector out of the model list
+/// while still accepting it by its owner-qualified name.
+/// Set `model_alias` to a unique `provider/model` name for a selectable
+/// model. Use a provider name that no API provider owns. Saved sessions
+/// and tier choices keep the original plugin identity.
+/// This requires the open and resume callbacks to report the selected
+/// model in `options.model.current` before the first prompt.
+///
+/// To delegate through the task plugin, name a tool owned by this plugin
+/// in `task_tool`. The task plugin adds the prompt as `task` to a fresh copy
+/// of the string fields in `task_args`. The tool still needs permission.
+/// With a code profile and a review callback, supply `task_edit_args` for
+/// general tasks. These replace `task_args`. Keep research tasks read-only.
+/// To show external token usage and a review ID in the task row, return
+/// `state = { agent = name, profile = profile, tokens = count, review = id }`
+/// from the worker tool. Both `tokens` and `review` are optional. Only code
+/// tasks show a review ID. External usage stays separate from the parent bill.
+/// Map each profile to its tool scope in `profile_scopes` to apply denials
+/// to direct launches and further prompts too.
+///
+/// Expose confirmed `options` by ID with `current` and `values`. Use an empty
+/// array for read-only choices. On success `configure(self, id, value)`
+/// updates and returns the full options table. Failure leaves it unchanged.
+/// Keep `remote_id` stable for the lifetime of the session.
+///
+/// Include `usage` in a prompt result for the last turn. Copy reported
+/// `input_tokens`, `output_tokens`, `total_tokens`, `cached_read_tokens`
+/// and `cached_write_tokens` independently. Omit unknown counts. The
+/// `used` and `size` fields describe the current context window.
+///
+/// Optional `usage(self)` returns `{status="completed", text=summary}` for
+/// the focused tab. Use only a verified local command. The UI displays
+/// this result without saving a message or changing turn usage. Omit the
+/// method if the agent has no such command.
+///
+/// Optional `compact(self, instructions)` asks the connected CLI to
+/// summarize its own context. Verify support for the current session.
+/// Return `{status="completed", text=""}` only after confirmation, with
+/// optional `usage.used` and `usage.size` for the new window. Return
+/// `{status="refused", text=""}` if unavailable. Maki keeps the local
+/// transcript intact and gives this callback no tools or approvals.
+/// For automatic compaction during a prompt, if `turn.compaction_updates`
+/// is true, emit `{kind="compaction", active=true}` at the start and
+/// `{kind="compaction", active=false}` when it ends. Omit summary text.
+///
+/// During startup, register a non-yielding `maki.async.on_cancel` hook
+/// to stop plugin-owned jobs if the user interrupts the connection.
+///
+/// Optional `resume(ctx, opts)` restores a read session by `opts.resume_id`.
+/// Use `resume_build(ctx, opts)` for interactive Build sessions. Verify the
+/// private copy, its baseline and the completed CLI session before reconnecting.
+/// Return the same `remote_id` and confirmed options or fail without opening
+/// a new conversation. Do not replay saved messages or send a prompt.
+///
+/// A code driver also supplies `review(request)`. Publish an immutable
+/// revision in the completed outcome's `artifact` field. A review receives
+/// `id`, `project` and `paths`. Only a user-selected apply request has an
+/// `apply({command=..., workdir=..., timeout=...})` callback. This asks for
+/// one-time approval and runs the reviewed command through the Bash tool.
+/// Return display text or `nil, reason`. A history review can run without open.
+/// With `inline_review = true`, an idle completed turn can also request a
+/// preview with `inline = true`. Return `text, nil, paths` to offer all the
+/// reviewed, ready relative paths for selection. Maki asks separately for
+/// approval before running an import. Omit paths for incomplete previews.
+///
+/// @param spec table Unique name, display_name, profiles, open and optional resume and review callbacks.
+/// @example
+/// maki.agent.register({name="local", display_name="Local", profiles={"read"}, open=open_session})
+#[lua_fn(guard = Run)]
+fn register(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    #[ctx] grants: PluginPermissions,
+    spec: Table,
+) -> LuaResult<()> {
+    super::external::register(lua, &plugin, grants, spec)
+}
+
 lua_table! {
     /// Subagent primitives for plugins that need to talk to an LLM.
     ///
@@ -1704,10 +1925,22 @@ lua_table! {
     ///   end,
     /// })
     /// ```
-    "maki.agent" => pub(crate) fn create_agent_table(plugin: Arc<str>, perms: PluginPermissions), DOCS [
-        resolve_model, system_prompt, tools, callable_tools, call_tool,
-        session(plugin, perms), list, load_checkpoint(perms),
+    "maki.agent" => fn create_agent_fns(plugin: Arc<str>, perms: PluginPermissions), DOCS [
+        manual register, resolve_model, manual cwd, manual instructions, system_prompt(perms), tools, callable_tools,
+        call_tool, session(plugin, perms), list, load_checkpoint(perms),
     ]
+}
+
+pub(crate) fn create_agent_table(
+    lua: &Lua,
+    plugin: Arc<str>,
+    perms: PluginPermissions,
+) -> LuaResult<Table> {
+    let tbl = create_agent_fns(lua, Arc::clone(&plugin), perms.clone())?;
+    register__register(&tbl, lua, &perms, plugin, perms.clone())?;
+    cwd__register(&tbl, lua, &perms)?;
+    instructions__register(&tbl, lua, &perms)?;
+    Ok(tbl)
 }
 
 /// Must use `call_async`, not `call`: callbacks that yield (highlight,
@@ -2566,14 +2799,15 @@ fn call_local_tool(
 mod tests {
     use futures::FutureExt;
     use futures::future::select;
+    use maki_agent::permissions::PermissionManager;
     use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
     use maki_agent::tools::test_support::{mock_tool, stub_ctx_with, stub_seed};
-    use maki_agent::tools::{ToolAudience, ToolSource};
+    use maki_agent::tools::{BackgroundFor, ToolAudience, ToolSource};
     use maki_agent::{
         BackgroundNotice, Cutter, DoneReason, MovedTrigger, SessionMailbox, SharedBuf,
         SnapshotSpan, SpanStyle, TaskEnd, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
-    use maki_config::ToolKey;
+    use maki_config::{DefaultEffect, PermissionsConfig, ProjectConfig, ToolKey};
     use maki_providers::model::ThinkingSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
@@ -2581,10 +2815,15 @@ mod tests {
         StreamResponse, TokenUsage,
     };
     use maki_storage::id::SessionRef;
+    use maki_storage::paths::canonicalize_clean;
     use maki_storage::sessions::Effort;
     use mlua::AnyUserData;
     use serde_json::json;
+    use std::fs;
     use std::iter;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Sender, channel};
     use tempfile::TempDir;
@@ -2637,6 +2876,146 @@ mod tests {
     // Malformed on purpose: an unknown slug would warm the catalog, which
     // fetches models.dev.
     const STALE_SPEC: &str = "removed-model";
+    const SESSION_INSTRUCTIONS: &str = "Unique session checkout instructions.";
+    const INSTRUCTIONS_FILE: &str = "AGENTS.md";
+    const FS_READ_DENIED: &str = "permission denied: 'fs_read'";
+    const MISSING_DIR: &str = "missing";
+    const CWD_IN_START_ERR: &str = "maki.agent.cwd not available in start ctx";
+    const INSTRUCTIONS_IN_START_ERR: &str = "maki.agent.instructions not available in start ctx";
+    const PROMPT_IN_START_ERR: &str = "maki.agent.system_prompt not available in start ctx";
+
+    /// [`stub_ctx_with`] for a session whose working directory is `dir`.
+    fn stub_ctx_in(dir: &Path) -> ToolContext {
+        let mut ctx = stub_ctx_with(&AgentMode::Build, None, None);
+        ctx.permissions = Arc::new(PermissionManager::new(
+            PermissionsConfig {
+                default: DefaultEffect::Allow,
+                ..Default::default()
+            },
+            dir.to_path_buf(),
+            ProjectConfig::discover(dir),
+            Arc::default(),
+        ));
+        ctx
+    }
+
+    fn agent_lua(ctx: LuaCtx, perms: PluginPermissions) -> Lua {
+        let lua = Lua::new();
+        lua.set_app_data(Arc::new(ToolRegistry::new()));
+        lua.globals().set("ctx", ctx).unwrap();
+        lua.globals()
+            .set(
+                "agent",
+                create_agent_table(&lua, PLUGIN.into(), perms).unwrap(),
+            )
+            .unwrap();
+        lua
+    }
+
+    #[test_case("cwd", CWD_IN_START_ERR ; "cwd")]
+    #[test_case("instructions", INSTRUCTIONS_IN_START_ERR ; "instructions")]
+    #[test_case("system_prompt", PROMPT_IN_START_ERR ; "system_prompt")]
+    fn a_session_location_outside_a_call_is_a_capability_error(method: &str, expected: &str) {
+        let lua = agent_lua(
+            LuaCtx::start(&stub_ctx_with(&AgentMode::Build, None, None)),
+            PluginPermissions::trusted(),
+        );
+        let (value, err): (Option<String>, Option<String>) = crate::test_support::runtime()
+            .block_on(
+                lua.load(format!(
+                    r#"return agent.{method}(ctx, {{ prompt_id = "research", instructions = false }})"#
+                ))
+                .eval_async(),
+            )
+            .unwrap();
+        assert_eq!(value, None);
+        assert_eq!(err.as_deref(), Some(expected));
+    }
+
+    #[test_case(false ; "initial_directory")]
+    #[test_case(true ; "after_cd")]
+    fn session_instructions_and_prompts_use_the_calling_checkout(changed: bool) {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(INSTRUCTIONS_FILE), SESSION_INSTRUCTIONS).unwrap();
+        let initial = TempDir::new().unwrap();
+        let ctx = stub_ctx_in(if changed { initial.path() } else { dir.path() });
+        let lua = agent_lua(LuaCtx::handler(&ctx), PluginPermissions::trusted());
+        if changed {
+            ctx.permissions.set_cwd(dir.path().to_owned());
+        }
+        let (instructions, prompt, cwd): (String, String, String) = crate::test_support::runtime()
+            .block_on(
+                lua.load(
+                    r#"
+                    local text = assert(agent.instructions(ctx))
+                    local prompt = assert(agent.system_prompt(ctx, { prompt_id = "research", instructions = true }))
+                    return text, prompt, assert(agent.cwd(ctx))
+                "#,
+                )
+                .eval_async(),
+            )
+            .unwrap();
+        assert!(
+            instructions.contains(SESSION_INSTRUCTIONS),
+            "{instructions}"
+        );
+        assert!(prompt.contains(SESSION_INSTRUCTIONS), "{prompt}");
+        assert_eq!(Path::new(&cwd), canonicalize_clean(dir.path()));
+    }
+
+    #[test]
+    fn a_prompt_without_file_reads_accepts_a_missing_session_directory() {
+        let root = TempDir::new().unwrap();
+        let missing = root.path().join(MISSING_DIR);
+        let ctx = stub_ctx_in(&missing);
+        let lua = agent_lua(LuaCtx::handler(&ctx), PluginPermissions::denied());
+        let prompt: String = crate::test_support::runtime()
+            .block_on(
+                lua.load(
+                    r#"return assert(agent.system_prompt(ctx, { prompt_id = "research", instructions = false }))"#,
+                )
+                .eval_async(),
+            )
+            .unwrap();
+        assert!(
+            prompt.contains(missing.to_string_lossy().as_ref()),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn loading_instructions_into_a_prompt_needs_fs_read() {
+        let dir = TempDir::new().unwrap();
+        let ctx = stub_ctx_in(dir.path());
+        let lua = agent_lua(LuaCtx::handler(&ctx), PluginPermissions::denied());
+        let error = crate::test_support::runtime()
+            .block_on(
+                lua.load(
+                    r#"return agent.system_prompt(ctx, { prompt_id = "research", instructions = true })"#,
+                )
+                .eval_async::<Option<String>>(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains(FS_READ_DENIED), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_session_directory_is_reported_canonical() {
+        const CHECKOUT: &str = "checkout";
+        const LINK: &str = "link";
+        let root = TempDir::new().unwrap();
+        let checkout = root.path().join(CHECKOUT);
+        let link = root.path().join(LINK);
+        fs::create_dir(&checkout).unwrap();
+        symlink(&checkout, &link).unwrap();
+        let ctx = stub_ctx_in(&link);
+        let lua = agent_lua(LuaCtx::handler(&ctx), PluginPermissions::trusted());
+        let cwd: String = crate::test_support::runtime()
+            .block_on(lua.load("return assert(agent.cwd(ctx))").eval_async())
+            .unwrap();
+        assert_eq!(Path::new(&cwd), canonicalize_clean(&checkout));
+    }
 
     #[test_case(ThinkingConfig::Effort(Effort::Low), json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Adaptive, ThinkingConfig::Effort(Effort::Low) ; "toggle_keeps_ancestor_effort_ceiling")]
     #[test_case(ThinkingConfig::Adaptive, json!({"adaptive": {"enable_thinking": true}}), ThinkingConfig::Adaptive, ThinkingConfig::Effort(Effort::Max) ; "explicit_adaptive_stays_unbounded")]
@@ -2856,7 +3235,7 @@ mod tests {
         let (event_tx, mut events) = unbounded_channel();
         let event_tx = EventSender::new(event_tx, RUN_ID);
         let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(PARENT_ID));
-        ctx.provider = Arc::new(PendingProvider(started_tx));
+        ctx.inference.as_mut().unwrap().provider = Arc::new(PendingProvider(started_tx));
         timeout(SESSION_TIMEOUT, async {
                 let sess = native_session(&lua, &ctx).await;
                 let (result, ()) = futures::future::join(
@@ -2966,6 +3345,19 @@ mod tests {
         }
     }
 
+    async fn child_system_prompt(lua: &Lua, ctx: &AnyUserData, opts: Table) -> String {
+        let (system, error) = system_prompt(
+            lua.clone(),
+            PluginPermissions::trusted(),
+            ctx.borrow().unwrap(),
+            opts,
+        )
+        .await
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        system.unwrap()
+    }
+
     #[test_case(&[], None, true ; "tool_enabled")]
     #[test_case(&[HINTED_TOOL], None, false ; "tool_disabled")]
     #[test_case(&[], Some(&[HINTED_TOOL]), true ; "tool_sent")]
@@ -3003,12 +3395,8 @@ mod tests {
             opts.set("tools", json_to_lua(&lua, &json!(defs)).unwrap())
                 .unwrap();
         }
-        let (system, error) = system_prompt(lua.clone(), ctx.borrow().unwrap(), opts)
-            .await
-            .unwrap();
-
-        assert!(error.is_none(), "{error:?}");
-        assert_eq!(system.unwrap().contains(TOOL_HINT), hinted);
+        let system = child_system_prompt(&lua, &ctx, opts).await;
+        assert_eq!(system.contains(TOOL_HINT), hinted);
     }
 
     #[test_case("research", PromptId::Research ; "research_child")]
@@ -3020,7 +3408,7 @@ mod tests {
         lua.set_app_data(Arc::new(ToolRegistry::new()));
         let (sent, requests) = channel();
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
-        ctx.provider = Arc::new(PromptRecorder(sent));
+        ctx.inference.as_mut().unwrap().provider = Arc::new(PromptRecorder(sent));
         let mut prompts = ResolvedPrompts::default();
         prompts.set_template(id, CHILD_SYSTEM.into());
         ctx.prompt_slots = Arc::new(prompts);
@@ -3028,12 +3416,9 @@ mod tests {
         let opts = lua.create_table().unwrap();
         opts.set("prompt_id", name).unwrap();
         opts.set("instructions", CHILD_INSTRUCTIONS).unwrap();
-        let (system, error) = system_prompt(lua.clone(), ctx.borrow().unwrap(), opts)
-            .await
-            .unwrap();
-        assert!(error.is_none(), "{error:?}");
+        let system = child_system_prompt(&lua, &ctx, opts).await;
         let opts = lua.create_table().unwrap();
-        opts.set("system", system.unwrap()).unwrap();
+        opts.set("system", system).unwrap();
         let (sess, error) = session(
             lua.clone(),
             Arc::from("test"),
@@ -3130,7 +3515,7 @@ mod tests {
         let (event_tx, mut events) = unbounded_channel();
         let event_tx = EventSender::new(event_tx, RUN_ID);
         let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(PARENT_ID));
-        ctx.provider = Arc::new(GatedProvider {
+        ctx.inference.as_mut().unwrap().provider = Arc::new(GatedProvider {
             requests: requests_tx,
             release: AsyncMutex::new(release_rx),
         });
@@ -3251,7 +3636,7 @@ mod tests {
         let (started_tx, mut started) = unbounded_channel();
         let (requests_tx, requests) = channel();
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
-        ctx.provider = Arc::new(HangingToolProvider {
+        ctx.inference.as_mut().unwrap().provider = Arc::new(HangingToolProvider {
             requests: requests_tx,
         });
         let sess = native_session(&lua, &ctx).await;
@@ -4170,7 +4555,7 @@ mod tests {
     ) -> (UnboundedReceiver<usize>, UnboundedSender<&'static str>) {
         let (streamed, seen) = unbounded_channel();
         let (replies_tx, replies) = unbounded_channel();
-        ctx.provider = Arc::new(HangingProvider {
+        ctx.inference.as_mut().unwrap().provider = Arc::new(HangingProvider {
             streamed,
             turn: AtomicUsize::new(0),
             replies: AsyncMutex::new(replies),
@@ -4258,28 +4643,38 @@ mod tests {
     #[tokio::test]
     async fn task_model_selection_follows_the_tier_assignment(assigned: Option<&str>) {
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
-        ctx.model = Arc::new(Model::from_spec(SESSION_SPEC).unwrap());
+        ctx.inference.as_mut().unwrap().model = Arc::new(Model::from_spec(SESSION_SPEC).unwrap());
         let ctx = AgentContext::from(&ctx);
         if let Some(spec) = assigned {
             model_registry::set(spec.into(), ModelTier::Weak);
         }
 
-        let resolved = resolve_model_from_ctx(&ctx, Some(ModelTier::Weak.to_string().as_str()))
+        let tier = ModelTier::Weak.to_string();
+        let lua = Lua::new();
+        let (resolved, err) = resolve_model_from_ctx(&lua, &ctx, None, Some(&tier))
             .await
-            .map(|(model, tier)| (model.spec(), tier));
-        match assigned.map(|spec| (spec, Model::from_spec(spec))) {
-            None => {
-                let (spec, tier) = resolved.unwrap();
-                assert_eq!(spec.split_once('/').unwrap().0, &*ctx.model.provider);
-                assert_eq!(tier, None);
-            }
-            Some((spec, Ok(_))) => {
-                assert_eq!(resolved, Ok((spec.to_owned(), Some(ModelTier::Weak))));
-            }
-            Some((spec, Err(cause))) => {
-                assert_eq!(resolved, Err(stale_tier_err(ModelTier::Weak, spec, cause)));
-            }
+            .unwrap();
+        if let Some(spec) = assigned
+            && let Err(cause) = Model::from_spec(spec)
+        {
+            assert!(resolved.is_none());
+            assert_eq!(err, Some(stale_tier_err(ModelTier::Weak, spec, cause)));
+            return;
         }
+        let model = resolved.unwrap();
+        let spec = model.get::<String>("spec").unwrap();
+        if let Some(assigned) = assigned {
+            assert_eq!(spec, assigned);
+        } else {
+            assert_eq!(
+                spec.split_once('/').unwrap().0,
+                &*ctx.inference.as_ref().unwrap().model.provider
+            );
+        }
+        assert_eq!(
+            model.opt::<String>("assigned_tier").unwrap(),
+            assigned.map(|_| tier)
+        );
     }
 
     fn live_chat() -> (MakiId, SessionMailbox, Arc<AgentSeed>) {
@@ -4621,7 +5016,7 @@ mod tests {
     ) {
         let (requests_tx, requests) = unbounded_channel();
         let (replies_tx, replies) = unbounded_channel();
-        ctx.provider = Arc::new(ScriptedProvider {
+        ctx.inference.as_mut().unwrap().provider = Arc::new(ScriptedProvider {
             requests: requests_tx,
             replies: AsyncMutex::new(replies),
         });

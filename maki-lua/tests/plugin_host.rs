@@ -1,12 +1,12 @@
 mod common;
 
-use maki_lua::test_support::wait_next;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::iter;
 use std::net::TcpListener;
 use std::path::Path;
+use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
@@ -14,7 +14,12 @@ use std::time::{Duration, Instant};
 
 use common::{end_session, poll_until};
 use maki_agent::agent::tool_dispatch;
+use maki_agent::external::{
+    Decision, Event as ExternalEvent, Open as ExternalOpen, Progress, SessionError,
+    Status as ExternalStatus,
+};
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
+use maki_agent::permissions::PermissionManager;
 use maki_agent::prompt::PromptId;
 use maki_agent::template::Vars;
 use maki_agent::tools::test_support::{stub_ctx, stub_seed};
@@ -27,11 +32,14 @@ use maki_agent::{
     AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, EventSender, ModelSlot,
     SessionMailbox, ToolOutput, TurnCompleteEvent,
 };
+use maki_config::project::{self, TrustMode};
 use maki_config::{
-    AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, Permission, PluginsConfig,
-    ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
+    AgentConfig, AlwaysThinking, EDIT_SUB_TOOLS, Effect, FILE_WRITE_TOOLS, ModelPolicy, Permission,
+    PermissionRule, PluginsConfig, ThinkingDisplay, ThinkingLines, ToolKey, ToolOutputLines,
 };
-use maki_lua::test_support::{BundledLoad, fire_autocmd, load_source_as_bundled, runtime};
+use maki_lua::test_support::{
+    BundledLoad, fire_autocmd, load_source_as_bundled, runtime, wait_next, wait_reply,
+};
 use maki_lua::{
     INERT_WITH_MUTABLE_PATH_ERR, INERT_WITH_SCOPES_ERR, InitFiles, Interaction, KEY_WARNING,
     MAX_INFLIGHT_TOOLS, MCP_HINT, NO_UI_ERR, PERMISSION_NAME_WARNING, PERMISSION_SHAPE_ERR,
@@ -6564,6 +6572,20 @@ fn perm_tool_src(name: &str, handler_body: &str) -> String {
     ; "run_denied"
 )]
 #[test_case::test_case(
+    "chansend_deny",
+    r#"local ok, err = pcall(function() maki.fn.chansend(1, "x") end)
+                return tostring(err)"#,
+    "run"
+    ; "chansend_denied"
+)]
+#[test_case::test_case(
+    "chanclose_deny",
+    r#"local ok, err = pcall(function() maki.fn.chanclose(1, "stdin") end)
+                return tostring(err)"#,
+    "run"
+    ; "chanclose_denied"
+)]
+#[test_case::test_case(
     "agent_deny",
     r#"local ok, err = pcall(function() maki.agent.session({ session = "x" }) end)
                 return tostring(err)"#,
@@ -10024,7 +10046,7 @@ const FILE_TOOL_NOTE_HEAD: &str = "[Use dedicated tools for files, not bash: ";
 const FILE_TOOL_NOTE_TAIL: &str = ". The command still ran.]";
 const FILE_TOOL_NOTE_OPTION: &str = "file_tool_note";
 
-fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig)) -> String {
+fn bash_reply(command: &str, config: impl FnOnce(&mut AgentConfig)) -> String {
     let mut bash = maki_config::PluginFileConfig::default();
     bash.opts
         .insert(FILE_TOOL_NOTE_OPTION.into(), Value::Bool(true));
@@ -10032,12 +10054,24 @@ fn bash_reply(command: &str, config: impl FnOnce(&mut maki_config::AgentConfig))
         "bash".to_owned(),
         bash,
     )])));
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    run_bash(&reg, command, config)
+}
+
+fn run_bash(
+    reg: &Arc<ToolRegistry>,
+    command: &str,
+    config: impl FnOnce(&mut AgentConfig),
+) -> String {
+    let mut ctx = stub_ctx(&AgentMode::Build);
     ctx.config.rtk = false;
     config(&mut ctx.config);
-    ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
-    ctx.registry = Arc::clone(&reg);
-    exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx).unwrap_or_else(|error| error)
+    ctx.tool_filter = Arc::new(ToolFilter::from_config(
+        &ctx.config,
+        &ctx.inference.as_ref().unwrap().model,
+        &[],
+    ));
+    ctx.registry = Arc::clone(reg);
+    exec_with_ctx(reg, "bash", json!({ "command": command }), &ctx).unwrap_or_else(|error| error)
 }
 
 fn file_tool_note(reply: &str) -> Option<&str> {
@@ -10115,12 +10149,7 @@ fn bash_cd_hint_steps_aside_for_arguments_that_are_not_plain_paths(template: &st
 #[test]
 fn bash_adds_no_file_tool_note_unless_the_option_is_on() {
     let (reg, _host) = builtins_host();
-    let mut ctx = maki_agent::tools::test_support::stub_ctx(&AgentMode::Build);
-    ctx.config.rtk = false;
-    ctx.tool_filter = Arc::new(ToolFilter::from_config(&ctx.config, &ctx.model, &[]));
-    ctx.registry = Arc::clone(&reg);
-    let reply = exec_with_ctx(&reg, "bash", json!({ "command": "cat /dev/null" }), &ctx)
-        .unwrap_or_else(|error| error);
+    let reply = run_bash(&reg, "cat /dev/null", |_| {});
     assert_eq!(file_tool_note(&reply), None, "got: {reply}");
 }
 
@@ -10139,4 +10168,637 @@ fn bash_note_names_only_tools_the_model_can_call(
         config.allowed_tools = owned(allowed);
     });
     assert_eq!(file_tool_note(&reply), expected, "got: {reply}");
+}
+
+const EXTERNAL_PLUGIN: &str = "external-test";
+const EXTERNAL_ALIAS: &str = "@external-test/fake";
+const EXTERNAL_PROBE: &str = "external_probe";
+const NO_LAUNCH: &str = "0/0";
+const SETUP_ONLY: &str = "1/0";
+const ONE_TURN: &str = "1/1";
+const SETUP_CLOSED: &str = "1/0/closed";
+const POLICY_EXTERNAL: &str = r#"
+local opened, sent, closed = 0, 0, false
+local options = {
+    model = {current="first", values={}},
+    thinking = {current="low", values={"low", "high"}},
+}
+local function open(ctx, opts)
+    opened += 1
+    if fault == "cancel" or fault == "cancel_unclosed" then
+        local gate = maki.async.semaphore(1)
+        local held = gate:acquire()
+        assert(not pcall(function() gate:acquire() end))
+        held:release()
+    end
+    if fault == "missing" or fault == "unclosed" then options.model = nil end
+    local session = {options=options, remote_id=opts.resume_id}
+    if fault == "wrong_session" then session.remote_id = "other" end
+    function session:configure(id, value)
+        options[id].current = value
+        if fault == "switch" then options.model.current = "second" end
+        return options
+    end
+    function session:prompt(turn, text)
+        sent += 1
+        return {status="completed", text=text}
+    end
+    function session:close()
+        if fault == "cancel" or fault == "cancel_unclosed" then closed = true end
+        if fault == "unclosed" or fault == "cancel_unclosed" then return false end
+        if fault == "missing" then
+            maki.async.sleep(0)
+            closed = true
+        end
+        return true
+    end
+    function session:cancel() return true end
+    return session
+end
+maki.agent.register({
+    name="fake", display_name="Fake", profiles={"read", "code"}, selectable=true,
+    model_label="Current", open=open, resume=open,
+    review=function() end, resume_build=if fault == "build" then open else nil,
+    task_tool="worker", profile_scopes={read="study",code="edit"},
+})
+maki.api.register_tool({
+    name="worker", description="worker", permission="run",
+    schema={type="object", properties={}},
+    handler=function() sent += 1 return "done" end,
+})
+maki.api.register_tool({
+    name="external_probe", description="counts", schema={type="object", properties={}},
+    handler=function()
+        if fault == "drift" then options.model.current = "second" end
+        return opened .. "/" .. sent .. (closed and "/closed" or "")
+    end,
+})
+"#;
+
+fn policy_request(host: &PluginHost, cwd: &Path, fault: &str, resume: bool) -> ExternalOpen {
+    let source = format!("local fault = {fault:?}\n{POLICY_EXTERNAL}");
+    host.load_source(EXTERNAL_PLUGIN, &source).unwrap();
+    let permissions = external_permissions(host, cwd);
+    ExternalOpen {
+        stop: CancelToken::none(),
+        interactive: true,
+        resume_id: resume.then(|| "original".into()),
+        agent: runtime()
+            .block_on(host.event_handle().external_agents())
+            .unwrap()
+            .pop()
+            .unwrap(),
+        cwd: permissions.cwd().as_ref().clone(),
+        session: MakiId::generate(),
+        profile: "read".into(),
+        permissions,
+        instructions: INSTRUCTION_CONTENT.into(),
+    }
+}
+
+#[test_case::test_case("build", true, true; "interactive_build_resume")]
+#[test_case::test_case("build", false, false; "headless_build_cannot_resume")]
+#[test_case::test_case("", true, false; "read_callback_cannot_resume_build")]
+fn external_build_resume_requires_a_dedicated_callback(
+    fault: &str,
+    interactive: bool,
+    allowed: bool,
+) {
+    let registry = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = policy_request(&host, dir.path(), fault, true);
+    request.profile = "code".into();
+    request.interactive = interactive;
+    let opened = runtime().block_on(host.event_handle().open_external(request));
+    assert_eq!(opened.is_ok(), allowed);
+    if let Ok((session, closed)) = opened {
+        session.close();
+        wait_reply(closed, ACCESS_TIMEOUT).unwrap();
+    }
+    assert_eq!(
+        exec_tool(&registry, EXTERNAL_PROBE, json!({})).unwrap(),
+        if allowed { SETUP_ONLY } else { NO_LAUNCH }
+    );
+}
+
+#[test_case::test_case("openai/gpt-5"; "native_provider")]
+#[test_case::test_case("local-cli/fast"; "duplicate")]
+#[test_case::test_case("local-cli/fast/more"; "nested")]
+#[test_case::test_case("local-cli/"; "missing_name")]
+#[test_case::test_case("@other/worker"; "owner_selector")]
+fn model_alias_cannot_shadow_another_route(alias: &str) {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    let source = format!(
+        r#"
+        local function register(name, alias)
+            maki.agent.register({{
+                name=name, display_name=name, profiles={{"read"}}, selectable=true,
+                model_alias=alias, open=function() end,
+            }})
+        end
+        register("original", "local-cli/fast")
+        assert(not pcall(register, "second", {alias:?}))
+        local info = assert(maki.model.info("local-cli/fast"))
+        assert(info.external and info.provider == "local-cli" and info.id == "fast")
+    "#
+    );
+    host.load_source(EXTERNAL_PLUGIN, &source).unwrap();
+    let handle = host.event_handle();
+    let resolved = runtime()
+        .block_on(handle.model_alias("local-cli/fast", false))
+        .unwrap();
+    assert_eq!(resolved, Some(format!("@{EXTERNAL_PLUGIN}/original")));
+}
+
+#[test_case::test_case(false; "direct")]
+#[test_case::test_case(true; "resume")]
+fn external_policy_blocks_cached_routes_before_setup(resume: bool) {
+    let registry = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let request = policy_request(&host, dir.path(), "", resume);
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.permissions = Arc::clone(&request.permissions);
+    ctx.registry = Arc::clone(&registry);
+    ctx.model_policy = Arc::new(ModelPolicy::new(&[EXTERNAL_ALIAS.into()], &[]).unwrap());
+    assert!(exec_with_ctx(&registry, EXTERNAL_WORKER, json!({}), &ctx).is_err());
+    ctx.model_policy = Arc::default();
+    host.send_run_init_lua(
+        r#"maki.setup({provider={
+            allowed_models={"@external-test/*"},
+            excluded_models={"@external-test/*first"},
+        }})"#
+            .into(),
+        "policy.lua".into(),
+        None,
+    )
+    .unwrap();
+    let handle = host.event_handle();
+    assert!(
+        runtime()
+            .block_on(handle.external_agents())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(runtime().block_on(handle.open_external(request)).is_err());
+    assert!(exec_with_ctx(&registry, EXTERNAL_WORKER, json!({}), &ctx).is_err());
+    assert_eq!(
+        exec_tool(&registry, EXTERNAL_PROBE, json!({})).unwrap(),
+        NO_LAUNCH
+    );
+}
+
+#[test_case::test_case("cancel", false; "confirmed")]
+#[test_case::test_case("cancel_unclosed", true; "unconfirmed")]
+fn cancelled_setup_closes_late_session(fault: &str, unconfirmed: bool) {
+    let registry = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = policy_request(&host, dir.path(), fault, false);
+    let (cancel, stop) = CancelToken::new();
+    request.stop = stop;
+    let handle = host.event_handle();
+    let probe = registry.get(EXTERNAL_PROBE).unwrap();
+    let ctx = stub_ctx(&AgentMode::Build);
+    let result = runtime().block_on(async {
+        tokio::time::timeout(ACCESS_TIMEOUT, async {
+            let (result, ()) = tokio::join!(handle.open_external(request), async {
+                loop {
+                    let output = probe
+                        .try_parse(&json!({}))
+                        .unwrap()
+                        .execute(&ctx)
+                        .await
+                        .output
+                        .unwrap();
+                    if matches!(output, ToolOutput::Plain(text) if text.text == SETUP_ONLY) {
+                        break;
+                    }
+                }
+                cancel.cancel();
+            });
+            result
+        })
+        .await
+        .unwrap()
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        matches!(result, Err(SessionError::ShutdownUnconfirmed)),
+        unconfirmed
+    );
+    assert_eq!(
+        exec_tool(&registry, EXTERNAL_PROBE, json!({})).unwrap(),
+        SETUP_CLOSED
+    );
+}
+
+#[test]
+fn rejected_setup_requires_confirmed_shutdown() {
+    let registry = fresh_registry();
+    let host = PluginHost::new(registry).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let request = policy_request(&host, dir.path(), "unclosed", true);
+    let result = runtime().block_on(host.event_handle().open_external(request));
+    assert!(matches!(result, Err(SessionError::ShutdownUnconfirmed)));
+}
+
+#[test_case::test_case("missing", false ; "missing_model")]
+#[test_case::test_case("missing", true ; "missing_model_on_resume")]
+#[test_case::test_case("wrong_session", true ; "different_session_on_resume")]
+#[test_case::test_case("drift", false ; "changed_before_prompt")]
+#[test_case::test_case("drift", true ; "changed_after_resume")]
+#[test_case::test_case("switch", false ; "thinking_changed_model")]
+#[test_case::test_case("switch", true ; "thinking_changed_model_after_resume")]
+fn external_identity_failure_stops_before_prompt(fault: &str, resume: bool) {
+    let registry = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let request = policy_request(&host, dir.path(), fault, resume);
+    let opened = runtime().block_on(host.event_handle().open_external(request));
+    let probe = || exec_tool(&registry, EXTERNAL_PROBE, json!({})).unwrap();
+    if fault == "missing" {
+        assert!(opened.is_err());
+        assert_eq!(probe(), SETUP_CLOSED);
+        return;
+    }
+    let (session, closed) = opened.unwrap();
+    let expected = if fault == "wrong_session" {
+        SETUP_ONLY
+    } else {
+        let first = session.prompt(INSTRUCTION_CONTENT.into()).unwrap();
+        let answer = wait_reply(first.result, ACCESS_TIMEOUT).unwrap().unwrap();
+        assert_eq!(answer.text, INSTRUCTION_CONTENT);
+        ONE_TURN
+    };
+    if fault != "switch" {
+        assert_eq!(probe(), expected);
+        let turn = session.prompt(INSTRUCTION_CONTENT.into()).unwrap();
+        assert!(wait_reply(turn.result, ACCESS_TIMEOUT).unwrap().is_err());
+    } else {
+        assert!(
+            runtime()
+                .block_on(session.configure("thinking", "high"))
+                .is_err()
+        );
+    }
+    wait_reply(closed, ACCESS_TIMEOUT).unwrap();
+    assert!(session.is_closed());
+    assert_eq!(probe(), expected);
+}
+
+const FAKE_EXTERNAL: &str = r#"
+maki.agent.register({
+  name = "fake", display_name = "Fake agent", profiles = {"read"},
+  open = function(ctx, opts)
+    assert(ctx.trusted and opts.profile == "read")
+    local session = {count = 0}
+    function session:prompt(turn, text)
+      self.count += 1
+      if self.previous then
+        assert(not pcall(self.previous.emit, self.previous, {kind="text", delta="late"}))
+      end
+      self.previous = turn
+      assert(not pcall(turn.emit, turn, {kind="tool", title="missing id and state"}))
+      assert(not pcall(turn.emit, turn, {kind="unknown"}))
+      assert(turn:ask({id="unannounced"}) == "cancelled")
+      if text == "tree" then
+        local pid
+        assert(maki.fn.jobstart("sleep 60 & echo $$; wait", {
+          scope = "plugin",
+          on_stdout = function(_, line) pid = line end,
+        }))
+        while not pid do maki.async.sleep(0) end
+        turn:emit({kind="text", delta=pid})
+      else
+        turn:emit({kind="text", delta=text})
+      end
+      if text == "wait" or text == "tree" then
+        while not self.stopped do maki.async.sleep(0) end
+        self.stopped = false
+        return {status="cancelled", text=""}
+      end
+      return {status="completed", text=text .. self.count}
+    end
+    function session:cancel() self.stopped = true return true end
+    function session:close() return true end
+    return session
+  end,
+})
+"#;
+
+const ACCESS_TIMEOUT: Duration = Duration::from_secs(8);
+const EXTERNAL_WORKER: &str = "worker";
+const CUSTOM_READER: &str = "custom_reader";
+const LIVE_EXTERNAL: &str = r#"
+maki.api.register_tool({
+    name = "custom_reader", description = "reader", permission = "fs_read",
+    schema = { type = "object", properties = {} },
+    handler = function() return "" end,
+})
+maki.api.register_tool({
+    name = "worker", kind = "agent", description = "worker", permission = "run",
+    schema = { type = "object", properties = {} },
+    handler = function(_, ctx)
+        assert(ctx:check_external_workspace(false, false, "study"))
+        ctx:live_buf(maki.ui.buf())
+        while not ctx:cancelled() do maki.async.sleep(0) end
+        return {is_error=true, llm_output="revoked"}
+    end,
+})
+maki.agent.register({
+    name = "fake", display_name = "Fake agent", profiles = {"read", "code"},
+    sandbox_checks = true,
+    task_tool = "worker", profile_scopes = {read = "study", code = "change"},
+    review = function() end,
+    open = function()
+        local session = {options = {model = {current="first", values={"first"}}}}
+        function session:prompt(turn, text)
+            if text == "drift" then
+                self.options.model.current = "second"
+            elseif text == "wait" then
+                turn:emit({kind="text", delta=text})
+                while true do maki.async.sleep(0) end
+            else
+                local function announce()
+                    turn:emit({kind="tool", id="call", title=text, state="pending"})
+                end
+                announce()
+                local request = {id="call", action=text, target="/project/file"}
+                if text == "check" or text == "invalid" or text == "extra" or text == "late" then
+                    request.action = "check"
+                    request.check = {
+                        argv = {"/usr/bin/cargo", "test"}, cwd = "/project",
+                        revision = string.rep("a", 64),
+                    }
+                    if text == "invalid" then request.check.argv[2] = "test --release" end
+                    if text == "extra" then request.check.env = {HOME="/"} end
+                    if text == "late" then
+                        maki.async.spawn(function()
+                            turn:emit({kind="tool", id="call", title=text, state="completed"})
+                        end)
+                    end
+                end
+                local result = turn:ask(request)
+                announce()
+                assert(turn:ask({id="call", action="edit", target="/project/other"}) == "cancelled")
+                return {status="completed", text=result}
+            end
+            return {status="completed", text=text}
+        end
+        function session:cancel() return true end
+        function session:close() return true end
+        return session
+    end,
+})
+"#;
+
+fn external_permissions(host: &PluginHost, cwd: &Path) -> Arc<PermissionManager> {
+    Arc::new(PermissionManager::new(
+        Default::default(),
+        cwd.canonicalize().unwrap(),
+        project::resolve_noninteractive(cwd, TrustMode::Session).project_config,
+        host.plugin_rules(),
+    ))
+}
+
+fn revoke(permissions: &PermissionManager, tool: &str) {
+    permissions.add_session_rule(PermissionRule {
+        tool: ToolKey::native(tool),
+        scope: None,
+        effect: Effect::Deny,
+    });
+}
+
+#[test_case::test_case("drift", None, false; "changed_model")]
+#[test_case::test_case("wait", None, false; "revoked_custom_read")]
+#[test_case::test_case("execute", Some("cancelled"), false; "no_shell_approval")]
+#[test_case::test_case("research", Some("cancelled"), false; "no_research_via_generic_approval")]
+#[test_case::test_case("invalid", Some("cancelled"), false; "check_rejects_joined_arguments")]
+#[test_case::test_case("extra", Some("cancelled"), false; "check_rejects_hidden_settings")]
+#[test_case::test_case("late", Some("cancelled"), false; "check_finished_before_reply")]
+#[test_case::test_case("check", Some("allow_once"), false; "single_use_check")]
+#[test_case::test_case("check", Some("reject_once"), false; "declined_check")]
+#[test_case::test_case("check", None, false; "revoked_command_during_approval")]
+#[test_case::test_case("edit", Some("allow_once"), false; "single_use_edit")]
+#[test_case::test_case("edit", None, false; "revoked_during_approval")]
+#[test_case::test_case("edit", Some("allow_once"), true; "yolo_private_edit")]
+#[test_case::test_case("check", Some("allow_once"), true; "yolo_checked_command")]
+#[test_case::test_case("invalid", Some("cancelled"), true; "yolo_requires_valid_arguments")]
+#[test_case::test_case("extra", Some("cancelled"), true; "yolo_rejects_hidden_settings")]
+#[test_case::test_case("execute", Some("cancelled"), true; "yolo_cannot_grant_host_shell")]
+#[test_case::test_case("research", Some("cancelled"), true; "yolo_requires_scoped_research")]
+#[test_case::test_case("wait", None, true; "yolo_still_obeys_revocation")]
+fn external_turn_revalidates_access(text: &str, expected: Option<&str>, yolo: bool) {
+    let host = PluginHost::new(fresh_registry()).unwrap();
+    host.load_source(EXTERNAL_PLUGIN, LIVE_EXTERNAL).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let permissions = external_permissions(&host, dir.path());
+    let handle = host.event_handle();
+    runtime().block_on(async {
+        let request = ExternalOpen {
+            stop: CancelToken::none(),
+            interactive: true,
+            resume_id: None,
+            agent: handle.external_agents().await.unwrap().pop().unwrap(),
+            cwd: permissions.cwd().as_ref().clone(),
+            session: MakiId::generate(),
+            profile: "code".into(),
+            permissions: permissions.clone(),
+            instructions: String::new(),
+        };
+        let (session, closed) = handle.open_external(request).await.unwrap();
+        if yolo {
+            permissions.toggle_yolo();
+        }
+        let mut turn = session.prompt(text.into()).unwrap();
+        tokio::time::timeout(ACCESS_TIMEOUT, async {
+            let result = loop {
+                let event = tokio::select! {
+                    answer = &mut turn.result => break answer.unwrap(),
+                    Some(event) = turn.events.recv() => event,
+                };
+                match event {
+                    ExternalEvent::Progress(Progress::Text { .. }) => {
+                        revoke(&permissions, CUSTOM_READER)
+                    }
+                    ExternalEvent::Permission { action, target, reply, .. } => {
+                        assert!(!yolo);
+                        if text == "late" {
+                            assert_eq!(action, "check");
+                            assert!(matches!(
+                                turn.events.recv().await,
+                                Some(ExternalEvent::Progress(Progress::Tool { state, .. })) if state == "completed"
+                            ));
+                        } else {
+                            assert_eq!(action, text);
+                        }
+                        if action == "check" {
+                            assert_eq!(target, format!("/usr/bin/cargo test in /project (offline, read-only snapshot {})", "a".repeat(64)));
+                        }
+                        if expected.is_none() {
+                            revoke(&permissions, if action == "check" { "bash" } else { EXTERNAL_WORKER });
+                        }
+                        let decision = if expected == Some("reject_once") {
+                            Decision::RejectOnce
+                        } else {
+                            Decision::AllowOnce
+                        };
+                        reply.send(decision).unwrap();
+                    }
+                    _ => {}
+                }
+            };
+            if let Some(answer) = expected {
+                assert_eq!(result.unwrap().text, answer);
+                session.close();
+            } else {
+                assert!(result.is_err());
+            }
+            closed.await.unwrap();
+            assert!(session.is_closed());
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test_case::test_case(EXTERNAL_WORKER, false; "profile_scope")]
+#[test_case::test_case(CUSTOM_READER, false; "custom_file_tool")]
+#[test_case::test_case(EXTERNAL_WORKER, true; "default_profile_scope")]
+#[test_case::test_case(CUSTOM_READER, true; "default_profile_workspace")]
+fn external_worker_stops_on_revocation(tool: &str, defaulted: bool) {
+    let registry = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let source = if defaulted {
+        LIVE_EXTERNAL.split_once("maki.agent.register").unwrap().0
+    } else {
+        LIVE_EXTERNAL
+    };
+    host.load_source(EXTERNAL_PLUGIN, source).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.permissions = external_permissions(&host, dir.path());
+    ctx.registry = registry;
+    let (tx, mut rx) = unbounded_channel();
+    ctx.live_sink = Some(tx);
+    let worker = ctx
+        .registry
+        .get(EXTERNAL_WORKER)
+        .unwrap()
+        .try_parse(&json!({}))
+        .unwrap();
+    runtime().block_on(async {
+        tokio::time::timeout(ACCESS_TIMEOUT, async {
+            let (done, ()) = tokio::join!(worker.execute(&ctx), async {
+                assert!(matches!(rx.recv().await, Some(ToolLive::Buf(_))));
+                revoke(&ctx.permissions, tool);
+            });
+            assert!(done.output.is_err());
+            assert!(!ctx.cancel.is_cancelled());
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test_case::test_case(true; "cancel")]
+#[test_case::test_case(false; "reload")]
+fn external_session_is_owned_by_its_plugin_generation(cancel: bool) {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(EXTERNAL_PLUGIN, FAKE_EXTERNAL).unwrap();
+    let handle = host.event_handle();
+    let dir = tempfile::tempdir().unwrap();
+    runtime().block_on(async {
+        let agent = handle.external_agents().await.unwrap().pop().unwrap();
+        let request = || ExternalOpen {
+            stop: CancelToken::none(),
+            interactive: true,
+            resume_id: None,
+            agent: agent.clone(),
+            cwd: dir.path().canonicalize().unwrap(),
+            session: MakiId::generate(),
+            profile: "read".into(),
+            permissions: external_permissions(&host, dir.path()),
+            instructions: String::new(),
+        };
+        let mut forged = request();
+        forged.agent.plugin = "other".into();
+        assert!(handle.open_external(forged).await.is_err());
+        let (session, closed) = handle.open_external(request()).await.unwrap();
+        let tree = cfg!(unix) && !cancel;
+        let mut turn = session
+            .prompt(if tree { "tree" } else { "wait" }.into())
+            .unwrap();
+        let Some(ExternalEvent::Progress(Progress::Text { delta })) = turn.events.recv().await
+        else {
+            panic!("missing prompt progress");
+        };
+        #[cfg(unix)]
+        let group = tree.then(|| Pid::from_raw(delta.parse().unwrap()).unwrap());
+        #[cfg(unix)]
+        if let Some(pid) = group {
+            assert!(test_kill_process_group(pid).is_ok());
+        }
+        if !tree {
+            assert_eq!(delta, "wait");
+        }
+        assert_eq!(
+            handle.external_agents().await.unwrap(),
+            slice::from_ref(&agent)
+        );
+        if cancel {
+            turn.cancel.cancel();
+            assert_eq!(
+                turn.result.await.unwrap().unwrap().status,
+                ExternalStatus::Cancelled
+            );
+            let next = session.prompt("next".into()).unwrap();
+            assert_eq!(next.result.await.unwrap().unwrap().text, "next2");
+            session.close();
+        } else {
+            host.load_source(EXTERNAL_PLUGIN, FAKE_EXTERNAL).unwrap();
+            assert!(turn.result.await.unwrap().is_err());
+            assert!(handle.open_external(request()).await.is_err());
+        }
+        closed.await.unwrap();
+        #[cfg(unix)]
+        if let Some(pid) = group {
+            poll_until("external process group survived reload", || {
+                test_kill_process_group(pid).err()
+            });
+        }
+        assert!(session.prompt("late".into()).is_err());
+    });
+}
+
+#[test]
+fn external_registration_requires_run_and_unique_name() {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    assert!(
+        host.load_source_with_permissions(
+            EXTERNAL_PLUGIN,
+            FAKE_EXTERNAL,
+            PluginPermissions::denied()
+        )
+        .is_err()
+    );
+    host.load_source(EXTERNAL_PLUGIN, FAKE_EXTERNAL).unwrap();
+    assert!(host.load_source("other", FAKE_EXTERNAL).is_err());
+}
+
+#[test_case::test_case("name = \"fake\"", "name = \"native\""; "reserved")]
+#[test_case::test_case("name = \"fake\"", "name = \"two words\""; "invalid_name")]
+#[test_case::test_case("{\"read\"}", "{\"code\"}"; "missing_review")]
+#[test_case::test_case("{\"read\"}", "{\"read\", \"read\"}"; "duplicate_profile")]
+#[test_case::test_case("open = function", "open = false, unused = function"; "invalid_open")]
+fn external_rejects_bad_descriptors(field: &str, replacement: &str) {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    let source = FAKE_EXTERNAL.replace(field, replacement);
+    assert!(host.load_source(EXTERNAL_PLUGIN, &source).is_err());
+    let agents = runtime()
+        .block_on(host.event_handle().external_agents())
+        .unwrap();
+    assert!(agents.is_empty());
 }

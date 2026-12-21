@@ -510,6 +510,7 @@ pub enum SessionRequest {
     /// session's defaults, and answers what is wrong with it. Without
     /// {prompt} or {focus} it is only stored, otherwise it opens in a tab.
     New {
+        blank: bool,
         transcript: Box<Transcript>,
         prompt: Option<String>,
         focus: bool,
@@ -517,6 +518,7 @@ pub enum SessionRequest {
     Prompt {
         id: Option<String>,
         text: String,
+        caller: PluginReach,
     },
     Focus {
         id: String,
@@ -915,6 +917,10 @@ pub struct ChatItem {
 // a handle through every `#[ctx]` sender.
 thread_local! {
     static PLUGIN_LOADING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn plugin_loading() -> bool {
+    PLUGIN_LOADING.get()
 }
 
 /// Hand an action to the UI event loop. A closed channel and a missing sender

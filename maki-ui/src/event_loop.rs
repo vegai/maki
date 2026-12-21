@@ -1861,8 +1861,9 @@ impl<'t> EventLoop<'t> {
                 transcript,
                 prompt,
                 focus,
+                ..
             } => self.create_session(*transcript, prompt, focus, reply_tx),
-            SessionRequest::Prompt { id, text } => {
+            SessionRequest::Prompt { id, text, .. } => {
                 let idx = match id {
                     None => Ok(self.focused),
                     Some(id) => parse_session_id(&id).and_then(|id| {

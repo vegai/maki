@@ -988,9 +988,7 @@ async fn compact_session(
     trigger: CompactTrigger,
     mailbox: &SessionMailbox,
 ) -> (Result<DoneReason, AgentError>, RunTotals) {
-    // A cancelled lookup falls back to the session model, which `compact`
-    // never asks once it sees the cancel.
-    let (summarizer, summary_model) = cancel
+    let (summarizer, summary_model) = match cancel
         .race(agent::resolve_compaction_model(
             provider,
             model,
@@ -998,7 +996,12 @@ async fn compact_session(
             model_policy,
         ))
         .await
-        .unwrap_or_else(|_| (Arc::clone(provider), model.clone()));
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => return (Err(err), RunTotals::default()),
+        // Let compact deliver the single cancellation event before inference.
+        Err(_) => (Arc::clone(provider), model.clone()),
+    };
     let mut turn = track.turn_as_before(model.spec());
     let ledger = turn.ledger();
     let workflow = turn.workflow();

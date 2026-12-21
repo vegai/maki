@@ -3,9 +3,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arc_swap::ArcSwap;
 use maki_config::{
-    DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, PermissionRule, PermissionTarget,
-    PermissionsConfig, ProjectConfig, ToolKey, append_permission_rule,
+    DefaultEffect, Effect, FILE_WRITE_TOOLS, PROJECT_DIR, Permission, PermissionRule,
+    PermissionTarget, PermissionsConfig, ProjectConfig, ToolKey, append_permission_rule,
 };
 use maki_storage::blocking;
 use maki_storage::id::SessionRef;
@@ -14,8 +15,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{info, warn};
 
-use crate::tools::PermissionScopes;
 use crate::tools::registry::BoxFuture;
+use crate::tools::{CODE_EXECUTION_TOOL_NAME, PermissionScopes, TASK_TOOL_NAME, ToolRegistry};
 use crate::{AgentEvent, CancelToken, EventSender};
 
 pub const DEFAULT_DENY_GUIDANCE: &str =
@@ -43,6 +44,9 @@ const OUTPUT_PLUGIN_DIRS: [&str; 2] = [BASH_PLUGIN_DIR, WEBFETCH_PLUGIN_DIR];
 const READ_TOOL: &str = "read";
 /// Mirrors `maki_lua::pack::site_dir`, which this crate cannot import.
 const PACKAGE_SITE_DIR: &str = "site";
+const EXTERNAL_READ_TOOLS: [&str; 4] = [READ_TOOL, "grep", "glob", "index"];
+const EDIT_RESTRICTED: &str = "External agent cannot enforce workspace edit restrictions";
+const READ_RESTRICTED: &str = "External agent cannot enforce workspace read restrictions";
 
 /// Splits the ask id from the encoded answer on the answer channel. A control
 /// character cannot appear in a tool-use id, and the answer is the tail, so
@@ -156,6 +160,8 @@ const PROMPT_UNANSWERED_REASON: &str = "permission prompt cancelled, unanswered"
 const UNATTENDED_REASON: &str =
     "no one can answer a permission prompt in this session, so this call needs an allow rule";
 const PLUGIN_DENIED_REASON: &str = "denied by a plugin answering the prompt";
+const PERMISSIONS_CHANGED_REASON: &str =
+    "the call needs additional permission since the prompt opened";
 
 fn deny_rule_reason(origin: &str, rule: &PermissionRule) -> String {
     match &rule.scope {
@@ -374,8 +380,9 @@ impl PluginRuleStore {
 
 pub struct PermissionManager {
     session_rules: Mutex<Vec<PermissionRule>>,
-    config_rules: Vec<PermissionRule>,
+    config_rules: Arc<ArcSwap<Vec<PermissionRule>>>,
     builtin_rules: Vec<PermissionRule>,
+    cwd: Arc<ArcSwap<PathBuf>>,
     yolo: AtomicBool,
     /// Whether the user set yolo for this session themselves, which is what
     /// makes it worth persisting.
@@ -385,7 +392,6 @@ pub struct PermissionManager {
     seed_yolo: bool,
     default: DefaultEffect,
     tool_defaults: HashMap<ToolKey, DefaultEffect>,
-    cwd: PathBuf,
     project_config: ProjectConfig,
     plugin_rules: Arc<PluginRuleStore>,
     /// Canonical root of the per-session plugin data dirs. It usually does
@@ -402,7 +408,6 @@ impl PermissionManager {
         plugin_rules: Arc<PluginRuleStore>,
     ) -> Self {
         let config_rules = config.rules;
-        let builtin_rules = builtin_rules(&cwd);
 
         // Warn if wildcard deny is present — it blocks ALL tools including builtins.
         let has_wildcard_deny = config_rules
@@ -428,15 +433,15 @@ impl PermissionManager {
         }
 
         Self {
-            builtin_rules,
+            builtin_rules: builtin_rules(&cwd),
+            cwd: Arc::new(ArcSwap::from_pointee(cwd)),
             session_rules: Mutex::new(Vec::new()),
-            config_rules,
+            config_rules: Arc::new(ArcSwap::from_pointee(config_rules)),
             yolo: AtomicBool::new(config.yolo),
             yolo_explicit: AtomicBool::new(false),
             seed_yolo: config.yolo,
             default: config.default,
             tool_defaults: config.tool_defaults,
-            cwd,
             project_config,
             plugin_rules,
             plugin_data: maki_storage::paths::sessions_data_dir()
@@ -446,19 +451,19 @@ impl PermissionManager {
     }
 
     /// Fresh manager for a new session runtime: shares config and builtin
-    /// rules plus the current yolo state, but owns empty session rules so
-    /// restoring one session never clobbers another's grants.
+    /// rules, working directory and current yolo state, but owns empty session
+    /// rules so restoring one session never clobbers another's grants.
     pub fn fork(&self) -> Self {
         Self {
             session_rules: Mutex::new(Vec::new()),
-            config_rules: self.config_rules.clone(),
+            config_rules: Arc::clone(&self.config_rules),
             builtin_rules: self.builtin_rules.clone(),
+            cwd: Arc::clone(&self.cwd),
             yolo: AtomicBool::new(self.is_yolo()),
             yolo_explicit: AtomicBool::new(self.yolo_explicit.load(Ordering::Relaxed)),
             seed_yolo: self.seed_yolo,
             default: self.default,
             tool_defaults: self.tool_defaults.clone(),
-            cwd: self.cwd.clone(),
             project_config: self.project_config.clone(),
             plugin_rules: Arc::clone(&self.plugin_rules),
             plugin_data: self.plugin_data.clone(),
@@ -493,6 +498,16 @@ impl PermissionManager {
             .collect()
     }
 
+    /// The working directory every fork of this manager follows; the TUI
+    /// `/cd` moves it. File-write auto-allow stays on the startup dir.
+    pub fn cwd(&self) -> Arc<PathBuf> {
+        self.cwd.load_full()
+    }
+
+    pub fn set_cwd(&self, cwd: PathBuf) {
+        self.cwd.store(Arc::new(cwd));
+    }
+
     fn session_rules(&self) -> std::sync::MutexGuard<'_, Vec<PermissionRule>> {
         self.session_rules.lock().unwrap_or_else(|e| {
             warn!("permission mutex was poisoned, recovering");
@@ -514,6 +529,7 @@ impl PermissionManager {
         session_id: Option<&SessionRef>,
     ) -> PermissionCheck {
         let session = self.session_rules();
+        let config = self.config_rules.load();
         let plugin = self.plugin_rules.snapshot();
         let plugin_outputs = self.plugin_output_rules(tool, session_id);
 
@@ -533,7 +549,7 @@ impl PermissionManager {
             for (origin, r) in session
                 .iter()
                 .map(|r| (ORIGIN_SESSION, r))
-                .chain(self.config_rules.iter().map(|r| (ORIGIN_CONFIG, r)))
+                .chain(config.iter().map(|r| (ORIGIN_CONFIG, r)))
                 .chain(
                     self.builtin_rules
                         .iter()
@@ -633,6 +649,74 @@ impl PermissionManager {
         }
     }
 
+    pub fn check_external_workspace(&self, edit: bool) -> Result<(), &'static str> {
+        self.check_external_tools(edit, ToolRegistry::global())
+    }
+
+    pub fn check_external_tools(
+        &self,
+        edit: bool,
+        registry: &ToolRegistry,
+    ) -> Result<(), &'static str> {
+        if self.restricts_external(registry, &EXTERNAL_READ_TOOLS, Some(Permission::FsRead)) {
+            return Err(READ_RESTRICTED);
+        }
+        if edit && self.restricts_external(registry, FILE_WRITE_TOOLS, Some(Permission::FsWrite)) {
+            return Err(EDIT_RESTRICTED);
+        }
+        Ok(())
+    }
+
+    /// Even a fixed test command can execute project code. A narrower deny
+    /// cannot be enforced on its descendants, so keep the session file-only.
+    pub fn allows_external_checks(&self, registry: &ToolRegistry) -> bool {
+        !self.restricts_external(registry, &[BASH_TOOL], Some(Permission::Run))
+    }
+
+    pub fn allows_external_code_execution(&self, registry: &ToolRegistry) -> bool {
+        !self.restricts_external(registry, &[CODE_EXECUTION_TOOL_NAME], None)
+    }
+
+    pub fn allows_external_research(&self, registry: &ToolRegistry) -> bool {
+        !self.restricts_external(registry, &[TASK_TOOL_NAME], None)
+    }
+
+    fn restricts_external(
+        &self,
+        registry: &ToolRegistry,
+        tools: &[&str],
+        capability: Option<Permission>,
+    ) -> bool {
+        let session = self.session_rules();
+        let plugin = self.plugin_rules.snapshot();
+        let reaches = |tool: &ToolKey| match tool {
+            ToolKey::Wildcard => true,
+            ToolKey::Native(name) => {
+                tools.contains(&name.as_ref())
+                    || capability.is_some_and(|permission| {
+                        registry
+                            .get(name)
+                            .and_then(|entry| entry.tool.reach()?.permission())
+                            == Some(permission)
+                    })
+            }
+            _ => false,
+        };
+        session
+            .iter()
+            .chain(self.config_rules.load().iter())
+            .chain(plugin.iter())
+            .any(|rule| rule.effect == Effect::Deny && reaches(&rule.tool))
+            || self
+                .tool_defaults
+                .iter()
+                .any(|(tool, effect)| *effect == DefaultEffect::Deny && reaches(tool))
+            || (self.default == DefaultEffect::Deny
+                && tools
+                    .iter()
+                    .any(|tool| !self.tool_defaults.contains_key(&ToolKey::native(tool))))
+    }
+
     pub fn check(&self, tool: &ToolKey, scope: &str, plan_path: Option<&Path>) -> PermissionCheck {
         self.check_inner(tool, &[scope], false, plan_path, None)
     }
@@ -691,7 +775,7 @@ impl PermissionManager {
     /// permission prompt (which uses the same canonicalization via
     /// [`scope_matches`]). Only unresolvable boundaries are hard-blocked.
     pub fn boundary_block_reason(&self, path: &Path) -> Option<String> {
-        match physical_boundary_check(&self.cwd, path) {
+        match physical_boundary_check(&self.cwd.load(), path) {
             Some(_) => None,
             None => Some(format!(
                 "{BOUNDARY_UNVERIFIABLE_PREFIX} {} \
@@ -726,6 +810,10 @@ impl PermissionManager {
 
     pub fn project_config(&self) -> &ProjectConfig {
         &self.project_config
+    }
+
+    pub fn project_still_trusted(&self, cwd: &Path) -> bool {
+        *self.cwd() == cwd && self.project_config.still_trusted(cwd)
     }
 
     pub fn project_is_trusted(&self) -> bool {
@@ -773,17 +861,8 @@ impl PermissionManager {
             | PermissionAnswer::Deny
             | PermissionAnswer::DenyWithGuidance(_)
             | PermissionAnswer::Unattended => None,
-            PermissionAnswer::AllowSession => {
-                for s in &resolved {
-                    self.add_session_rule(PermissionRule {
-                        tool: tool.clone(),
-                        scope: Some(s.clone()),
-                        effect: Effect::Allow,
-                    });
-                }
-                None
-            }
-            PermissionAnswer::AllowAlwaysProject
+            PermissionAnswer::AllowSession
+            | PermissionAnswer::AllowAlwaysProject
             | PermissionAnswer::AllowAlwaysGlobal
             | PermissionAnswer::DenyAlwaysProject
             | PermissionAnswer::DenyAlwaysGlobal => {
@@ -792,12 +871,16 @@ impl PermissionManager {
                 } else {
                     Effect::Deny
                 };
-                for s in &resolved {
-                    self.add_session_rule(PermissionRule {
-                        tool: tool.clone(),
-                        scope: Some(s.clone()),
-                        effect,
-                    });
+                let rules = resolved.iter().map(|scope| PermissionRule {
+                    tool: tool.clone(),
+                    scope: Some(scope.clone()),
+                    effect,
+                });
+                for rule in rules.clone() {
+                    self.add_session_rule(rule);
+                }
+                if matches!(answer, PermissionAnswer::AllowSession) {
+                    return None;
                 }
                 let Some(target) = self.persist_target(answer) else {
                     info!(
@@ -806,6 +889,15 @@ impl PermissionManager {
                     );
                     return None;
                 };
+                // A persistent deny must also stop work in other tabs immediately.
+                // New grants stay local until the next config load.
+                if effect == Effect::Deny {
+                    self.config_rules.rcu(|current| {
+                        let mut next = Vec::clone(current);
+                        next.extend(rules.clone());
+                        next
+                    });
+                }
                 Some(PendingRules {
                     tool: tool.clone(),
                     scopes: resolved,
@@ -858,10 +950,6 @@ impl PermissionManager {
         ask: Option<&str>,
         layers: Option<&dyn PromptLayers>,
     ) -> Result<Option<Arc<str>>, PermissionError> {
-        let check = |tool: &ToolKey, scopes: &[&str], force_prompt: bool| match ask {
-            Some(_) => self.check_escalated(tool, scopes, plan_path),
-            None => self.check_inner(tool, scopes, force_prompt, plan_path, session),
-        };
         let scope_refs: Vec<&str> = scopes.scopes.iter().map(|s| s.as_str()).collect();
         let tool_string = tool.to_string();
         let scope_display = || scopes.scopes.join("; ");
@@ -887,16 +975,39 @@ impl PermissionManager {
             }
         };
 
-        let (pt, ps, force_prompt) = match check(tool, &scope_refs, scopes.force_prompt) {
-            PermissionCheck::Allowed => return allowed(by_rule()),
-            PermissionCheck::Denied(reason) => {
-                return Err(deny(DECISION_SOURCE_RULE, reason, None, None));
+        // A deny from another tab can revoke even a scope that was already
+        // covered when this call asked. Recheck the whole call after waiting.
+        let pending = || {
+            let check = match ask {
+                Some(_) => self.check_escalated(tool, &scope_refs, plan_path),
+                None => {
+                    self.check_inner(tool, &scope_refs, scopes.force_prompt, plan_path, session)
+                }
+            };
+            match check {
+                PermissionCheck::Allowed => Ok(None),
+                PermissionCheck::Denied(reason) => {
+                    Err(deny(DECISION_SOURCE_RULE, reason, None, None))
+                }
+                PermissionCheck::NeedsPrompt { scopes, .. } => Ok(Some(scopes)),
             }
-            PermissionCheck::NeedsPrompt {
-                tool,
-                scopes,
-                force_prompt,
-            } => (tool, scopes, force_prompt),
+        };
+        let Some(uncovered) = pending()? else {
+            return allowed(by_rule());
+        };
+        let validate_approval = |reviewed: &[String]| {
+            if let Some(required) = pending()?
+                && required != reviewed
+                && required.iter().any(|scope| !reviewed.contains(scope))
+            {
+                return Err(deny(
+                    DECISION_SOURCE_RULE,
+                    PERMISSIONS_CHANGED_REASON.to_owned(),
+                    None,
+                    None,
+                ));
+            }
+            Ok(())
         };
 
         // Asked before the prompt lock, so a slow layer never holds up a prompt
@@ -908,10 +1019,14 @@ impl PermissionManager {
         // calls that get this far. Nothing is recorded, see `LayerVerdict`.
         if ask.is_none()
             && let Some(layers) = layers
-            && let Ok(Some(LayerAnswer { plugin, verdict })) = cancel.race(layers.answer(&ps)).await
+            && let Ok(Some(LayerAnswer { plugin, verdict })) =
+                cancel.race(layers.answer(&uncovered)).await
         {
             return match verdict {
-                LayerVerdict::Allow => allowed(DECISION_SOURCE_PLUGIN).map(|_| Some(plugin)),
+                LayerVerdict::Allow => {
+                    validate_approval(&uncovered)?;
+                    allowed(DECISION_SOURCE_PLUGIN).map(|_| Some(plugin))
+                }
                 LayerVerdict::Deny { guidance } => Err(deny(
                     DECISION_SOURCE_PLUGIN,
                     PLUGIN_DENIED_REASON.to_owned(),
@@ -937,19 +1052,14 @@ impl PermissionManager {
         let Ok(mut guard) = cancel.race(rx.lock()).await else {
             return Err(abort(PROMPT_UNANSWERED_REASON));
         };
-        let refs: Vec<&str> = ps.iter().map(|s| s.as_str()).collect();
-        let (t2, s2) = match check(&pt, &refs, force_prompt) {
-            PermissionCheck::Allowed => return allowed(by_rule()),
-            PermissionCheck::Denied(reason) => {
-                return Err(deny(DECISION_SOURCE_RULE, reason, None, None));
-            }
-            PermissionCheck::NeedsPrompt { tool, scopes, .. } => (tool, scopes),
+        let Some(prompted) = pending()? else {
+            return allowed(by_rule());
         };
 
         let _ = event_tx.send(AgentEvent::PermissionRequest {
             id: request_id.to_owned(),
-            tool: t2.clone(),
-            scopes: s2.clone(),
+            tool: tool.clone(),
+            scopes: prompted.clone(),
             reason: ask.map(str::to_owned),
         });
         // Only the answer naming this ask may be applied. Anything else is a
@@ -984,12 +1094,18 @@ impl PermissionManager {
         if answer == PermissionAnswer::Unattended {
             return Err(abort(UNATTENDED_REASON));
         }
+        if answer.is_allow() {
+            validate_approval(&prompted)?;
+        }
         // The session rules go in before the next ask can take the channel,
         // so its re-check already sees them.
-        let saved = self.apply_decision(&t2, &s2, &answer);
+        let saved = self.apply_decision(tool, &prompted, &answer);
         drop(guard);
         if let Some(saved) = saved {
             saved.write().await;
+            if answer.is_allow() {
+                validate_approval(&prompted)?;
+            }
         }
         let source = answer.decision_source();
         if answer.is_allow() {
@@ -1248,6 +1364,7 @@ fn write_rule_dir(scope: &str) -> PathBuf {
 mod tests {
     use super::*;
     use crate::Envelope;
+    use futures::poll;
     use maki_config::project::{self, TrustMode};
     use test_case::test_case;
     use tokio::sync::mpsc::unbounded_channel;
@@ -1338,6 +1455,154 @@ mod tests {
 
     fn default_mgr() -> PermissionManager {
         mgr_with(PermissionsConfig::default(), PathBuf::from("/tmp"))
+    }
+
+    #[test_case("read", true, true, false)]
+    #[test_case("grep", true, true, false)]
+    #[test_case("*", true, true, true)]
+    #[test_case("bash", false, false, true)]
+    #[test_case(CODE_EXECUTION_TOOL_NAME, false, false, false)]
+    #[test_case(TASK_TOOL_NAME, false, false, false)]
+    #[test_case("edit", false, true, false)]
+    #[test_case("write", false, true, false)]
+    fn external_workspace_respects_scoped_denials(tool: &str, read: bool, edit: bool, run: bool) {
+        let rule = PermissionRule {
+            tool: ToolKey::parse(tool).unwrap(),
+            ..deny_rule("private/**")
+        };
+        let manager = mgr_with(make_config(vec![rule]), PathBuf::from("/tmp"));
+        assert_eq!(manager.check_external_workspace(false).is_err(), read);
+        assert_eq!(manager.check_external_workspace(true).is_err(), edit);
+        assert_eq!(!manager.allows_external_checks(ToolRegistry::global()), run);
+        assert_eq!(
+            !manager.allows_external_code_execution(ToolRegistry::global()),
+            matches!(tool, "*" | CODE_EXECUTION_TOOL_NAME)
+        );
+        assert_eq!(
+            !manager.allows_external_research(ToolRegistry::global()),
+            matches!(tool, "*" | TASK_TOOL_NAME)
+        );
+    }
+
+    #[test_case(PermissionAnswer::DenyAlwaysGlobal, DENIED; "global_deny")]
+    #[test_case(PermissionAnswer::DenyAlwaysProject, DENIED; "project_deny")]
+    #[test_case(PermissionAnswer::Deny, PROMPTS; "deny_once")]
+    #[test_case(PermissionAnswer::AllowSession, PROMPTS; "session_grant")]
+    #[test_case(PermissionAnswer::AllowAlwaysGlobal, PROMPTS; "global_grant")]
+    fn only_persistent_denials_immediately_restrict_other_tabs(
+        answer: PermissionAnswer,
+        expected: &str,
+    ) {
+        let project = default_mgr();
+        let sibling = project.fork();
+        let native = project.fork();
+        let tool = ToolKey::native(BASH_TOOL);
+        let scope = "cargo test";
+        native.apply_decision(&tool, &[scope.into()], &answer);
+        for manager in [&project, &sibling, &project.fork()] {
+            assert_eq!(outcome(manager.check(&tool, scope, None)), expected);
+            assert_eq!(
+                manager.allows_external_checks(ToolRegistry::global()),
+                expected != DENIED
+            );
+            assert!(manager.session_rules_snapshot().is_empty());
+        }
+    }
+
+    #[test_case(true, false; "another_tab_denies_while_waiting_for_the_prompt_lock")]
+    #[test_case(false, false; "another_tab_denies_while_waiting_for_the_user")]
+    #[test_case(false, true; "a_grant_disappears_while_waiting_for_the_user")]
+    #[tokio::test]
+    async fn a_pending_approval_cannot_cover_a_revoked_scope(queued: bool, remove_grant: bool) {
+        let mgr = default_mgr();
+        let [(_, cargo, granted), (_, git, _)] = BACK_TO_BACK_ASKS;
+        mgr.add_session_rule(allow_rule(granted));
+        let tool = ToolKey::native(BASH_TOOL);
+        let scopes = PermissionScopes {
+            scopes: vec![cargo.into(), git.into()],
+            force_prompt: false,
+        };
+        let (event_tx, mut events) = unbounded_channel();
+        let (answer_tx, answer_rx) = unbounded_channel();
+        let answers = AsyncMutex::new(answer_rx);
+        let lock = queued.then(|| answers.try_lock().unwrap());
+        let pending = async {
+            mgr.enforce(
+                &tool,
+                &scopes,
+                None,
+                &EventSender::new(event_tx, 0),
+                Some(&answers),
+                TAGGED_REQUEST_ID,
+                &CancelToken::none(),
+                None,
+                None,
+                None,
+            )
+            .await
+        };
+        tokio::pin!(pending);
+        assert!(poll!(&mut pending).is_pending());
+        if !queued {
+            let AgentEvent::PermissionRequest { scopes, .. } = events.try_recv().unwrap().event
+            else {
+                panic!("expected a permission request");
+            };
+            assert_eq!(scopes, [git]);
+        }
+        let expected = if remove_grant {
+            assert!(mgr.remove_session_rule(&allow_rule(granted)));
+            PERMISSIONS_CHANGED_REASON.to_owned()
+        } else {
+            mgr.fork()
+                .apply_decision(&tool, &[cargo.into()], &PermissionAnswer::DenyAlwaysGlobal);
+            deny_rule_reason(ORIGIN_CONFIG, &deny_rule(cargo))
+        };
+        drop(lock);
+        answer_tx
+            .send(TaggedAnswer::new(TAGGED_REQUEST_ID, PermissionAnswer::AllowSession).encode())
+            .unwrap();
+        assert_eq!(pending.await.unwrap_err().reason, expected);
+        assert!(events.try_recv().is_err());
+        assert_eq!(outcome(mgr.check(&tool, git, None)), PROMPTS);
+    }
+
+    #[test_case(false ; "another_project")]
+    #[test_case(true ; "filesystem_root")]
+    fn changing_cwd_keeps_the_original_write_grants(root: bool) {
+        let original = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let manager = mgr_with(PermissionsConfig::default(), original.path().to_owned());
+        let target = if root {
+            original.path().ancestors().last().unwrap()
+        } else {
+            outside.path()
+        };
+        let fork = manager.fork();
+        let independent = mgr_with(PermissionsConfig::default(), original.path().to_owned());
+        let allowed = original.path().join("file");
+        let prompted = outside.path().join("file");
+        let check_grants = || {
+            for manager in [&manager, &fork] {
+                for tool in FILE_WRITE_TOOLS {
+                    let tool = ToolKey::native(tool);
+                    assert_eq!(
+                        outcome(manager.check(&tool, allowed.to_str().unwrap(), None)),
+                        ALLOWED
+                    );
+                    assert_eq!(
+                        outcome(manager.check(&tool, prompted.to_str().unwrap(), None)),
+                        PROMPTS
+                    );
+                }
+            }
+        };
+        check_grants();
+        manager.set_cwd(target.to_owned());
+        check_grants();
+        assert_eq!(*manager.cwd(), target);
+        assert_eq!(*fork.cwd(), target);
+        assert_eq!(*independent.cwd(), original.path());
     }
 
     #[tokio::test]
@@ -2988,7 +3253,7 @@ mod tests {
     /// prompt gets denied.
     async fn enforce_behind(
         mgr: &PermissionManager,
-        layer: Layer,
+        layer: impl PromptLayers,
         ask: Option<&str>,
     ) -> Result<Option<Arc<str>>, PermissionError> {
         let (guard, _events) = crate::event_stream();
@@ -3005,6 +3270,30 @@ mod tests {
             Some(&layer),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_layer_cannot_approve_a_call_denied_while_it_decides() {
+        struct ApproveAfterDeny(PermissionManager);
+        impl PromptLayers for ApproveAfterDeny {
+            fn answer<'a>(&'a self, scopes: &'a [String]) -> BoxFuture<'a, Option<LayerAnswer>> {
+                Box::pin(async move {
+                    self.0.apply_decision(
+                        &ToolKey::native(BASH_TOOL),
+                        scopes,
+                        &PermissionAnswer::DenyAlwaysGlobal,
+                    );
+                    Layer(Some(LayerVerdict::Allow)).answer(scopes).await
+                })
+            }
+        }
+
+        let mgr = default_mgr();
+        let result = enforce_behind(&mgr, ApproveAfterDeny(mgr.fork()), None).await;
+        assert_eq!(
+            result.unwrap_err().reason,
+            deny_rule_reason(ORIGIN_CONFIG, &deny_rule(LAYER_SCOPE))
+        );
     }
 
     /// The next call on the same scope still prompts, so an allow saved no
