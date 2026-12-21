@@ -3984,6 +3984,7 @@ dependencies = [
  "crossterm",
  "fastrand",
  "futures",
+ "globset",
  "htmd",
  "image",
  "include_dir",
@@ -4039,6 +4040,7 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "unicode-general-category",
  "unicode-segmentation",
  "unicode-width",
  "url",
@@ -4119,11 +4121,13 @@ dependencies = [
  "inventory",
  "jiff 1.1.0",
  "keyring",
+ "libc",
  "maki-config",
  "maki-storage",
  "percent-encoding",
  "rcgen",
  "reqwest",
+ "rustix 1.1.6",
  "rustls",
  "rustls-native-certs",
  "rustls-platform-verifier",
@@ -4142,6 +4146,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "wait-timeout",
  "webbrowser",
 ]
 
@@ -8317,6 +8322,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d9b2acfb050df409c972a37d3b8e08cdea3bddb0c09db9d53137e504cfabed0"
 dependencies = [
  "utf8parse",
+]
+
+[[package]]
+name = "wait-timeout"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

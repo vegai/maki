@@ -1,32 +1,39 @@
 use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Result as IoResult;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use maki_config::ShellPreference;
-use maki_providers::{shell_command, strip_provider_keys};
+use maki_providers::process::{GroupSignals, PATH, STDERR_TAIL_LINES, cap_stderr_line};
+use maki_providers::{process, shell_command, strip_provider_keys};
 use maki_storage::id::MakiId;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult};
 use shell_words::join as shell_join;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command as AsyncCommand;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command as AsyncCommand};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, TryAcquireError, watch,
 };
-use tokio::task::JoinHandle;
+#[cfg(unix)]
+use tokio::task::spawn_blocking;
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::sleep;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::agent_autocmd::HostEvent;
 use crate::api::fs::{Line, LineCutter, MAX_READ_BYTES, expand_tilde};
 use crate::loader::EventHandle;
 use crate::plugin_permissions::Ceiling;
-use crate::runtime::{Narrowed, with_jobs};
+use crate::runtime::{Narrowed, off_thread, with_jobs};
 
 const DEFAULT_TAIL: usize = 20;
 pub(crate) const MAX_TAIL_LINES: usize = 1024;
@@ -34,6 +41,11 @@ const SHARED_SCOPE_ERR: &str = "jobstart: shared requires a session scope";
 /// The wait thread reports unreapable children as -1; a killed job reuses it.
 const JOB_KILLED_EXIT_CODE: i32 = -1;
 const MAX_COMPLETED_SESSION_JOBS: usize = 256;
+#[cfg(not(target_os = "linux"))]
+const GUARD_UNSUPPORTED: &str = "jobstart: guard requires Linux";
+const CWD_NOT_DIRECTORY: &str = "cwd is not a directory";
+const PROGRAM_NOT_UTF8: &str = "jobstart: program path is not valid UTF-8";
+const PROGRAM_NOT_FOUND: &str = "jobstart: program not found on PATH";
 
 const READER_BUF_SIZE: usize = 8 * 1024;
 /// Unread output a job may queue while Lua is busy. Past this its readers
@@ -47,7 +59,15 @@ const JOB_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 const JOB_QUEUE_RESUME: u32 = JOB_QUEUE_BYTES as u32 / 2;
 const STDOUT_STREAM: &str = "stdout";
 const STDERR_STREAM: &str = "stderr";
+const EXIT_EVENT: &str = "exit";
+pub(crate) const STDIN_STREAM: &str = "stdin";
 const NO_PID_ERR: &str = "the spawned job has no pid";
+pub(crate) const JOB_NOT_FOUND_ERR: &str = "job: not found";
+const NO_STDIN_ERR: &str = "job: stdin is not an open pipe";
+const STDIN_CLOSED_ERR: &str = "job: stdin is closed";
+/// Input a job may have queued and unread. A send past this waits for the
+/// child to read, the way [`JOB_QUEUE_BYTES`] holds back output.
+pub(crate) const STDIN_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// `agent.shell`, set once from config at startup. Jobs get built far away
 /// from any config, on whatever Lua thread runs the plugin, so they read it here.
@@ -106,7 +126,8 @@ fn job_exit_event<'a>(
 pub(crate) enum JobEvent {
     Stdout(Line),
     Stderr(Line),
-    Exit(i32),
+    /// The exit code, and whether the job's own `timeout` stopped it.
+    Exit(i32, bool),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -135,15 +156,29 @@ impl From<&str> for JobCommand {
 }
 
 impl JobCommand {
-    fn build(&self) -> Command {
-        match self {
+    /// With a {lookup} dir and `PATH`, the program is resolved there instead
+    /// of through a child environment that has no `PATH` to search.
+    fn build(&self, lookup: Option<(&Path, Option<&OsStr>)>) -> Result<Command, String> {
+        let command = match self {
             Self::Shell(cmd) => shell_command(cmd, &SHELL.load()),
             Self::Argv(argv) => {
                 let mut command = Command::new(&argv[0]);
                 command.args(&argv[1..]);
                 command
             }
-        }
+        };
+        let Some((dir, path)) = lookup else {
+            return Ok(command);
+        };
+        let program = command
+            .get_program()
+            .to_str()
+            .ok_or_else(|| format!("{PROGRAM_NOT_UTF8}: {:?}", command.get_program()))?;
+        let path = process::find_program_with_path(program, dir, path)
+            .ok_or_else(|| format!("{PROGRAM_NOT_FOUND}: {program}"))?;
+        let mut resolved = Command::new(path);
+        resolved.args(command.get_args());
+        Ok(resolved)
     }
 
     /// Only for `jobinfo` / `joblist` rows: an argv job spawns from the vec,
@@ -186,11 +221,21 @@ pub(crate) struct JobSpec {
     pub name: Option<String>,
     pub cwd: Option<String>,
     pub env: Option<HashMap<String, String>>,
+    /// `env` becomes the whole environment, with nothing inherited from maki,
+    /// so a variable the child must not see cannot leak in.
+    pub clear_env: bool,
+    /// Kill remaining group members once the leader exits, so descendants
+    /// cannot outlive the job, and when maki dies. Linux only.
+    pub guard: bool,
+    /// Stops the process group once it runs out, whatever Lua is doing.
+    pub timeout: Option<Duration>,
     pub stdout: Redirect,
     pub stderr: Redirect,
     pub on_stdout: Option<RegistryKey>,
     pub on_stderr: Option<RegistryKey>,
     pub on_exit: Option<RegistryKey>,
+    /// Give the job a stdin pipe for `chansend` instead of `/dev/null`.
+    pub pipe_stdin: bool,
     /// Other plugins may list and stop this job, so it can appear in a job
     /// picker it does not own. Session scope only.
     pub shared: bool,
@@ -210,15 +255,83 @@ impl JobSpec {
             name: None,
             cwd: None,
             env: None,
+            clear_env: false,
+            guard: false,
+            timeout: None,
             stdout: Redirect::Capture,
             stderr: Redirect::Capture,
             on_stdout: None,
             on_stderr: None,
             on_exit: None,
+            pipe_stdin: false,
             shared: false,
             ceiling: None,
             max_line_bytes: MAX_READ_BYTES,
         }
+    }
+
+    /// The cwd is checked before the program lookup and before a redirect
+    /// creates its file, so a bad cwd reports itself and leaves nothing behind.
+    fn command(&self) -> Result<Command, String> {
+        #[cfg(not(target_os = "linux"))]
+        if self.guard {
+            return Err(GUARD_UNSUPPORTED.into());
+        }
+        let cwd = self.cwd.as_deref().map(expand_tilde);
+        if let Some(dir) = &cwd
+            && !dir.is_dir()
+        {
+            return Err(format!("{CWD_NOT_DIRECTORY}: {}", dir.display()));
+        }
+        let child_has_path = !self.clear_env
+            || self
+                .env
+                .iter()
+                .flat_map(HashMap::keys)
+                .any(|name| name == PATH || (cfg!(windows) && name.eq_ignore_ascii_case(PATH)));
+        let resolve = |dir: &Path| self.cmd.build(Some((dir, env::var_os(PATH).as_deref())));
+        let mut command = match (child_has_path, cwd.as_deref()) {
+            (true, _) => self.cmd.build(None),
+            (false, Some(dir)) => resolve(dir),
+            (false, None) => resolve(&env::current_dir().map_err(|error| error.to_string())?),
+        }?;
+        // `clear_env` already keeps every key out.
+        if !self.clear_env {
+            strip_provider_keys(&mut command);
+        }
+        command
+            .stdout(self.stdout.stdio()?)
+            .stderr(self.stderr.stdio()?)
+            .stdin(if self.pipe_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setsid is async-signal-safe, so it is sound to call in pre_exec.
+            unsafe {
+                command.pre_exec(|| {
+                    rustix::process::setsid()?;
+                    Ok(())
+                });
+            }
+        }
+
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
+        if self.clear_env {
+            command.env_clear();
+        }
+        if let Some(ref env_map) = self.env {
+            for (k, v) in env_map {
+                command.env(k, v);
+            }
+        }
+        Ok(command)
     }
 }
 
@@ -233,6 +346,9 @@ struct JobMeta {
     on_stdout: Option<RegistryKey>,
     on_stderr: Option<RegistryKey>,
     on_exit: Option<RegistryKey>,
+    /// The way into the child's stdin. Teardown stops it at once, dropping
+    /// what is still queued.
+    stdin: Option<StdinWriter>,
     /// Session jobs only: lets [`JobStore::list`] answer plugins other than
     /// the owner.
     shared: bool,
@@ -244,20 +360,25 @@ struct JobMeta {
     stdout_tail: VecDeque<String>,
     stderr_tail: VecDeque<String>,
     tail_cap: usize,
+    /// The last [`STDERR_TAIL_LINES`] stderr lines, each capped, for the exit
+    /// callback. Kept apart from `stderr_tail`, so a small `tail` still feeds
+    /// it and one long line cannot make it hold much.
+    exit_tail: VecDeque<String>,
     /// Whether the tails ever lost a line, which is what `truncated` answers.
     /// True from the start for a stream sent to a file or dropped, since
     /// nothing ever reaches the tail there and an empty tail is no evidence
     /// the job stayed quiet.
     dropped_output: bool,
-    /// Set by the job's task the moment the child is reaped, which is well
-    /// before `exit_code`. Read by [`kill_job`].
-    reaped: Arc<AtomicBool>,
+    /// Coordinates reaping, signals and timeouts across the job's task and
+    /// the deadline.
+    reap_state: Arc<ReapState>,
+    deadline: Option<AbortOnDropHandle<()>>,
     exit_code: Option<i32>,
     /// Recorded at exit so elapsed time stops counting once the process is gone.
     elapsed_secs: Option<u64>,
-    /// Exit code owed to an `on_exit` attached after the process already died,
+    /// Exit event owed to an `on_exit` attached after the process already died,
     /// served once by [`JobStore::next_matching`] as a synthetic event.
-    replay_exit: Option<i32>,
+    replay_exit: Option<(i32, bool)>,
 }
 
 impl JobMeta {
@@ -291,7 +412,19 @@ impl JobMeta {
         }
     }
 
+    fn stop_stdin(&mut self) {
+        if let Some(stdin) = self.stdin.take() {
+            stdin.stop();
+        }
+    }
+
     fn record_line(&mut self, stdout: bool, line: &str) {
+        if !stdout {
+            if self.exit_tail.len() >= STDERR_TAIL_LINES {
+                self.exit_tail.pop_front();
+            }
+            self.exit_tail.push_back(cap_stderr_line(line));
+        }
         let cap = self.tail_cap;
         if cap == 0 {
             self.dropped_output = true;
@@ -405,12 +538,12 @@ impl JobStore {
         if spec.shared && !matches!(spec.owner, JobOwner::Session { .. }) {
             return Err(SHARED_SCOPE_ERR.to_string());
         }
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut command = spec.command()?;
         let JobSpec {
             owner,
             cmd,
             name,
-            cwd,
-            env,
             stdout,
             stderr,
             on_stdout,
@@ -419,41 +552,22 @@ impl JobStore {
             shared,
             ceiling,
             max_line_bytes,
+            timeout,
+            #[cfg(target_os = "linux")]
+            guard,
+            ..
         } = spec;
-        let mut command = cmd.build();
-        strip_provider_keys(&mut command)
-            .stdout(stdout.stdio()?)
-            .stderr(stderr.stdio()?)
-            .stdin(Stdio::null());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // SAFETY: setsid is async-signal-safe, so it is sound to call in pre_exec.
-            unsafe {
-                command.pre_exec(|| {
-                    rustix::process::setsid()?;
-                    Ok(())
-                });
-            }
-        }
-
-        if let Some(dir) = cwd.as_deref().map(expand_tilde) {
-            if !dir.is_dir() {
-                return Err(format!("cwd is not a directory: {}", dir.display()));
-            }
-            command.current_dir(dir);
-        }
-        if let Some(ref env_map) = env {
-            for (k, v) in env_map {
-                command.env(k, v);
-            }
-        }
+        #[cfg(target_os = "linux")]
+        let lifetime = guard
+            .then(|| process::guard::bind(&mut command))
+            .transpose()
+            .map_err(|e| e.to_string())?;
 
         let mut child = AsyncCommand::from(command)
             .spawn()
             .map_err(|e| e.to_string())?;
         let pid = child.id().ok_or(NO_PID_ERR)?;
+        let stdin = child.stdin.take().map(spawn_stdin_writer);
         let id = self.next_id;
         self.next_id += 1;
 
@@ -468,9 +582,19 @@ impl JobStore {
                 .take()
                 .map(|err| sender.spawn_reader(err, max_line_bytes, JobEvent::Stderr)),
         ];
-        let reaped = Arc::new(AtomicBool::new(false));
-        let wait_reaped = Arc::clone(&reaped);
+        let reap_state = Arc::new(ReapState {
+            group: Mutex::new(GroupSignals::new(pid)),
+            ..Default::default()
+        });
+        let stopped = Arc::clone(&reap_state);
         tokio::spawn(async move {
+            // The guard's `lifetime` socket must outlive the child, since
+            // dropping it stops the job's group: it stays here until the
+            // job is reaped.
+            #[cfg(target_os = "linux")]
+            if lifetime.is_some() {
+                let _ = spawn_blocking(move || kill_group_once_leader_exits(pid)).await;
+            }
             // Reaping frees the pid, and that pid is the process group
             // `kill_job` signals. The readers only return once every
             // descendant dropped the pipes, so awaiting them first keeps a
@@ -480,9 +604,17 @@ impl JobStore {
                     tracing::warn!(job_id = id, pid, %error, "job output reader failed");
                 }
             }
-            let code = child.wait().await.map_or(-1, |s| s.code().unwrap_or(-1));
-            wait_reaped.store(true, Ordering::Relaxed);
-            sender.send(JobEvent::Exit(code)).await;
+            let code = reap(child, &stopped).await;
+            let timed_out = stopped.timed_out.load(Ordering::Acquire);
+            sender.send(JobEvent::Exit(code, timed_out)).await;
+        });
+
+        let deadline = timeout.map(|timeout| {
+            let state = Arc::clone(&reap_state);
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                sleep(timeout).await;
+                off_thread(move || kill_unreaped(&state, true));
+            }))
         });
 
         self.jobs.insert(
@@ -497,17 +629,20 @@ impl JobStore {
                 on_stdout,
                 on_stderr,
                 on_exit,
+                stdin,
                 ceiling,
                 events,
                 _queue: queue,
                 stdout_tail: VecDeque::new(),
                 stderr_tail: VecDeque::new(),
                 tail_cap: DEFAULT_TAIL,
+                exit_tail: VecDeque::new(),
                 dropped_output: !matches!(
                     (&stdout, &stderr),
                     (Redirect::Capture, Redirect::Capture)
                 ),
-                reaped,
+                reap_state,
+                deadline,
                 exit_code: None,
                 elapsed_secs: None,
                 replay_exit: None,
@@ -528,6 +663,33 @@ impl JobStore {
         }
     }
 
+    pub fn stdin_writer(
+        &self,
+        job_id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+    ) -> Result<StdinWriter, &'static str> {
+        let job = self.jobs.get(&job_id).ok_or(JOB_NOT_FOUND_ERR)?;
+        if !job.can_access(task_id, plugin) {
+            return Err(JOB_NOT_FOUND_ERR);
+        }
+        job.stdin
+            .as_ref()
+            .filter(|stdin| stdin.is_open())
+            .cloned()
+            .ok_or(NO_STDIN_ERR)
+    }
+
+    pub fn close_stdin(
+        &self,
+        job_id: u32,
+        task_id: Option<u64>,
+        plugin: &str,
+    ) -> Result<(), &'static str> {
+        self.stdin_writer(job_id, task_id, plugin)
+            .map(|stdin| stdin.close())
+    }
+
     pub fn is_empty(&self, owner: &JobOwner) -> bool {
         !self.jobs.values().any(|job| job.owner == *owner)
     }
@@ -537,7 +699,7 @@ impl JobStore {
         match event {
             JobEvent::Stdout(_) => meta.on_stdout.as_ref(),
             JobEvent::Stderr(_) => meta.on_stderr.as_ref(),
-            JobEvent::Exit(_) => meta.on_exit.as_ref(),
+            JobEvent::Exit(..) => meta.on_exit.as_ref(),
         }
     }
 
@@ -587,8 +749,8 @@ impl JobStore {
     /// Pop one queued event of {job_id}, a replayed exit first.
     pub fn next_event_of(&mut self, job_id: u32) -> Option<JobEvent> {
         let job = self.jobs.get_mut(&job_id)?;
-        if let Some(code) = job.replay_exit.take() {
-            return Some(JobEvent::Exit(code));
+        if let Some((code, timed_out)) = job.replay_exit.take() {
+            return Some(JobEvent::Exit(code, timed_out));
         }
         job.events.try_recv()
     }
@@ -621,8 +783,17 @@ impl JobStore {
             JobEvent::Stderr(line) => job.record_line(false, &line.text),
             // Termination is [`Self::complete`]'s business: it owns
             // `exit_code` and runs once per job.
-            JobEvent::Exit(_) => {}
+            JobEvent::Exit(..) => {}
         }
+    }
+
+    /// The exit callback's stderr tail. Read it before [`Self::complete`] can
+    /// release the job.
+    pub fn exit_stderr(&self, job_id: u32) -> Vec<String> {
+        self.jobs
+            .get(&job_id)
+            .map(|job| job.exit_tail.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Session-owned jobs stay inspectable after exit. Task/plugin jobs are
@@ -644,7 +815,9 @@ impl JobStore {
         self.emit_lifecycle(notice);
         let job = self.jobs.get_mut(&job_id).expect("the job is still here");
         job.exit_code = Some(code);
+        job.deadline = None;
         job.elapsed_secs = Some(job.started.elapsed().as_secs());
+        job.stop_stdin();
         let session_plugin = job.session_plugin().cloned();
         drop_callbacks(lua, job);
         match session_plugin {
@@ -723,7 +896,9 @@ impl JobStore {
             return false;
         }
         if matches!(updates.on_exit, CallbackUpdate::Set(_)) {
-            job.replay_exit = job.exit_code;
+            job.replay_exit = job
+                .exit_code
+                .map(|code| (code, job.reap_state.timed_out.load(Ordering::Acquire)));
             self.changed.send_replace(());
         }
         updates.on_stdout.apply(lua, &mut job.on_stdout);
@@ -794,10 +969,12 @@ impl JobStore {
         plugin: &str,
         session: Option<MakiId>,
     ) {
-        if let Some(job) = self.jobs.get(&job_id) {
+        if let Some(job) = self.jobs.get_mut(&job_id) {
             let owned = job.can_access(task_id, plugin)
                 && session.is_none_or(|s| job.session().is_none_or(|js| js == s));
             if owned || job.shared_in(session) {
+                job.deadline = None;
+                job.stop_stdin();
                 kill_job(job);
             }
         }
@@ -828,31 +1005,25 @@ impl JobStore {
     }
 
     fn remove(&mut self, lua: &Lua, job_id: u32, kill: bool) {
-        if let Some(job) = self.jobs.remove(&job_id) {
+        if let Some(mut job) = self.jobs.remove(&job_id) {
+            job.stop_stdin();
+            if kill {
+                kill_job(&job);
+            }
             // A killed or forgotten job never runs [`Self::complete`], so the
             // autocmd pair would be left without a close; already-booked exits
             // were reported there.
             if job.exit_code.is_none() {
-                if kill {
-                    kill_job(&job);
-                }
-                let notice = job.lifecycle_exit(job_id, JOB_KILLED_EXIT_CODE);
-                self.emit_lifecycle(notice);
-            } else if kill {
-                kill_job(&job);
+                self.emit_lifecycle(job.lifecycle_exit(job_id, JOB_KILLED_EXIT_CODE));
             }
-            for key in [job.on_stdout, job.on_stderr, job.on_exit]
-                .into_iter()
-                .flatten()
-            {
-                lua.remove_registry_value(key).ok();
-            }
+            drop_callbacks(lua, &mut job);
             self.changed.send_replace(());
         }
     }
 
-    fn kill_all(&self) {
-        for job in self.jobs.values() {
+    fn kill_all(&mut self) {
+        for job in self.jobs.values_mut() {
+            job.stop_stdin();
             kill_job(job);
         }
     }
@@ -919,6 +1090,7 @@ pub(crate) struct JobSnapshot {
     pub pid: u32,
     pub elapsed_secs: u64,
     pub exit_code: Option<i32>,
+    pub timed_out: bool,
     pub stdout_lines: Vec<String>,
     pub stderr_lines: Vec<String>,
     /// Some output never reached the tails, so what they hold is a window
@@ -938,6 +1110,7 @@ impl JobSnapshot {
                 .elapsed_secs
                 .unwrap_or_else(|| job.started.elapsed().as_secs()),
             exit_code: job.exit_code,
+            timed_out: job.reap_state.timed_out.load(Ordering::Acquire),
             stdout_lines: if tails {
                 job.stdout_tail.iter().cloned().collect()
             } else {
@@ -1010,7 +1183,7 @@ fn queued_bytes(event: &JobEvent) -> usize {
     size_of::<JobEvent>()
         + match event {
             JobEvent::Stdout(line) | JobEvent::Stderr(line) => line.text.len(),
-            JobEvent::Exit(_) => 0,
+            JobEvent::Exit(..) => 0,
         }
 }
 
@@ -1161,93 +1334,306 @@ impl JobEventSender {
     }
 }
 
-/// Signalling a reaped pid would hit whoever the kernel handed it to next, so
-/// skip the jobs their task already reaped. Until then the child is a
-/// zombie, and a zombie group leader keeps its pid and pgid off the free list,
-/// so the group is still the right target. The flag carries no data of its
-/// own, hence `Relaxed`.
-fn kill_job(job: &JobMeta) {
-    if job.reaped.load(Ordering::Relaxed) {
-        return;
+/// What a message holds in the stdin queue. The fixed part keeps a flood of
+/// empty sends from queueing without bound, as [`queued_bytes`] does for
+/// output. The cap lets a message bigger than the whole queue wait for it to
+/// drain, instead of waiting for room that can never exist.
+fn stdin_permits(len: usize) -> u32 {
+    (size_of::<Vec<u8>>() + len).min(STDIN_QUEUE_BYTES) as u32
+}
+
+/// The way into a child's stdin. Writes run on a task of their own, so a
+/// send returns once its data is queued instead of waiting for the child to
+/// read it. Each send queues one whole message, so two sends never
+/// interleave, and a send dropped while it waits for room has queued nothing.
+/// [`STDIN_QUEUE_BYTES`] bounds what waits unread, through permits the writer
+/// hands back as it writes.
+#[derive(Clone)]
+pub(crate) struct StdinWriter {
+    /// `None` ends stdin once everything queued before it is written.
+    tx: UnboundedSender<Option<Vec<u8>>>,
+    room: Arc<Semaphore>,
+    writer: AbortHandle,
+}
+
+impl StdinWriter {
+    /// Queues {data} once the queue has room for it. Fails once stdin is
+    /// closed or stopped, or the child closes its stdin or exits.
+    pub(crate) async fn send(&self, data: Vec<u8>) -> Result<usize, &'static str> {
+        let len = data.len();
+        self.room
+            .acquire_many(stdin_permits(len))
+            .await
+            .map_err(|_| STDIN_CLOSED_ERR)?
+            .forget();
+        self.tx.send(Some(data)).map_err(|_| STDIN_CLOSED_ERR)?;
+        Ok(len)
     }
+
+    /// Ends stdin after what is already queued. Closing the room fails every
+    /// waiting and later send, so nothing lands behind the end.
+    fn close(&self) {
+        self.room.close();
+        let _ = self.tx.send(None);
+    }
+
+    fn is_open(&self) -> bool {
+        !self.room.is_closed()
+    }
+
+    /// Ends stdin now, for a job that is being killed or is already gone.
+    /// Whatever is still queued is dropped.
+    fn stop(&self) {
+        self.room.close();
+        self.writer.abort();
+    }
+}
+
+fn spawn_stdin_writer(mut stdin: impl AsyncWrite + Unpin + Send + 'static) -> StdinWriter {
+    let (tx, mut rx) = unbounded_channel::<Option<Vec<u8>>>();
+    let room = Arc::new(Semaphore::new(STDIN_QUEUE_BYTES));
+    let freed = Arc::clone(&room);
+    let task = tokio::spawn(async move {
+        while let Some(Some(data)) = rx.recv().await {
+            if stdin.write_all(&data).await.is_err() {
+                break;
+            }
+            freed.add_permits(stdin_permits(data.len()) as usize);
+        }
+        // A child that closed its stdin must not leave sends waiting for room.
+        freed.close();
+        let _ = stdin.shutdown().await;
+    });
+    StdinWriter {
+        tx,
+        room,
+        writer: task.abort_handle(),
+    }
+}
+
+/// The reap lock protects pid ownership through each signal. Status reads stay
+/// independent so a slow platform kill cannot block the Lua thread.
+#[derive(Default)]
+struct ReapState {
+    group: Mutex<GroupSignals>,
+    timed_out: AtomicBool,
+}
+
+impl ReapState {
+    /// A panic elsewhere must not block a reap or a kill.
+    fn lock(&self) -> MutexGuard<'_, GroupSignals> {
+        self.group.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for the leader to exit without reaping it, so its pid keeps naming
+    /// the group while a kill may still need it. The wait blocks, hence the
+    /// blocking pool: a kill never waits on the child, and the lock is free.
     #[cfg(unix)]
-    {
-        use rustix::process::{Pid, Signal, kill_process_group};
-        if let Ok(raw) = i32::try_from(job.pid)
-            && let Some(pid) = Pid::from_raw(raw)
-        {
-            let _ = kill_process_group(pid, Signal::KILL);
+    async fn await_exit(&self) {
+        let pid = self.lock().id();
+        if !matches!(
+            spawn_blocking(move || process::wait_without_reaping(pid)).await,
+            Ok(true)
+        ) {
+            tracing::warn!(
+                pid,
+                "maki cannot wait for the job without reaping it, so a stop cannot kill it"
+            );
         }
     }
-    #[cfg(windows)]
+}
+
+/// Waits for {child} to exit and reaps it, so no kill can hit a pid the kernel
+/// already handed on. On Unix the exit is awaited without the reap first, so
+/// the pid keeps naming the group until every kill has finished, and only
+/// then are the signals stopped: the lock is never held across the wait.
+/// Elsewhere there is no wait without a reap, so the signals stop only once
+/// the wait returns, as before. tokio closes the process handle as the wait
+/// returns, which leaves a short window where a kill can name a reused pid.
+async fn reap(mut child: Child, state: &ReapState) -> i32 {
+    #[cfg(unix)]
     {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &job.pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        state.await_exit().await;
+        state.lock().disable();
     }
+    let code = child
+        .wait()
+        .await
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(JOB_KILLED_EXIT_CODE);
+    #[cfg(not(unix))]
+    state.lock().disable();
+    code
+}
+
+/// A descendant that closed its output keeps no reader open, so it can
+/// outlive the leader unseen. Only the job's own task reaps the leader, and
+/// has not yet, so the group is still the right target.
+#[cfg(target_os = "linux")]
+fn kill_group_once_leader_exits(pid: u32) {
+    if process::wait_without_reaping(pid) {
+        process::kill_group(pid);
+    }
+}
+
+/// A reaped pid can identify another process. Hold the lock until the signal
+/// completes so [`reap`] cannot release the pid first.
+fn kill_unreaped(state: &ReapState, timed_out: bool) {
+    let reaped = state.lock();
+    if reaped.is_enabled() {
+        #[cfg(unix)]
+        let timed_out = timed_out && !process::exited_without_reaping(reaped.id());
+        if timed_out {
+            state.timed_out.store(true, Ordering::Release);
+        }
+        reaped.kill();
+    }
+}
+
+/// On Windows the kill waits for taskkill, which must not hold the Lua thread.
+fn kill_job(job: &JobMeta) {
+    let state = Arc::clone(&job.reap_state);
+    #[cfg(windows)]
+    off_thread(move || kill_unreaped(&state, false));
+    #[cfg(not(windows))]
+    kill_unreaped(&state, false);
 }
 
 /// Fire the job's Lua callback for {event} (if any) and mark the job
 /// dead on exit. Shared by `jobwait` and the async dispatch loop so
-/// both deliver events identically.
+/// both deliver events identically. The stderr tail an exit callback gets is
+/// read before the exit releases the job.
 ///
 /// The callback runs through `call_async`, in a coroutine of its own, so it
 /// may suspend (the `maki.fs.*` helpers park on `spawn_blocking`). Resumed
 /// inline from a poll loop, it would die with "attempt to yield across
 /// metamethod / C-call boundary" on its first suspension.
 pub(crate) async fn deliver_job_event(lua: &Lua, job_id: u32, event: &JobEvent) -> LuaResult<()> {
-    let (callback, ceiling) = with_jobs(lua, |store| {
+    let (callback, ceiling, stderr_tail) = with_jobs(lua, |store| {
         store.record_event(job_id, event);
         let callback = store
             .callback_key(job_id, event)
             .and_then(|key| lua.registry_value::<Function>(key).ok());
-        (callback, store.ceiling(job_id))
-    });
-    if let JobEvent::Exit(code) = event {
-        with_jobs(lua, |store| store.complete(lua, job_id, *code));
-    }
-    if let Some(callback) = callback {
-        let call = match event {
-            JobEvent::Stdout(line) | JobEvent::Stderr(line) => {
-                // The stream name sits third, where Neovim passes it.
-                let stream = if matches!(event, JobEvent::Stdout(_)) {
-                    STDOUT_STREAM
-                } else {
-                    STDERR_STREAM
-                };
-                let text = lua.create_string(&line.text)?;
-                callback.call_async::<()>((job_id, text, stream, line.bytes))
-            }
-            JobEvent::Exit(code) => callback.call_async::<()>((job_id, *code)),
+        let ceiling = store.ceiling(job_id);
+        let tail = match event {
+            JobEvent::Exit(..) if callback.is_some() => store.exit_stderr(job_id),
+            _ => Vec::new(),
         };
-        Narrowed::under(lua, ceiling, call).await?;
+        if let JobEvent::Exit(code, _) = event {
+            store.complete(lua, job_id, *code);
+        }
+        (callback, ceiling, tail)
+    });
+    match callback {
+        Some(callback) => {
+            Narrowed::under(
+                lua,
+                ceiling,
+                call_back(lua, callback, job_id, event, stderr_tail),
+            )
+            .await
+        }
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Neovim's `(job_id, data, event)`, then the line's byte count before any
+/// cut, or for an exit whether the deadline stopped it and the stderr tail.
+async fn call_back(
+    lua: &Lua,
+    callback: Function,
+    job_id: u32,
+    event: &JobEvent,
+    stderr_tail: Vec<String>,
+) -> LuaResult<()> {
+    let (line, stream) = match event {
+        JobEvent::Stdout(line) => (line, STDOUT_STREAM),
+        JobEvent::Stderr(line) => (line, STDERR_STREAM),
+        JobEvent::Exit(code, timed_out) => {
+            return callback
+                .call_async((job_id, *code, EXIT_EVENT, *timed_out, stderr_tail))
+                .await;
+        }
+    };
+    let text = lua.create_string(&line.text)?;
+    callback
+        .call_async((job_id, text, stream, line.bytes))
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
+    use crate::api::r#fn::create_fn_table;
+    #[cfg(unix)]
     use crate::api::fs::LINE_CUT_MARKER;
+    #[cfg(unix)]
+    use crate::plugin_permissions::PluginPermissions;
     use crate::runtime::Request;
     use crate::test_support::runtime;
     use futures::FutureExt;
+    use maki_providers::process::{STDERR_LINE_BYTES, STDERR_TRUNCATED};
+    use mlua::Table;
+    #[cfg(unix)]
+    use std::fs::{self, Permissions};
+    use std::future::pending;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::pin::pin;
+    use std::sync::mpsc::sync_channel;
     use std::thread;
     use std::time::Duration;
+    use test_case::test_case;
+    use tokio::io::{AsyncReadExt, DuplexStream, duplex};
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::time::timeout;
 
     const TEST_PLUGIN: &str = "test-plugin";
     const JOB_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
     const JOB_POLL_INTERVAL: Duration = Duration::from_millis(10);
+    /// What the in-memory child's pipe holds before a write waits, like an
+    /// OS pipe buffer.
+    const PIPE_BYTES: usize = 64 * 1024;
+    /// Bigger than the pipe, so a waiting send is not written in one go.
+    const WAITING_BYTES: usize = 3 * PIPE_BYTES;
+    const FULL_QUEUE_WAITS: &str = "a send must wait while the queue is full";
     #[cfg(unix)]
     const EXIT_WITHOUT_REAP: &str =
         "an exit event must mean the child was reaped, or a later kill can signal a recycled pid";
     const NEVER_EXITED: &str = "job never reported its exit";
+    #[cfg(unix)]
+    const GROUP_SURVIVED: &str = "the job's process group outlived the kill";
+    #[cfg(unix)]
+    const NEVER_ENDS: &str = "sleep 30";
+    #[cfg(unix)]
+    const PRINTS_ENV: &str = "env";
+    #[cfg(unix)]
+    const KEPT_VARIABLE: (&str, &str) = ("MAKI_JOB_ENV", "kept");
+    #[cfg(unix)]
+    const JOB_SHELL: &str = "bash";
+    #[cfg(unix)]
+    const SHELL_MODE: u32 = 0o700;
+    #[cfg(unix)]
+    const SELECTED_SHELL: &str = "the shell selected from the invoking path";
+    #[cfg(target_os = "linux")]
+    const ZOMBIE: char = 'Z';
+    /// Exits only after the test writes `@GO@`, so it can neither exit nor be
+    /// reaped before the test holds the lock.
+    #[cfg(target_os = "linux")]
+    const EXITS_ONCE_TOLD: &str = "until [ -e '@GO@' ]; do sleep 0.01; done";
+    #[cfg(target_os = "linux")]
+    const GO_MARKER: &str = "go";
+    /// Keeps a `sleep` that closed all its output, and prints its pid.
+    #[cfg(target_os = "linux")]
+    const LEFT_ITS_OUTPUT: &str = "sleep 30 >/dev/null 2>&1 </dev/null & echo $!";
+    /// Keeps a `sleep` that still holds the job's output, and prints its pid.
+    #[cfg(target_os = "linux")]
+    const KEPT_ITS_OUTPUT: &str = "sleep 30 & echo $!";
+    const MISSING_PROGRAM: &str = "nonexistent_program_xyz";
+    const CALLBACK_LINE: &str = "output";
+    const CUT_LINE_BYTES: u64 = 4096;
 
     /// Pull events until {id} reports its exit, so assertions run against a
     /// job that is certainly done.
@@ -1274,13 +1660,24 @@ mod tests {
             }
             if events
                 .iter()
-                .any(|(job_id, event)| *job_id == id && matches!(event, JobEvent::Exit(_)))
+                .any(|(job_id, event)| *job_id == id && matches!(event, JobEvent::Exit(..)))
             {
                 return events;
             }
             assert!(Instant::now() < deadline, "{NEVER_EXITED}");
             thread::sleep(JOB_POLL_INTERVAL);
         }
+    }
+
+    #[cfg(unix)]
+    fn stdout_of(events: &[(u32, JobEvent)]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                JobEvent::Stdout(line) => Some(line.text.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn make_store() -> JobStore {
@@ -1322,6 +1719,7 @@ mod tests {
             on_stdout,
             on_stderr: None,
             on_exit,
+            stdin: None,
             shared: false,
             ceiling: None,
             events,
@@ -1329,8 +1727,10 @@ mod tests {
             stdout_tail: VecDeque::new(),
             stderr_tail: VecDeque::new(),
             tail_cap: DEFAULT_TAIL,
+            exit_tail: VecDeque::new(),
             dropped_output: false,
-            reaped: Arc::new(AtomicBool::new(false)),
+            reap_state: Arc::new(ReapState::default()),
+            deadline: None,
             exit_code: None,
             elapsed_secs: None,
             replay_exit: None,
@@ -1345,6 +1745,233 @@ mod tests {
 
     fn start_echo(store: &mut JobStore) -> u32 {
         start_job(store, JobSpec::new(task_owner(1), "echo hello"))
+    }
+
+    /// The in-memory child waits for the test to read, so the queue stays full.
+    async fn full_pipe(byte: u8) -> (StdinWriter, DuplexStream) {
+        let (child_stdin, child_reads) = duplex(PIPE_BYTES);
+        let writer = spawn_stdin_writer(child_stdin);
+        assert_eq!(
+            writer.send(vec![byte; STDIN_QUEUE_BYTES]).await,
+            Ok(STDIN_QUEUE_BYTES)
+        );
+        (writer, child_reads)
+    }
+
+    #[cfg(unix)]
+    fn start_piped(store: &mut JobStore, owner: JobOwner, command: &str) -> u32 {
+        start_job(
+            store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(owner, command)
+            },
+        )
+    }
+
+    #[test]
+    fn a_send_waiting_for_room_resumes_once_the_child_reads() {
+        runtime().block_on(async {
+            let (writer, mut child) = full_pipe(0).await;
+            let mut first = pin!(writer.send(vec![1; WAITING_BYTES]));
+            let mut second = pin!(writer.send(vec![2; WAITING_BYTES]));
+            assert!(
+                first.as_mut().now_or_never().is_none(),
+                "{FULL_QUEUE_WAITS}"
+            );
+            assert!(
+                second.as_mut().now_or_never().is_none(),
+                "{FULL_QUEUE_WAITS}"
+            );
+
+            let mut received = vec![0; STDIN_QUEUE_BYTES + 2 * WAITING_BYTES];
+            let (sent, read) = tokio::join!(
+                async { (first.await, second.await) },
+                child.read_exact(&mut received),
+            );
+
+            assert_eq!(sent, (Ok(WAITING_BYTES), Ok(WAITING_BYTES)));
+            read.unwrap();
+            let waited = &received[STDIN_QUEUE_BYTES..];
+            let whole = |sent: &[u8]| sent.iter().all(|&byte| byte == sent[0]);
+            assert!(
+                waited.chunks(WAITING_BYTES).all(whole)
+                    && waited.contains(&1)
+                    && waited.contains(&2),
+                "each send must arrive whole"
+            );
+        });
+    }
+
+    /// Cancelling a tool call drops its waiting `chansend`. The pipe must
+    /// stay usable, with nothing of the dropped message in it.
+    #[test]
+    fn a_send_dropped_while_waiting_queues_nothing() {
+        runtime().block_on(async {
+            let (writer, mut child) = full_pipe(0).await;
+            {
+                let mut dropped = pin!(writer.send(vec![1; WAITING_BYTES]));
+                assert!(
+                    dropped.as_mut().now_or_never().is_none(),
+                    "{FULL_QUEUE_WAITS}"
+                );
+            }
+
+            let mut received = vec![0; STDIN_QUEUE_BYTES + 1];
+            let (sent, read) = tokio::join!(writer.send(vec![2]), child.read_exact(&mut received));
+
+            assert_eq!(sent, Ok(1));
+            read.unwrap();
+            assert_eq!(received[STDIN_QUEUE_BYTES], 2);
+        });
+    }
+
+    #[test]
+    fn closing_fails_a_waiting_send_and_ends_after_the_queue() {
+        runtime().block_on(async {
+            let (writer, mut child) = full_pipe(1).await;
+            let mut sending = pin!(writer.send(vec![2; WAITING_BYTES]));
+            assert!(
+                sending.as_mut().now_or_never().is_none(),
+                "{FULL_QUEUE_WAITS}"
+            );
+            writer.close();
+            assert_eq!(sending.await, Err(STDIN_CLOSED_ERR));
+
+            let mut received = Vec::new();
+            child.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received.len(), STDIN_QUEUE_BYTES);
+            assert!(received.iter().all(|&byte| byte == 1));
+        });
+    }
+
+    #[test]
+    fn a_child_that_closes_its_stdin_fails_waiting_sends() {
+        runtime().block_on(async {
+            let (writer, child) = full_pipe(0).await;
+            let mut sending = pin!(writer.send(vec![1]));
+            assert!(
+                sending.as_mut().now_or_never().is_none(),
+                "{FULL_QUEUE_WAITS}"
+            );
+
+            drop(child);
+
+            assert_eq!(sending.await, Err(STDIN_CLOSED_ERR));
+            assert_eq!(writer.send(vec![1]).await, Err(STDIN_CLOSED_ERR));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn piped_stdin_reaches_the_job_until_it_is_closed() {
+        const LINE: &str = "probe-stdin";
+        let mut store = make_store();
+        let id = start_piped(&mut store, task_owner(1), "cat");
+        let writer = store.stdin_writer(id, Some(1), TEST_PLUGIN).unwrap();
+        let data = format!("{LINE}\n").into_bytes();
+        assert_eq!(
+            runtime().block_on(writer.send(data.clone())),
+            Ok(data.len())
+        );
+        store.close_stdin(id, Some(1), TEST_PLUGIN).unwrap();
+
+        let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
+        assert_eq!(stdout_of(&events), [LINE]);
+        assert!(
+            events
+                .iter()
+                .any(|(_, event)| matches!(event, JobEvent::Exit(0, false)))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case(false ; "without_a_pipe")]
+    #[test_case(true ; "after_closing_it")]
+    fn writing_to_a_closed_or_missing_stdin_is_an_error(pipe_stdin: bool) {
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin,
+                ..JobSpec::new(task_owner(1), NEVER_ENDS)
+            },
+        );
+        if pipe_stdin {
+            store.close_stdin(id, Some(1), TEST_PLUGIN).unwrap();
+        }
+        assert!(matches!(
+            store.stdin_writer(id, Some(1), TEST_PLUGIN),
+            Err(NO_STDIN_ERR)
+        ));
+        assert_eq!(
+            store.close_stdin(id, Some(1), TEST_PLUGIN),
+            Err(NO_STDIN_ERR)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_task_cannot_write_to_the_pipe() {
+        let mut store = make_store();
+        let id = start_piped(&mut store, task_owner(1), "cat");
+        assert!(matches!(
+            store.stdin_writer(id, Some(2), TEST_PLUGIN),
+            Err(JOB_NOT_FOUND_ERR)
+        ));
+        assert_eq!(
+            store.close_stdin(id, Some(2), TEST_PLUGIN),
+            Err(JOB_NOT_FOUND_ERR)
+        );
+        let session_job = start_piped(&mut store, session_owner(MakiId::generate()), "cat");
+        assert!(matches!(
+            store.stdin_writer(session_job, None, "another-plugin"),
+            Err(JOB_NOT_FOUND_ERR)
+        ));
+        assert_eq!(
+            store.close_stdin(session_job, None, "another-plugin"),
+            Err(JOB_NOT_FOUND_ERR)
+        );
+    }
+
+    /// `jobstop` must release a `chansend` waiting on a child that never
+    /// reads, or the call would outlive the job.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_job_fails_a_send_waiting_for_room() {
+        let mut store = make_store();
+        let id = start_piped(&mut store, task_owner(1), NEVER_ENDS);
+        let writer = store.stdin_writer(id, Some(1), TEST_PLUGIN).unwrap();
+        runtime().block_on(async {
+            assert_eq!(
+                writer.send(vec![0; STDIN_QUEUE_BYTES]).await,
+                Ok(STDIN_QUEUE_BYTES)
+            );
+            let mut sending = pin!(writer.send(vec![1]));
+            assert!(
+                sending.as_mut().now_or_never().is_none(),
+                "{FULL_QUEUE_WAITS}"
+            );
+
+            store.kill(id, Some(1), TEST_PLUGIN, None);
+
+            assert_eq!(sending.await, Err(STDIN_CLOSED_ERR));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_completed_session_job_drops_its_stdin() {
+        let lua = Lua::new();
+        let owner = session_owner(MakiId::generate());
+        let mut store = make_store();
+        let id = start_piped(&mut store, owner.clone(), "true");
+        collect_until_exit(id, || store.next_event(&owner));
+        store.complete(&lua, id, 0);
+        assert!(matches!(
+            store.stdin_writer(id, None, TEST_PLUGIN),
+            Err(NO_STDIN_ERR)
+        ));
     }
 
     #[cfg(unix)]
@@ -1384,14 +2011,191 @@ mod tests {
         );
     }
 
-    #[test]
-    fn start_invalid_cwd_returns_error() {
+    #[test_case(false ; "inherited_environment")]
+    #[test_case(true ; "clear_environment")]
+    fn start_validates_cwd_before_lookup_and_redirection(clear_env: bool) {
+        const INVALID_CWD: &str = "missing-cwd";
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join(INVALID_CWD);
+        let redirected = temp.path().join("output");
         let mut store = make_store();
         let result = store.start(JobSpec {
-            cwd: Some("/nonexistent_dir_abc_xyz_123".into()),
-            ..JobSpec::new(task_owner(1), "echo hello")
+            cwd: Some(cwd.to_str().unwrap().into()),
+            clear_env,
+            stdout: Redirect::File(redirected.clone()),
+            ..JobSpec::new(
+                task_owner(1),
+                JobCommand::Argv(vec![MISSING_PROGRAM.into()]),
+            )
         });
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err(),
+            format!("{CWD_NOT_DIRECTORY}: {}", cwd.display())
+        );
+        assert!(!redirected.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_env_shell_jobs_use_the_invoking_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join(JOB_SHELL);
+        fs::write(
+            &shell,
+            format!("#!/bin/sh\nprintf '%s\\n' '{SELECTED_SHELL}'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&shell, Permissions::from_mode(SHELL_MODE)).unwrap();
+        let mut command = JobCommand::Shell("exit 1".to_owned())
+            .build(Some((dir.path(), Some(dir.path().as_os_str()))))
+            .unwrap();
+        let output = command.env_clear().output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            SELECTED_SHELL
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_env_leaves_only_the_given_variables() {
+        let (var, value) = KEPT_VARIABLE;
+        let path = env::var(PATH).unwrap();
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                env: Some(HashMap::from([
+                    (PATH.to_string(), path.clone()),
+                    (var.to_string(), value.to_string()),
+                ])),
+                clear_env: true,
+                ..JobSpec::new(task_owner(1), JobCommand::Argv(vec![PRINTS_ENV.into()]))
+            },
+        );
+
+        let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
+        let mut lines = stdout_of(&events);
+        lines.sort();
+        assert_eq!(lines, [format!("{var}={value}"), format!("{PATH}={path}")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_deadline_kills_without_lua_polling() {
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                timeout: Some(Duration::ZERO),
+                ..JobSpec::new(plugin_owner(), NEVER_ENDS)
+            },
+        );
+        let mut lease = store.lease_events(id, None, TEST_PLUGIN).unwrap();
+        loop {
+            let event = recv_within(&mut lease, JOB_EXIT_TIMEOUT).expect(NEVER_EXITED);
+            if let JobEvent::Exit(_, timed_out) = event {
+                assert!(timed_out);
+                assert!(!store.jobs[&id].reap_state.lock().is_enabled());
+                break;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test_case(false ; "running_leader_times_out")]
+    #[test_case(true ; "exited_leader_waiting_for_readers_does_not_time_out")]
+    #[tokio::test]
+    async fn a_deadline_checks_the_leaders_exit_before_reporting_a_timeout(exited: bool) {
+        let child = AsyncCommand::new("sh")
+            .args(["-c", if exited { "exit 0" } else { NEVER_ENDS }])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let state = ReapState {
+            group: Mutex::new(GroupSignals::new(pid)),
+            ..Default::default()
+        };
+        if exited {
+            assert!(process::wait_without_reaping(pid));
+        }
+        kill_unreaped(&state, true);
+        assert_eq!(state.timed_out.load(Ordering::Acquire), !exited);
+        reap(child, &state).await;
+        assert!(!state.lock().is_enabled());
+    }
+
+    /// A kill holds the lock from its state check to its signal. Meanwhile the
+    /// exited child must stay an unreaped zombie, so no other process can get
+    /// its pid and its exit is not reported yet.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_kill_in_progress_keeps_the_child_unreaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join(GO_MARKER);
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec::new(
+                task_owner(1),
+                EXITS_ONCE_TOLD
+                    .replace("@GO@", &go.to_string_lossy())
+                    .as_str(),
+            ),
+        );
+        let (pid, reaped) = (store.jobs[&id].pid, Arc::clone(&store.jobs[&id].reap_state));
+        let kill_in_progress = reaped.lock();
+        fs::write(&go, "").unwrap();
+        let zombie = || {
+            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(')')
+                    .is_some_and(|(_, rest)| rest.trim_start().starts_with(ZOMBIE))
+            })
+        };
+        wait_until(
+            "the child did not become a zombie that is not reaped",
+            zombie,
+        );
+        assert!(
+            store.next_event(&task_owner(1)).is_none(),
+            "maki gave an exit while a kill held the lock"
+        );
+        drop(kill_in_progress);
+        collect_until_exit(id, || store.next_event(&task_owner(1)));
+    }
+
+    /// The `sleep` holds none of the job's pipes, so without the group kill
+    /// nothing waits for it or stops it after the shell exits.
+    #[cfg(target_os = "linux")]
+    #[test_case(LEFT_ITS_OUTPUT ; "closed_output")]
+    #[test_case(KEPT_ITS_OUTPUT ; "retained_output")]
+    fn a_child_dies_with_the_guarded_leader(command: &str) {
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                guard: true,
+                ..JobSpec::new(
+                    task_owner(1),
+                    JobCommand::Argv(vec!["sh".into(), "-c".into(), command.into()]),
+                )
+            },
+        );
+        let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
+        let child: u32 = stdout_of(&events)
+            .iter()
+            .find_map(|line| line.trim().parse().ok())
+            .expect("the shell printed the child's pid");
+        // A killed child stays a zombie until its new parent reaps it, and a
+        // zombie has an empty cmdline.
+        let running =
+            || fs::read(format!("/proc/{child}/cmdline")).is_ok_and(|cmdline| !cmdline.is_empty());
+        wait_until(
+            "the child in the background continued after its job",
+            || !running(),
+        );
     }
 
     /// Without a cap of its own a job still stops at the `maki.fs` read
@@ -1406,7 +2210,7 @@ mod tests {
 
         let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
 
-        let [(_, JobEvent::Stdout(line)), (_, JobEvent::Exit(0))] = events.as_slice() else {
+        let [(_, JobEvent::Stdout(line)), (_, JobEvent::Exit(0, false))] = events.as_slice() else {
             panic!("expected one line and the exit");
         };
         assert_eq!(
@@ -1428,7 +2232,7 @@ mod tests {
         let mut lease = store.lease_events(id, Some(1), TEST_PLUGIN).unwrap();
         while !matches!(
             recv_within(&mut lease, Duration::from_secs(5)).unwrap(),
-            JobEvent::Exit(_)
+            JobEvent::Exit(..)
         ) {}
 
         store.finish(&lua, id);
@@ -1440,7 +2244,7 @@ mod tests {
         let mut store = make_store();
         store.kill(999, Some(1), TEST_PLUGIN, None);
         assert!(store.lease_events(999, Some(1), TEST_PLUGIN).is_none());
-        assert!(store.callback_key(999, &JobEvent::Exit(0)).is_none());
+        assert!(store.callback_key(999, &JobEvent::Exit(0, false)).is_none());
     }
 
     #[test]
@@ -1545,14 +2349,22 @@ mod tests {
     fn kill_requires_owner_access() {
         let lua = Lua::new();
         let mut store = make_store();
-        let id = start_job(&mut store, JobSpec::new(task_owner(1), "sleep 30"));
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                timeout: Some(JOB_EXIT_TIMEOUT),
+                ..JobSpec::new(task_owner(1), NEVER_ENDS)
+            },
+        );
         let pid = store.jobs[&id].pid;
 
         store.kill(id, Some(2), TEST_PLUGIN, None);
         assert!(group_alive(pid));
+        assert!(store.jobs[&id].deadline.is_some());
 
         store.kill(id, Some(1), TEST_PLUGIN, None);
-        assert!(wait_for_group_exit(pid));
+        assert!(store.jobs[&id].deadline.is_none());
+        assert!(wait_for_group_exit(pid), "{GROUP_SURVIVED}");
         store.finish(&lua, id);
     }
 
@@ -1636,7 +2448,7 @@ mod tests {
                 .callback_key(id, &JobEvent::Stderr("x".into()))
                 .is_none()
         );
-        assert!(store.callback_key(id, &JobEvent::Exit(0)).is_none());
+        assert!(store.callback_key(id, &JobEvent::Exit(0, false)).is_none());
     }
 
     #[test]
@@ -1649,7 +2461,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             match recv_within(&mut lease, Duration::from_millis(200)) {
-                Some(JobEvent::Exit(_)) => {
+                Some(JobEvent::Exit(..)) => {
                     got_exit = true;
                     break;
                 }
@@ -1726,7 +2538,7 @@ mod tests {
         });
 
         assert!(
-            deliver_job_event(&lua, 1, &JobEvent::Exit(0))
+            deliver_job_event(&lua, 1, &JobEvent::Exit(0, false))
                 .await
                 .is_err()
         );
@@ -1925,7 +2737,7 @@ mod tests {
         (
             held(JobEvent::Stdout("".into())),
             held(JobEvent::Stderr("".into())),
-            held(JobEvent::Exit(0)),
+            held(JobEvent::Exit(0, false)),
         )
     }
 
@@ -2014,20 +2826,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn attaching_on_exit_after_the_exit_replays_it_once() {
+    #[test_case(false ; "completed")]
+    #[test_case(true ; "timed_out")]
+    fn attaching_on_exit_after_the_exit_replays_it_once(timed_out: bool) {
         const CODE: i32 = 5;
         const REWIND: Duration = Duration::from_secs(60);
         let lua = Lua::new();
         let mut store = make_store();
         exited_session_job(&lua, &mut store, CODE);
+        store.jobs[&1]
+            .reap_state
+            .timed_out
+            .store(timed_out, Ordering::Release);
         let at_exit = store.jobs[&1].elapsed_secs;
 
         assert!(store.attach(&lua, 1, None, TEST_PLUGIN, exit_updates(&lua)));
 
         let (id, event) = next_plugin_event(&mut store).expect("replayed exit");
         assert_eq!(id, 1);
-        assert!(matches!(event, JobEvent::Exit(CODE)));
+        assert!(matches!(event, JobEvent::Exit(CODE, reported) if reported == timed_out));
         assert!(
             next_plugin_event(&mut store).is_none(),
             "the replay must be served once"
@@ -2046,6 +2863,213 @@ mod tests {
             (false, false, false),
             "completing on the replay must release the callback it used"
         );
+    }
+
+    #[test]
+    fn job_status_does_not_wait_for_process_tree_termination() {
+        let job = stub_job(task_owner(1), None, None);
+        let state = Arc::clone(&job.reap_state);
+        let killing = state.lock();
+        state.timed_out.store(true, Ordering::Release);
+        let (sent, received) = sync_channel(1);
+        let reader = thread::spawn(move || {
+            sent.send(JobSnapshot::from_job(1, &job, true)).unwrap();
+        });
+        let snapshot = received.recv_timeout(JOB_EXIT_TIMEOUT);
+        drop(killing);
+        reader.join().unwrap();
+        assert!(snapshot.unwrap().timed_out);
+    }
+
+    #[test_case(0 ; "no_job_tail")]
+    #[test_case(DEFAULT_TAIL ; "default_tail")]
+    fn exit_stderr_retains_only_bounded_utf8_lines(cap: usize) {
+        const LINE: &str = "ordinary error";
+        const CHARACTER: &str = "é";
+        let mut store = make_store();
+        store.jobs.insert(1, stub_job(task_owner(1), None, None));
+        store.jobs.get_mut(&1).unwrap().tail_cap = cap;
+        for _ in 0..STDERR_TAIL_LINES {
+            store.record_event(1, &JobEvent::Stderr(LINE.into()));
+        }
+        let oversized = CHARACTER.repeat(STDERR_LINE_BYTES);
+        store.record_event(1, &JobEvent::Stderr(oversized.as_str().into()));
+        let tail = store.exit_stderr(1);
+        assert_eq!(tail.len(), STDERR_TAIL_LINES);
+        assert!(
+            tail[..STDERR_TAIL_LINES - 1]
+                .iter()
+                .all(|line| line == LINE)
+        );
+        let last = tail.last().unwrap();
+        assert!(last.ends_with(STDERR_TRUNCATED));
+        assert!(last.len() <= STDERR_LINE_BYTES + STDERR_TRUNCATED.len());
+        assert!(oversized.starts_with(last.strip_suffix(STDERR_TRUNCATED).unwrap()));
+    }
+
+    /// The exit callback keeps its stderr tail longer than a small `tail`,
+    /// but a snapshot still shows only `tail` lines, and `truncated` follows
+    /// that window.
+    #[test_case(0, true ; "tail_disabled")]
+    #[test_case(2, true ; "tail_smaller_than_the_stderr_tail")]
+    #[test_case(STDERR_TAIL_LINES, false ; "tail_holds_every_line")]
+    fn the_exit_stderr_tail_outlasts_a_small_tail(cap: usize, dropped: bool) {
+        let mut store = make_store();
+        store.jobs.insert(1, stub_job(task_owner(1), None, None));
+        store.set_tail(1, Some(cap));
+        let lines: Vec<String> = (0..STDERR_TAIL_LINES).map(|n| n.to_string()).collect();
+        for line in &lines {
+            store.record_event(1, &JobEvent::Stderr(line.as_str().into()));
+        }
+        let snap = store.snapshot(1, Some(1), TEST_PLUGIN).unwrap();
+        assert_eq!(snap.stderr_lines, lines[lines.len() - cap..]);
+        assert_eq!(snap.dropped_output, dropped);
+        assert_eq!(store.exit_stderr(1), lines);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_exit_receives_the_exit_status_and_the_stderr_tail() {
+        runtime().block_on(async {
+            let lua = Lua::new();
+            let functions = create_fn_table(
+                &lua,
+                TEST_PLUGIN.into(),
+                &PluginPermissions::trusted(),
+                PluginPermissions::trusted(),
+                None,
+            )
+            .unwrap();
+            lua.globals().set("f", functions).unwrap();
+            let (code, event, timed_out, tail): (i32, String, bool, Vec<String>) = lua
+                .load(format!(
+                    r#"
+                    local event, timed_out, tail
+                    local id = assert(f.jobstart("echo first >&2; echo second >&2; exit 3", {{
+                      scope = "plugin", tail = 0,
+                      on_exit = function(_, _, name, timeout, stderr)
+                        event, timed_out, tail = name, timeout, stderr
+                      end,
+                    }}))
+                    local result = assert(f.jobwait(id, {wait_ms}))
+                    return result.exit_code, event, timed_out, tail
+                    "#,
+                    wait_ms = JOB_EXIT_TIMEOUT.as_millis(),
+                ))
+                .eval_async()
+                .await
+                .unwrap();
+            assert_eq!(code, 3);
+            assert_eq!(event, EXIT_EVENT);
+            assert!(!timed_out);
+            assert_eq!(tail, ["first", "second"]);
+        });
+    }
+
+    #[test_case(JobEvent::Stdout(CALLBACK_LINE.into()), STDOUT_STREAM ; "stdout")]
+    #[test_case(JobEvent::Stderr(CALLBACK_LINE.into()), STDERR_STREAM ; "stderr")]
+    #[test_case(JobEvent::Stdout(Line { text: CALLBACK_LINE.into(), bytes: CUT_LINE_BYTES }), STDOUT_STREAM ; "cut_line")]
+    #[test_case(JobEvent::Exit(0, false), EXIT_EVENT ; "normal_exit")]
+    #[test_case(JobEvent::Exit(1, true), EXIT_EVENT ; "timeout_exit")]
+    fn job_callbacks_get_every_argument(event: JobEvent, name: &str) {
+        const JOB_ID: u32 = 7;
+        let lua = Lua::new();
+        let callback = lua
+            .load("return function(...) args = table.pack(...) end")
+            .eval()
+            .unwrap();
+        let tail = vec![CALLBACK_LINE.to_owned()];
+        runtime()
+            .block_on(call_back(&lua, callback, JOB_ID, &event, tail.clone()))
+            .unwrap();
+        let args: Table = lua.globals().get("args").unwrap();
+        assert_eq!(args.get::<u32>(1).unwrap(), JOB_ID);
+        assert_eq!(args.get::<String>(3).unwrap(), name);
+        match event {
+            JobEvent::Stdout(line) | JobEvent::Stderr(line) => {
+                assert_eq!(args.get::<usize>("n").unwrap(), 4);
+                assert_eq!(args.get::<String>(2).unwrap(), line.text);
+                assert_eq!(args.get::<u64>(4).unwrap(), line.bytes);
+            }
+            JobEvent::Exit(code, timed_out) => {
+                assert_eq!(args.get::<usize>("n").unwrap(), 5);
+                assert_eq!(args.get::<i32>(2).unwrap(), code);
+                assert_eq!(args.get::<bool>(4).unwrap(), timed_out);
+                assert_eq!(args.get::<Vec<String>>(5).unwrap(), tail);
+            }
+        }
+    }
+
+    #[test]
+    fn completing_a_session_job_drops_its_deadline() {
+        let lua = Lua::new();
+        let mut store = make_store();
+        let mut job = stub_job(session_owner(MakiId::generate()), None, None);
+        job.deadline = Some(AbortOnDropHandle::new(runtime().spawn(pending::<()>())));
+        store.jobs.insert(1, job);
+        store.complete(&lua, 1, 0);
+        assert!(store.jobs[&1].deadline.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_env_without_path_finds_the_program_on_makis_path() {
+        let (var, value) = KEPT_VARIABLE;
+        let mut store = make_store();
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                env: Some(HashMap::from([(var.to_string(), value.to_string())])),
+                clear_env: true,
+                ..JobSpec::new(task_owner(1), JobCommand::Argv(vec![PRINTS_ENV.into()]))
+            },
+        );
+        let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
+        assert_eq!(stdout_of(&events), [format!("{var}={value}")]);
+    }
+
+    #[test]
+    fn clear_env_without_path_reports_a_missing_program() {
+        let mut store = make_store();
+        let error = store
+            .start(JobSpec {
+                clear_env: true,
+                ..JobSpec::new(
+                    task_owner(1),
+                    JobCommand::Argv(vec![MISSING_PROGRAM.into()]),
+                )
+            })
+            .unwrap_err();
+        assert_eq!(error, format!("{PROGRAM_NOT_FOUND}: {MISSING_PROGRAM}"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn guard_is_refused_off_linux() {
+        let spec = JobSpec {
+            guard: true,
+            ..JobSpec::new(
+                task_owner(1),
+                JobCommand::Argv(vec![MISSING_PROGRAM.into()]),
+            )
+        };
+        assert_eq!(spec.command().unwrap_err(), GUARD_UNSUPPORTED);
+    }
+
+    #[cfg(windows)]
+    #[test_case("PATH" ; "upper_case")]
+    #[test_case("Path" ; "title_case")]
+    #[test_case("path" ; "lower_case")]
+    fn explicit_windows_path_is_case_insensitive(name: &str) {
+        const PROGRAM: &str = "maki-uninstalled-test-helper.exe";
+        let command = JobSpec {
+            clear_env: true,
+            env: Some(HashMap::from([(name.to_owned(), String::new())])),
+            ..JobSpec::new(task_owner(1), JobCommand::Argv(vec![PROGRAM.into()]))
+        }
+        .command()
+        .unwrap();
+        assert_eq!(command.get_program(), PROGRAM);
     }
 
     #[test]
@@ -2144,9 +3168,9 @@ mod tests {
         );
     }
 
-    #[test_case::test_case(3, false ; "tail_holds_every_line")]
-    #[test_case::test_case(2, true ; "tail_evicted_a_line")]
-    #[test_case::test_case(0, true ; "tail_disabled")]
+    #[test_case(3, false ; "tail_holds_every_line")]
+    #[test_case(2, true ; "tail_evicted_a_line")]
+    #[test_case(0, true ; "tail_disabled")]
     fn dropped_says_whether_the_tail_is_the_whole_output(cap: usize, expected: bool) {
         let mut store = make_store();
         store.jobs.insert(1, stub_job(task_owner(1), None, None));
@@ -2281,7 +3305,7 @@ mod tests {
             store.record_event(id, &event);
         }
         assert!(
-            store.jobs[&id].reaped.load(Ordering::Relaxed),
+            !store.jobs[&id].reap_state.lock().is_enabled(),
             "{EXIT_WITHOUT_REAP}"
         );
         store.complete(&lua, id, 0);
@@ -2407,6 +3431,7 @@ mod tests {
     #[cfg(unix)]
     mod backpressure {
         use super::*;
+        use test_case::test_case;
 
         /// Prints 4 KiB lines forever: a few thousand of them fill the queue,
         /// fast enough on a slow CI runner.
@@ -2438,7 +3463,7 @@ mod tests {
             let cmd = format!("seq -f %0{PADDED_LINE_BYTES}g 1 {lines}");
             let id = start_blocked(&mut store, task_owner(1), &cmd);
             assert!(
-                !store.jobs[&id].reaped.load(Ordering::Relaxed),
+                store.jobs[&id].reap_state.lock().is_enabled(),
                 "a parked reader must hold off the reap"
             );
 
@@ -2455,7 +3480,7 @@ mod tests {
                 .map(|n| format!("{n:0PADDED_LINE_BYTES$}"))
                 .collect();
             assert_eq!(stdout, expected);
-            assert!(matches!(events.last(), Some((_, JobEvent::Exit(0)))));
+            assert!(matches!(events.last(), Some((_, JobEvent::Exit(0, false)))));
         }
 
         enum Teardown {
@@ -2469,11 +3494,11 @@ mod tests {
         /// The leased case is `jobwait` holding the events inside a
         /// callback: nothing drains them, so only closing the job's queue can
         /// release the job's task.
-        #[test_case::test_case(Teardown::KillTask ; "kill_task")]
-        #[test_case::test_case(Teardown::KillPlugin ; "kill_plugin")]
-        #[test_case::test_case(Teardown::KillSession ; "kill_session")]
-        #[test_case::test_case(Teardown::DropStore ; "drop_store")]
-        #[test_case::test_case(Teardown::RemoveWhileLeased ; "remove_while_leased")]
+        #[test_case(Teardown::KillTask ; "kill_task")]
+        #[test_case(Teardown::KillPlugin ; "kill_plugin")]
+        #[test_case(Teardown::KillSession ; "kill_session")]
+        #[test_case(Teardown::DropStore ; "drop_store")]
+        #[test_case(Teardown::RemoveWhileLeased ; "remove_while_leased")]
         fn teardown_releases_blocked_readers(teardown: Teardown) {
             let lua = Lua::new();
             let session = MakiId::generate();
@@ -2484,7 +3509,7 @@ mod tests {
             };
             let mut store = make_store();
             let id = start_blocked(&mut store, owner.clone(), FLOOD_CMD);
-            let reaped = Arc::clone(&store.jobs[&id].reaped);
+            let reaped = Arc::clone(&store.jobs[&id].reap_state);
             let held = matches!(teardown, Teardown::RemoveWhileLeased)
                 .then(|| store.lease_events(id, Some(1), TEST_PLUGIN).unwrap());
 
@@ -2496,7 +3521,7 @@ mod tests {
                 }
             }
 
-            wait_until(NEVER_RELEASED, || reaped.load(Ordering::Relaxed));
+            wait_until(NEVER_RELEASED, || !reaped.lock().is_enabled());
             if let Some(lease) = held {
                 wait_until(NEVER_RELEASED, || senders_gone(&lease));
             }
@@ -2524,7 +3549,7 @@ mod tests {
             assert!(stdout > 0 && stderr > 0, "both streams were read");
             let delivered: usize = events.iter().map(|(_, event)| queued_bytes(event)).sum();
             assert!(delivered > JOB_QUEUE_BYTES, "queued lines were lost");
-            assert!(matches!(events.last(), Some((_, JobEvent::Exit(_)))));
+            assert!(matches!(events.last(), Some((_, JobEvent::Exit(..)))));
         }
 
         #[test]
@@ -2537,7 +3562,7 @@ mod tests {
 
             let delivered: usize = events.iter().map(|(_, event)| queued_bytes(event)).sum();
             assert!(delivered > JOB_QUEUE_BYTES, "queued lines were lost");
-            assert!(matches!(events.last(), Some((_, JobEvent::Exit(_)))));
+            assert!(matches!(events.last(), Some((_, JobEvent::Exit(..)))));
         }
 
         #[test]
@@ -2554,7 +3579,7 @@ mod tests {
 
             store.kill(id, None, TEST_PLUGIN, None);
             let events = collect_until_exit(id, || next_plugin_event(&mut store));
-            let Some((_, JobEvent::Exit(code))) = events.last() else {
+            let Some((_, JobEvent::Exit(code, _))) = events.last() else {
                 panic!("{NEVER_EXITED}");
             };
             store.complete(&lua, id, *code);

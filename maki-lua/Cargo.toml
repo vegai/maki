@@ -47,6 +47,7 @@ url = { workspace = true }
 regex = { workspace = true }
 include_dir = { workspace = true }
 maki-storage = { workspace = true }
+tempfile = { workspace = true }
 reqwest = { workspace = true, features = ["socks", "gzip", "deflate"] }
 socket2 = { workspace = true }
 htmd = { workspace = true }
@@ -72,6 +73,10 @@ tree-sitter-json = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+globset = { workspace = true }
+unicode-general-category = { workspace = true }
+
 [dev-dependencies]
 insta = { workspace = true }
 base64 = { workspace = true }
@@ -80,7 +85,6 @@ fastrand = { workspace = true }
 image = { workspace = true }
 jiff = { workspace = true }
 maki-agent = { workspace = true }
-tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

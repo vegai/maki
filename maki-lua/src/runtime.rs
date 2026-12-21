@@ -2479,6 +2479,15 @@ impl<F: Future> Future for Narrowed<F> {
     }
 }
 
+pub(crate) fn off_thread(work: impl FnOnce() + Send + 'static) {
+    match Handle::try_current() {
+        Ok(runtime) => {
+            runtime.spawn_blocking(work);
+        }
+        Err(_) => work(),
+    }
+}
+
 /// Runs an async system callback under a [detached] scope so callers
 /// can't forget to set one up.
 ///
@@ -8489,7 +8498,6 @@ mod tests {
         );
     }
 
-    const PARKED_DISPATCH_JOB: &str = "sleep 600";
     const PARKED_DISPATCH_REPLY: &str = "finished while parked";
 
     enum ParkedWake {
@@ -8509,7 +8517,7 @@ mod tests {
         }
     }
 
-    /// The job outlives the test, so nothing but `wake` can end the park. The
+    /// The job stays alive until teardown, so only `wake` can end the park. The
     /// flag is what catches a lost wakeup: `.await` polls again regardless, and
     /// this loop used to find each of these by polling.
     #[test_case(ParkedWake::Cancel, Err(CANCELLED_MSG.to_owned()) ; "cancel")]
@@ -8532,7 +8540,7 @@ mod tests {
             let scope = TaskScope::new(&lua, cell);
             let owner = JobOwner::Task(lock_cell(scope.handle()).id);
             with_jobs(&lua, |store| {
-                store.start(JobSpec::new(owner.clone(), PARKED_DISPATCH_JOB))
+                store.start(JobSpec::new(owner.clone(), SLEEPING_JOB))
             })
             .unwrap();
             let (finish_tx, finish_rx) = oneshot::channel();
@@ -8569,6 +8577,7 @@ mod tests {
                 dispatch.await
             });
             drop(scope);
+            with_jobs(&lua, |store| assert!(store.is_empty(&owner)));
             drop(tx.send(reply.result));
         });
         let result = rx

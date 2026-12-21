@@ -454,7 +454,8 @@ pub(crate) fn create_async_table(lua: &Lua, plugin: Arc<str>) -> LuaResult<Table
             let insert_pos = (argc - 1).min(args_vec.len());
             args_vec.insert(insert_pos, Value::Function(callback));
 
-            fun.call::<()>(MultiValue::from_iter(args_vec))?;
+            fun.call_async::<()>(MultiValue::from_iter(args_vec))
+                .await?;
 
             let result = rx
                 .recv()
@@ -596,21 +597,27 @@ mod tests {
         assert_eq!(result, expected_pos as i64);
     }
 
-    #[tokio::test]
-    async fn await_returns_multivalue_from_callback() {
-        let (lua, _tbl) = setup();
-        let code = r#"
-            local function producer(cb)
-                cb("hello", 42, true)
-            end
-            return async_tbl.await(1, producer)
-        "#;
-        let results = lua.load(code).eval_async::<MultiValue>().await.unwrap();
-        let vals: Vec<Value> = results.into_vec();
-        assert_eq!(vals.len(), 3);
-        assert_eq!(vals[0].as_string().unwrap().to_string_lossy(), "hello");
-        assert_eq!(vals[1].as_integer().unwrap(), 42);
-        assert!(vals[2].as_boolean().unwrap());
+    #[test_case(false ; "synchronous_registration")]
+    #[test_case(true ; "yielding_registration")]
+    fn await_returns_multivalue_from_callback(yielding: bool) {
+        crate::test_support::runtime().block_on(async {
+            let (lua, _tbl) = setup();
+            lua.globals().set("yielding", yielding).unwrap();
+            let code = r#"
+                local function producer(cb)
+                    if yielding then async_tbl.sleep(0) end
+                    cb("hello", 42, true)
+                    cb("ignored")
+                end
+                return async_tbl.await(1, producer)
+            "#;
+            let results = lua.load(code).eval_async::<MultiValue>().await.unwrap();
+            let vals: Vec<Value> = results.into_vec();
+            assert_eq!(vals.len(), 3);
+            assert_eq!(vals[0].as_string().unwrap().to_string_lossy(), "hello");
+            assert_eq!(vals[1].as_integer().unwrap(), 42);
+            assert!(vals[2].as_boolean().unwrap());
+        });
     }
 
     /// A second call used to block the Lua thread for good.

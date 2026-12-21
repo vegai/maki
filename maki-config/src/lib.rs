@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU16;
@@ -17,6 +17,8 @@ use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::VariantArray;
 use thiserror::Error;
 use tracing::warn;
+
+static DOTENV_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub const PROJECT_DIR: &str = ".maki";
 const PERMISSIONS_FILE: &str = "permissions.toml";
@@ -2527,6 +2529,17 @@ pub fn load_env_files(project_config: &ProjectConfig) {
     load_env_files_with_global(paths::find_config_path(ENV_FILE).as_deref(), project_config);
 }
 
+pub fn inherited_env(name: &str) -> Option<String> {
+    if DOTENV_KEYS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(name)
+    {
+        return None;
+    }
+    std::env::var(name).ok()
+}
+
 fn load_env_files_with_global(global_env: Option<&Path>, project_config: &ProjectConfig) {
     let mut vars = HashMap::new();
     if let Some(path) = global_env {
@@ -2540,6 +2553,10 @@ fn load_env_files_with_global(global_env: Option<&Path>, project_config: &Projec
         if std::env::var_os(&key).is_none() {
             // SAFETY: single-threaded at startup, before any async runtime
             unsafe { std::env::set_var(&key, &value) };
+            DOTENV_KEYS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key);
         }
     }
 }
@@ -4469,6 +4486,10 @@ mod tests {
 
         assert_eq!(std::env::var(GLOBAL_ONLY).unwrap(), "global");
         assert_eq!(std::env::var(PROJECT_ONLY).unwrap(), "project");
+        assert_eq!(inherited_env(PROCESS_WINS).as_deref(), Some("process"));
+        for key in [GLOBAL_ONLY, PROJECT_ONLY, PROJECT_SHADOWS] {
+            assert_eq!(inherited_env(key), None);
+        }
         assert_eq!(std::env::var(PROJECT_SHADOWS).unwrap(), "project");
         assert_eq!(std::env::var(PROCESS_WINS).unwrap(), "process");
 

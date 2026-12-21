@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use maki_lua_macro::{lua_fn, lua_table};
+use maki_providers::process::find_program;
 use maki_storage::id::MakiId;
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
@@ -16,8 +17,8 @@ use crate::api::util::command::{UiAction, ui_roundtrip, ui_send};
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::jobs::{
-    CallbackUpdate, CallbackUpdates, JobCommand, JobEvent, JobOwner, JobSnapshot, JobSpec,
-    MAX_TAIL_LINES, Redirect, deliver_job_event,
+    CallbackUpdate, CallbackUpdates, JOB_NOT_FOUND_ERR, JobCommand, JobEvent, JobOwner,
+    JobSnapshot, JobSpec, MAX_TAIL_LINES, Redirect, STDIN_STREAM, deliver_job_event,
 };
 use crate::plugin_permissions::{Ceiling, Permission, PluginPermissions, require};
 use crate::runtime::{active_task_id, job_task_id, strip_traceback, with_jobs};
@@ -28,12 +29,16 @@ const NO_TASK_SCOPE_ERR: &str =
     "jobstart: no active task; use scope = \"plugin\" or { session = ... }";
 const TABLE_SCOPE_ERR: &str = "jobstart: table scope must be { session = <id> }";
 const SCOPE_TYPE_ERR: &str = "jobstart: scope must be \"task\", \"plugin\", or { session = <id> }";
-const JOB_NOT_FOUND_ERR: &str = "job: not found";
 const JOB_UNWAITABLE_ERR: &str = "jobwait: unknown job id or already waited";
 const JOB_WAIT_TIMEOUT_ERR: &str = "jobwait: timed out";
 const BLANK_NAME_ERR: &str = "jobstart: name must be non-blank";
 const EMPTY_ARGV_ERR: &str = "jobstart: argv table must not be empty";
 const CMD_TYPE_ERR: &str = "jobstart: cmd must be a shell string or an argv table";
+const STDIN_MODE_ERR: &str = "jobstart: stdin must be \"pipe\" or \"null\"";
+const STDIN_PIPE: &str = "pipe";
+const STDIN_NULL: &str = "null";
+const CHANCLOSE_STREAM_ERR: &str = "chanclose: you can close only \"stdin\"";
+const CHANSEND_DATA_ERR: &str = "chansend: data must be a string or a list";
 
 /// Run a command in the background. A string runs through `bash -c` on Unix
 /// and through [`agent.shell`](/docs/configuration/#agent) on Windows. A table
@@ -59,7 +64,18 @@ const CMD_TYPE_ERR: &str = "jobstart: cmd must be a shell string or an argv tabl
 ///   `{ "tail", "-F", path }`.
 /// @param opts table? Optional settings:
 ///   `cwd` (string?) working directory (tilde is expanded).
-///   `env` (table?) extra environment variables, `{ VAR = "value" }`.
+///   `env` (table?) environment variables, `{ VAR = "value" }`, added to
+///     maki's environment.
+///   `clear_env` (boolean?) use only `env` for the child environment
+///     (default false). Without an explicit `PATH`, the program (or the
+///     shell, for a string command) is resolved through maki's `PATH`.
+///   `guard` (boolean?) on Linux, stop remaining group members as soon as
+///     the leader exits, including descendants that keep the output pipes
+///     open, or when maki dies, even from SIGKILL. Elsewhere `jobstart`
+///     answers nil plus an error.
+///   `timeout_ms` (integer?) stop the process group after this many
+///     milliseconds, or at once for `0`. The deadline runs independently of
+///     Lua callbacks.
 ///   `on_stdout` (function?) called with `(job_id, line, "stdout", bytes)`
 ///     for each stdout line, the stream name third as in Neovim (which
 ///     passes a list of lines where maki passes one). `bytes` is the line's
@@ -67,10 +83,18 @@ const CMD_TYPE_ERR: &str = "jobstart: cmd must be a shell string or an argv tabl
 ///     the line was cut. Bytes that are not UTF-8 arrive as U+FFFD.
 ///   `on_stderr` (function?) called with `(job_id, line, "stderr", bytes)`
 ///     for each stderr line.
-///   `on_exit` (function?) called with `(job_id, code)` when the process finishes.
+///   `on_exit` (function?) called with
+///     `(job_id, code, "exit", timed_out, stderr_tail)` when the process
+///     stops. `timed_out` is true when the `timeout_ms` deadline stopped the
+///     job (on Unix, only while its leader still ran). `stderr_tail` holds up
+///     to the last 10 stderr lines, each cut to 4096 bytes plus a
+///     ` [truncated]` marker, even when `tail` is smaller.
 ///   `stdout` (string|false?) append stdout to this path, or `false` to
 ///     discard it.
 ///   `stderr` (string|false?) same for stderr; both may name one path.
+///   `stdin` (string?) `"pipe"` to write to the job with `chansend`.
+///     Defaults to `"null"`, no input. Neovim defaults to `"pipe"`, but a
+///     job that reads an open pipe with no data hangs.
 ///   `scope` (string|table?) job lifetime. `"task"` (default) ends the job
 ///     with the current call. `"plugin"` keeps it alive until the plugin
 ///     unloads or reloads. `{ session = "<id>" }` keeps it alive until that
@@ -125,6 +149,16 @@ fn jobstart(
         spec.on_stderr = callback_key(lua, opts, "on_stderr")?;
         spec.on_exit = callback_key(lua, opts, "on_exit")?;
         spec.shared = opts.opt_bool("shared").unwrap_or(false);
+        spec.clear_env = opts.opt_bool("clear_env").unwrap_or(false);
+        spec.guard = opts.opt_bool("guard").unwrap_or(false);
+        spec.timeout = opts.opt::<u64>("timeout_ms")?.map(Duration::from_millis);
+        spec.pipe_stdin = match opts.opt::<Value>("stdin").ok().flatten() {
+            None => false,
+            Some(Value::String(mode)) if mode == STDIN_PIPE || mode == STDIN_NULL => {
+                mode == STDIN_PIPE
+            }
+            Some(_) => return Err(mlua::Error::runtime(STDIN_MODE_ERR)),
+        };
         spec.ceiling = Ceiling::current_for(lua, &plugin);
         spec.stdout = parse_redirect(lua, opts, "stdout", spec.on_stdout.is_some(), &grants)?;
         spec.stderr = parse_redirect(lua, opts, "stderr", spec.on_stderr.is_some(), &grants)?;
@@ -213,6 +247,19 @@ fn job_name(opts: &Table) -> LuaResult<Option<String>> {
     Ok(name)
 }
 
+/// Check which child process controls this host supports before starting a job.
+///
+/// @return (table) Boolean fields `guard` and `clear_env` for `jobstart`.
+/// @example
+/// local can_guard = maki.fn.jobcapabilities().guard
+#[lua_fn(guard = Run)]
+fn jobcapabilities(lua: &Lua) -> LuaResult<Table> {
+    let capabilities = lua.create_table()?;
+    capabilities.set("guard", cfg!(target_os = "linux"))?;
+    capabilities.set("clear_env", true)?;
+    Ok(capabilities)
+}
+
 /// Find the live job of this plugin that `jobstart` registered under {name}.
 /// An exited job never answers, so `jobfind(...) or jobstart(...)` restarts a
 /// job that died instead of adopting its id. The name stays on the `joblist`
@@ -272,8 +319,9 @@ fn parse_scope(lua: &Lua, plugin: &Arc<str>, scope: Value) -> LuaResult<JobOwner
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @return (table|nil, string|nil) `{ id, command, name, pid, session, status,
-///   exit_code, elapsed_secs, stdout_lines, stderr_lines }`, or nil and
-///   an error. `status` is `"running"` or `"exited"`.
+///   exit_code, timed_out, elapsed_secs, stdout_lines, stderr_lines }`, or nil
+///   and an error. `status` is `"running"` or `"exited"`. `timed_out` is true
+///   once the job's own `timeout_ms` deadline stopped it.
 /// @example
 /// local info = maki.fn.jobinfo(id)
 #[lua_fn(guard = Run)]
@@ -290,7 +338,8 @@ fn jobinfo(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<Pair<Va
 ///
 /// Keys absent from {opts} leave the current callback alone. Attaching
 /// `on_exit` to a job that already exited still fires it once, with the
-/// recorded exit code, so a reload racing the exit cannot lose it.
+/// recorded exit code, timeout status and stderr tail, so a reload racing
+/// the exit cannot lose it.
 ///
 /// @param job_id integer Job id, e.g. from `joblist`.
 /// @param opts table `on_stdout`, `on_stderr`, `on_exit`: a function, or `false` to clear.
@@ -341,6 +390,97 @@ fn callback_update(lua: &Lua, opts: &Table, key: &str) -> LuaResult<CallbackUpda
     }
 }
 
+/// Write {data} to job {job_id}'s stdin. Start the job with `stdin = "pipe"`.
+/// Unlike `vim.fn.chansend`, an error returns nil and a message instead of 0.
+/// List items use newline separators. A newline inside an item becomes NUL.
+/// The final item has no newline suffix.
+///
+/// Each call is written whole, so two calls never mix. Data the job has not
+/// read yet waits in a queue, and once about 16 MiB waits, `chansend` waits
+/// for the job to read. `chanclose`, `jobstop`, or a job that closes its
+/// stdin or exits ends a waiting call with an error.
+///
+/// @param job_id integer Job id returned by `jobstart`.
+/// @param data string|integer|table Text to write, a number, or a list of
+///   strings and numbers.
+/// @return (integer?, string?) Bytes accepted, or nil and an error.
+/// @example
+/// local id = maki.fn.jobstart({ "cat" }, { stdin = "pipe" })
+/// maki.fn.chansend(id, "hello\n")
+/// maki.fn.chanclose(id, "stdin")
+/// maki.fn.jobwait(id)
+#[lua_fn(guard = Run)]
+async fn chansend(
+    lua: Lua,
+    #[ctx] plugin: Arc<str>,
+    job_id: u32,
+    data: Value,
+) -> LuaResult<Pair<usize>> {
+    let bytes = match data {
+        Value::String(text) => text.as_bytes().to_vec(),
+        Value::Integer(number) => number.to_string().into_bytes(),
+        Value::Number(number) => number.to_string().into_bytes(),
+        Value::Table(lines) => chansend_bytes(&lines)?,
+        _ => return Err(mlua::Error::runtime(CHANSEND_DATA_ERR)),
+    };
+    let task_id = active_task_id(&lua);
+    let writer = try_pair!(with_jobs(&lua, |store| store.stdin_writer(job_id, task_id, &plugin)));
+    Ok(pair(writer.send(bytes).await))
+}
+
+fn chansend_bytes(lines: &Table) -> LuaResult<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for (i, pair) in lines.pairs::<mlua::Integer, Value>().enumerate() {
+        let (key, line) = pair.map_err(|_| mlua::Error::runtime(CHANSEND_DATA_ERR))?;
+        if key != (i as mlua::Integer + 1) {
+            return Err(mlua::Error::runtime(CHANSEND_DATA_ERR));
+        }
+        if i > 0 {
+            bytes.push(b'\n');
+        }
+        match line {
+            Value::String(text) => bytes.extend(
+                text.as_bytes()
+                    .iter()
+                    .map(|&byte| if byte == b'\n' { b'\0' } else { byte }),
+            ),
+            Value::Integer(number) => bytes.extend(number.to_string().as_bytes()),
+            Value::Number(number) => bytes.extend(number.to_string().as_bytes()),
+            _ => return Err(mlua::Error::runtime(CHANSEND_DATA_ERR)),
+        }
+    }
+    Ok(bytes)
+}
+
+/// Close job {job_id}'s stdin, so the job reads end of file once it has read
+/// what `chansend` queued. Like `vim.fn.chanclose`, but only for the
+/// `"stdin"` stream: without a stream, Neovim closes every stream, while this
+/// closes stdin. The {stream} argument is kept, so a call written for Neovim
+/// works unchanged. A later `chansend` answers the no-pipe error.
+///
+/// @param job_id integer Job id returned by `jobstart`.
+/// @param stream string? `"stdin"`, which is also the default. Any other
+///   stream throws.
+/// @return (integer?, string?) `1`, as Neovim returns, or nil and an error.
+/// @example
+/// maki.fn.chanclose(id, "stdin")
+#[lua_fn(guard = Run)]
+fn chanclose(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    job_id: u32,
+    stream: Value,
+) -> LuaResult<Pair<i32>> {
+    match stream {
+        Value::Nil => {}
+        Value::String(stream) if stream == STDIN_STREAM => {}
+        _ => return Err(mlua::Error::runtime(CHANCLOSE_STREAM_ERR)),
+    }
+    let task_id = active_task_id(lua);
+    try_pair!(with_jobs(lua, |store| store.close_stdin(job_id, task_id, &plugin)));
+    Ok((Some(1), None))
+}
+
 /// List jobs this plugin can see, including exited session-owned jobs (so an
 /// id started before a reload stays findable). Rows identify the job; call
 /// `jobinfo` for tails. Pass a session id to list only that session's jobs:
@@ -351,7 +491,7 @@ fn callback_update(lua: &Lua, opts: &Table, key: &str) -> LuaResult<CallbackUpda
 ///
 /// @param session string? Session id filter.
 /// @return (table) array of `{ id, command, name, pid, session, status,
-///   exit_code, elapsed_secs }`.
+///   exit_code, timed_out, elapsed_secs }`.
 /// @example
 /// local jobs = maki.fn.joblist(maki.session.current())
 #[lua_fn(guard = Run)]
@@ -383,6 +523,7 @@ fn snapshot_table(lua: &Lua, snap: &JobSnapshot, tails: bool) -> LuaResult<Table
         },
     )?;
     row.set("exit_code", snap.exit_code)?;
+    row.set("timed_out", snap.timed_out)?;
     if tails {
         row.set(
             "stdout_lines",
@@ -439,12 +580,13 @@ fn jobforget(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
 }
 
 /// Wait for a job to finish and collect its output. Returns a result
-/// table with `stdout`, `stderr`, `exit_code`, and `truncated`. The output
-/// starts from the job's captured tail, which holds what was delivered before
-/// the wait, and a live job adds every line from then on. `truncated` says
-/// whether that tail had already lost a line by then (`tail` too small or 0,
-/// or the stream redirected away). It doesn't count lines cut by
-/// `max_line_bytes`: those still arrive, ending in `...`.
+/// table with `stdout`, `stderr`, `exit_code`, `timed_out`, and `truncated`.
+/// The output starts from the job's captured tail, which holds what was
+/// delivered before the wait, and a live job adds every line from then on.
+/// `truncated` says whether that tail had already lost a line by then (`tail`
+/// too small or 0, or the stream redirected away). It doesn't count lines cut
+/// by `max_line_bytes`: those still arrive, ending in `...`.
+/// `timed_out` is true when the job's own `timeout_ms` deadline stopped it.
 ///
 /// While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 /// callbacks fire as events arrive (like Neovim), so you can stream
@@ -455,8 +597,8 @@ fn jobforget(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param timeout_ms integer? Maximum wait in milliseconds (default 30000).
-/// @return (table?, string?) `{ stdout, stderr, exit_code, truncated }`, or
-///   nil plus an error on timeout or an unknown job.
+/// @return (table?, string?) `{ stdout, stderr, exit_code, timed_out,
+///   truncated }`, or nil plus an error on timeout or an unknown job.
 /// @example
 /// local id = maki.fn.jobstart("echo hello")
 /// local result, err = maki.fn.jobwait(id, 5000)
@@ -480,6 +622,7 @@ async fn jobwait(
             &snap.stdout_lines,
             &snap.stderr_lines,
             code,
+            snap.timed_out,
             snap.dropped_output,
         );
     }
@@ -496,7 +639,7 @@ async fn jobwait(
     let mut stdout_lines = snap.stdout_lines;
     let mut stderr_lines = snap.stderr_lines;
 
-    let exit_code = loop {
+    let (exit_code, timed_out) = loop {
         let event = tokio::select! {
             biased;
             event = lease.recv() => event,
@@ -515,7 +658,7 @@ async fn jobwait(
         match event {
             JobEvent::Stdout(line) => stdout_lines.push(line.text),
             JobEvent::Stderr(line) => stderr_lines.push(line.text),
-            JobEvent::Exit(code) => break code,
+            JobEvent::Exit(code, timed_out) => break (code, timed_out),
         }
     };
 
@@ -524,6 +667,7 @@ async fn jobwait(
         &stdout_lines,
         &stderr_lines,
         exit_code,
+        timed_out,
         snap.dropped_output,
     )
 }
@@ -535,12 +679,14 @@ fn wait_result(
     stdout: &[String],
     stderr: &[String],
     exit_code: i32,
+    timed_out: bool,
     truncated: bool,
 ) -> LuaResult<Pair<Table>> {
     let result = lua.create_table()?;
     result.set("stdout", stdout.join("\n"))?;
     result.set("stderr", stderr.join("\n"))?;
     result.set("exit_code", exit_code)?;
+    result.set("timed_out", timed_out)?;
     result.set("truncated", truncated)?;
     Ok((Some(result), None))
 }
@@ -564,6 +710,24 @@ fn executable(_lua: &Lua, name: String) -> LuaResult<i32> {
         .unwrap_or(false)
         || Path::new(&name).is_file();
     Ok(i32::from(found))
+}
+
+/// Return the full path of the program {name} runs as, found the way
+/// `execvp` would from maki's current directory, or `""` when there is none.
+/// Like `vim.fn.exepath`.
+///
+/// @param name string Program name (e.g. `"git"`) or a path to it.
+/// @return (string) Absolute path of the executable, or `""` if not found.
+/// @example
+/// local git = maki.fn.exepath("git")
+/// if git ~= "" then print("git at " .. git) end
+#[lua_fn(guard = FsRead)]
+fn exepath(_lua: &Lua, name: String) -> LuaResult<String> {
+    Ok(env::current_dir()
+        .ok()
+        .and_then(|cwd| find_program(&name, &cwd))
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_default())
 }
 
 /// Read the viewport of the focused chat transcript, like Neovim's
@@ -653,14 +817,22 @@ lua_table! {
     ), DOCS [
         jobstart(perms, plugin, grants), jobstop(perms, plugin), jobforget(perms, plugin),
         jobwait(perms, plugin), jobinfo(perms, plugin), joblist(perms, plugin),
-        jobattach(perms, plugin), jobfind(perms, plugin),
-        executable(perms),
+        jobattach(perms, plugin), jobfind(perms, plugin), jobcapabilities(perms),
+        chansend(perms, plugin), chanclose(perms, plugin),
+        executable(perms), exepath(perms),
         winsaveview(tx), winrestview(tx), mode,
     ]
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs::{self, Permissions};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use tempfile::TempDir;
+
     use super::*;
     use crate::api::util::command::{NO_UI_ERR, WinView};
     use futures::FutureExt;
@@ -671,6 +843,47 @@ mod tests {
     /// Can't exit while a test runs, so only the code under test ends it.
     const SLEEPING_JOB: &str = "sleep 600";
     const LONG_WAIT_MS: u64 = 600_000;
+    const MISSING_PROGRAM: &str = "maki-test-no-such-program";
+    #[cfg(unix)]
+    const SHELL: &str = "sh";
+    #[cfg(unix)]
+    const TEST_PROGRAM: &str = "tool";
+    #[cfg(unix)]
+    const EXECUTABLE_MODE: u32 = 0o755;
+    #[cfg(unix)]
+    const PLAIN_MODE: u32 = 0o644;
+
+    fn exepath_of(name: &str) -> String {
+        let lua = Lua::new();
+        let t = lua.create_table().unwrap();
+        exepath__register(&t, &lua, &PluginPermissions::trusted()).unwrap();
+        t.get::<Function>("exepath").unwrap().call(name).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exepath_finds_a_program_on_path() {
+        let found = exepath_of(SHELL);
+        assert!(Path::new(&found).is_absolute(), "{found:?}");
+        assert!(Path::new(&found).ends_with(SHELL), "{found:?}");
+    }
+
+    #[test]
+    fn exepath_answers_empty_for_a_missing_program() {
+        assert_eq!(exepath_of(MISSING_PROGRAM), "");
+    }
+
+    #[cfg(unix)]
+    #[test_case::test_case(EXECUTABLE_MODE, true ; "executable_file")]
+    #[test_case::test_case(PLAIN_MODE, false ; "non_executable_file")]
+    fn exepath_finds_a_file_only_when_it_runs(mode: u32, runs: bool) {
+        let dir = TempDir::new().unwrap();
+        let program = dir.path().join(TEST_PROGRAM);
+        fs::write(&program, "").unwrap();
+        fs::set_permissions(&program, Permissions::from_mode(mode)).unwrap();
+        let path = program.to_str().unwrap();
+        assert_eq!(exepath_of(path), if runs { path } else { "" });
+    }
 
     fn lua_with_view(tx: Option<UnboundedSender<UiAction>>) -> Lua {
         let lua = Lua::new();
@@ -689,6 +902,35 @@ mod tests {
         let (val, err): (Value, Option<String>) = lua.load(code).eval_async().await.unwrap();
         assert!(val.is_nil());
         assert_eq!(err.as_deref(), Some(NO_UI_ERR));
+    }
+
+    #[test]
+    fn chansend_accepts_an_empty_list() {
+        let lua = Lua::new();
+        let empty = lua.create_table().unwrap();
+        assert!(chansend_bytes(&empty).unwrap().is_empty());
+    }
+
+    #[test_case::test_case("return { [2] = 'b' }" ; "missing_first_item")]
+    #[test_case::test_case("return { [0] = 'a' }" ; "zero_index")]
+    #[test_case::test_case("return { [1] = 'a', [3] = 'c' }" ; "hole_in_the_middle")]
+    #[test_case::test_case("return { key = 'x' }" ; "a_map")]
+    #[test_case::test_case("return { [1] = 'a', key = 'b' }" ; "mixed")]
+    fn chansend_rejects_tables_that_are_not_a_list(source: &str) {
+        let lua = Lua::new();
+        let lines = lua.load(source).eval::<Table>().unwrap();
+        let err = chansend_bytes(&lines).unwrap_err();
+        assert!(err.to_string().contains(CHANSEND_DATA_ERR), "{err:?}");
+    }
+
+    #[test]
+    fn chansend_sends_a_list_as_bytes() {
+        let lua = Lua::new();
+        let lines = lua
+            .load("return { 'first', 42, 'a\\nb' }")
+            .eval::<Table>()
+            .unwrap();
+        assert_eq!(chansend_bytes(&lines).unwrap(), b"first\n42\na\0b");
     }
 
     #[tokio::test]

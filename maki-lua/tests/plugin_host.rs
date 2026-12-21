@@ -349,6 +349,20 @@ const JOB_BAD_CWD: &str = "~/definitely/not/a/dir";
 const JOB_BAD_CWD_ERR_PREFIX: &str = "cwd is not a directory: ";
 const JOB_UNKNOWN_ID: u32 = 999_999;
 const JOBWAIT_UNKNOWN_ERR: &str = "jobwait: unknown job id or already waited";
+const NO_STDIN_ERR: &str = "job: stdin is not an open pipe";
+const JOB_NOT_FOUND_ERR: &str = "job: not found";
+#[cfg(unix)]
+const JOB_THAT_COMPLETES: &str = "true";
+#[cfg(unix)]
+const JOB_THAT_WAITS: &str = "sleep 30";
+#[cfg(unix)]
+const NO_DEADLINE: &str = "nil";
+#[cfg(unix)]
+const EXPIRED_DEADLINE_MS: &str = "0";
+#[cfg(unix)]
+const UNREACHED_DEADLINE_MS: &str = "30000";
+const CHANCLOSE_STREAM_ERR: &str = "chanclose: you can close only \"stdin\"";
+const STDIN_MODE_ERR: &str = "jobstart: stdin must be \"pipe\" or \"null\"";
 const NIL_WITHOUT_JOBS_ERR: &str =
     "handler returned nil without calling ctx:finish() or starting jobs";
 const FINISH_CALLED_TWICE_ERR: &str = "ctx:finish() already called";
@@ -2184,6 +2198,59 @@ fn async_job_on_exit_receives_exit_code() {
     assert_eq!(out, "code=42");
 }
 
+#[cfg(unix)]
+#[test_case::test_case(JOB_THAT_COMPLETES, NO_DEADLINE, false ; "completed")]
+#[test_case::test_case(JOB_THAT_COMPLETES, UNREACHED_DEADLINE_MS, false ; "completed_before_its_deadline")]
+#[test_case::test_case(JOB_THAT_WAITS, EXPIRED_DEADLINE_MS, true ; "timed_out")]
+fn jobwait_and_reattached_callbacks_preserve_timeout_status(
+    command: &str,
+    timeout: &str,
+    timed_out: bool,
+) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let session = MakiId::generate();
+    let _mailbox = SessionMailbox::register(session);
+    let source = format!(
+        r#"
+maki.api.register_tool({{
+    name = "wait_timeout",
+    description = "timeout status survives waiting and reattachment",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        local original
+        local id = maki.fn.jobstart("{command}", {{
+            scope = {{ session = "{session}" }},
+            timeout_ms = {timeout},
+            on_exit = function(_, _, _, expired) original = expired end,
+        }})
+        local first = assert(maki.fn.jobwait(id))
+        local second = assert(maki.fn.jobwait(id))
+        local replay = maki.async.await(1, function(done)
+            assert(maki.fn.jobattach(id, {{
+                on_exit = function(_, _, _, expired) done(expired) end,
+            }}))
+        end)
+        return table.concat({{
+            tostring(first.timed_out), tostring(second.timed_out),
+            tostring(original), tostring(replay),
+            tostring(assert(maki.fn.jobinfo(id)).timed_out),
+            tostring(assert(maki.fn.joblist("{session}"))[1].timed_out),
+        }}, ":")
+    end,
+}})
+"#
+    );
+    host.load_source("deadline", &source).unwrap();
+    let expected = [timed_out; 6].map(|expired| expired.to_string()).join(":");
+    assert_eq!(
+        exec_tool(&reg, "wait_timeout", json!({})).unwrap(),
+        expected
+    );
+    end_session(&host, session, SessionEndReason::Shutdown);
+}
+
 #[test]
 fn jobwait_fires_callbacks_while_waiting() {
     let out = run_handler(
@@ -2202,6 +2269,176 @@ fn jobwait_fires_callbacks_while_waiting() {
     )
     .unwrap();
     assert_eq!(out, "a,b exit=7 stdout=a,b");
+}
+
+fn stdin_probe(name: &str, body: &str) -> String {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "{name}",
+            description = "job stdin probe",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                {body}
+            end
+        }})"#,
+    );
+    host.load_source(name, &src).unwrap();
+    exec_tool(&reg, name, json!({})).unwrap()
+}
+
+#[test_case::test_case(r#"{ "hello", "world" }"#, "11", "hello\nworld" ; "a_list_of_lines")]
+#[test_case::test_case("42", "2", "42" ; "a_number")]
+fn chansend_and_chanclose_feed_a_job(payload: &str, written: &str, stdout: &str) {
+    let out = stdin_probe(
+        "job_stdin",
+        &format!(
+            r#"
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "pipe" }})
+                local written, write_err = maki.fn.chansend(id, {payload})
+                local closed, close_err = maki.fn.chanclose(id, "stdin")
+                local result = maki.fn.jobwait(id)
+                return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                    .. tostring(closed) .. "|" .. tostring(close_err) .. "|" .. result.stdout
+            "#
+        ),
+    );
+    assert_eq!(out, format!("{written}|nil|1|nil|{stdout}"));
+}
+
+#[test]
+fn chansend_without_a_pipe_returns_err() {
+    let out = stdin_probe(
+        "job_stdin_null",
+        r#"
+            local id = maki.fn.jobstart({ "cat" }, { stdin = "null" })
+            local written, write_err = maki.fn.chansend(id, "x")
+            local closed, close_err = maki.fn.chanclose(id, "stdin")
+            maki.fn.jobstop(id)
+            return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                .. tostring(closed) .. "|" .. tostring(close_err)
+        "#,
+    );
+    let expected = format!("nil|{NO_STDIN_ERR}|nil|{NO_STDIN_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn chansend_and_chanclose_reject_an_unknown_job() {
+    let out = stdin_probe(
+        "stdin_unknown",
+        &format!(
+            r#"
+                local written, write_err = maki.fn.chansend({JOB_UNKNOWN_ID}, "x")
+                local closed, close_err = maki.fn.chanclose({JOB_UNKNOWN_ID})
+                return tostring(written) .. "|" .. tostring(write_err) .. "|"
+                    .. tostring(closed) .. "|" .. tostring(close_err)
+            "#
+        ),
+    );
+    let expected = format!("nil|{JOB_NOT_FOUND_ERR}|nil|{JOB_NOT_FOUND_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test_case::test_case(r#""inherit""# ; "unknown_mode")]
+#[test_case::test_case("42" ; "non_string")]
+fn jobstart_rejects_an_invalid_stdin_value(value: &str) {
+    let out = stdin_probe(
+        "job_stdin_bad",
+        &format!(
+            r#"
+                local ok, err = pcall(maki.fn.jobstart, {{ "cat" }}, {{ stdin = {value} }})
+                return tostring(ok) .. "|" .. tostring(err)
+            "#
+        ),
+    );
+    assert!(out.starts_with("false|"), "got: {out}");
+    assert!(out.contains(STDIN_MODE_ERR), "got: {out}");
+}
+
+/// The point of a stdin pipe: a job outlives the call that started it, and a
+/// later call of the same plugin feeds it and sees the reply.
+#[cfg(unix)]
+#[test]
+fn chansend_feeds_a_plugin_job_from_a_later_call() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"local job
+local seen = {{}}
+maki.api.register_tool({{
+    name = "open_pipe",
+    description = "starts a plugin job that echoes its stdin",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        job = maki.fn.jobstart('while IFS= read -r line; do printf "got: %s\n" "$line"; done', {{
+            scope = "plugin",
+            stdin = "pipe",
+            on_stdout = function(_, line) seen[#seen + 1] = line end,
+        }})
+        return job and "opened" or "failed"
+    end,
+}})
+maki.api.register_tool({{
+    name = "feed_pipe",
+    description = "writes to the job the first call left running",
+    schema = {MINIMAL_SCHEMA},
+    audiences = {{ "main" }},
+    handler = function()
+        local written, err = maki.fn.chansend(job, "hello\n")
+        maki.fn.chanclose(job)
+        maki.fn.jobwait(job)
+        return tostring(written) .. "|" .. tostring(err) .. "|" .. table.concat(seen, ",")
+    end,
+}})"#,
+    );
+    host.load_source("pipe_job", &src).unwrap();
+    assert_eq!(
+        exec_tool(&reg, "open_pipe", serde_json::json!({})).unwrap(),
+        "opened"
+    );
+    assert_eq!(
+        exec_tool(&reg, "feed_pipe", serde_json::json!({})).unwrap(),
+        "6|nil|got: hello"
+    );
+}
+
+#[test]
+fn chanclose_defaults_to_stdin_and_a_second_close_errors() {
+    let out = stdin_probe(
+        "job_close_twice",
+        r#"
+            local id = maki.fn.jobstart({ "cat" }, { stdin = "pipe" })
+            maki.fn.chansend(id, "a")
+            local closed = maki.fn.chanclose(id)
+            local again, err = maki.fn.chanclose(id)
+            maki.fn.jobstop(id)
+            return tostring(closed) .. "|" .. tostring(again) .. "|" .. tostring(err)
+        "#,
+    );
+    let expected = format!("1|nil|{NO_STDIN_ERR}");
+    assert_eq!(out, expected);
+}
+
+#[test_case::test_case(r#""stdout""# ; "another_stream")]
+#[test_case::test_case("42" ; "not_a_string")]
+fn chanclose_throws_for_any_stream_but_stdin(stream: &str) {
+    let out = stdin_probe(
+        "job_close_wrong_type",
+        &format!(
+            r#"
+                local id = maki.fn.jobstart({{ "cat" }}, {{ stdin = "pipe" }})
+                local ok, err = pcall(maki.fn.chanclose, id, {stream})
+                maki.fn.jobstop(id)
+                return tostring(ok) .. "|" .. tostring(err)
+            "#
+        ),
+    );
+    assert!(out.starts_with("false|"), "got: {out}");
+    assert!(out.contains(CHANCLOSE_STREAM_ERR), "got: {out}");
 }
 
 #[test]
@@ -3415,7 +3652,6 @@ maki.api.register_tool({{
 fn jobattach_re_arms_session_jobs_a_reload_dropped() {
     const EXIT_CODE: i32 = 3;
     const ATTACHED: &str = "attached";
-    const NOT_FOUND: &str = "job: not found";
     // Status of the doomed job, whether ticks arrived, and the codes seen.
     const BEFORE_ATTACH: &str = "exited|false|";
     let reg = fresh_registry();
@@ -3505,7 +3741,10 @@ maki.api.register_tool({{
 "#
     );
     host.load_source("spy", &spy).unwrap();
-    assert_eq!(exec_tool(&reg, "spy_attach", json!({})).unwrap(), NOT_FOUND);
+    assert_eq!(
+        exec_tool(&reg, "spy_attach", json!({})).unwrap(),
+        JOB_NOT_FOUND_ERR
+    );
 
     end_session(&host, session, SessionEndReason::Shutdown);
 }
