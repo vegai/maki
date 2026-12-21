@@ -1,4 +1,5 @@
 mod acp;
+mod external;
 mod migrate;
 mod session;
 mod subcmd;
@@ -89,7 +90,7 @@ async fn load_plugins(
         .collect();
     warnings.extend(legacy_warnings);
 
-    let config = build_config(
+    let mut config = build_config(
         host,
         &|host: &PluginHost| {
             let mut names = discovered_names.clone();
@@ -134,6 +135,12 @@ async fn load_plugins(
     // still sees the generation that was serving, so a `/reload` never opens a
     // window in which a registered provider answers "unknown".
     maki_providers::plugin::commit_load();
+
+    if let Some(model) = &mut config.provider.default_model
+        && let Some(selector) = host.event_handle().model_alias(model, true).await?
+    {
+        *model = selector;
+    }
 
     Ok((config, sanitize_warnings(&warnings)))
 }

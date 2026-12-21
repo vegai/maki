@@ -68,7 +68,7 @@ Options:
           Run plugin Lua on the interpreter with full debug info (no native codegen)
 
       --yolo
-          Skip all permission prompts (allow everything)
+          Start in YOLO mode. Deny rules and CLI checkout import confirmations still apply
 
       --trust
           Load shared project `.maki` config for this run without asking and without recording an answer. For containers and CI, where the state directory is thrown away anyway. Only use it on a project you trust

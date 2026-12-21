@@ -7,6 +7,7 @@ use std::str::FromStr;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use maki_agent::session::{Resumed, StoredSession};
+use maki_providers::model::ExecutionTarget;
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
 use maki_storage::sessions::{SessionClaim, SessionError};
@@ -44,6 +45,47 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    pub fn from_open(open: OpenSession) -> Self {
+        Self {
+            id: open.session.id.into(),
+            start_type: maki_otel::emit::START_RESUME,
+            claim: open.claim,
+            session: Some(open.session),
+        }
+    }
+
+    pub fn session_model(&self) -> Option<&str> {
+        self.session.as_ref().map(|session| session.model.as_str())
+    }
+
+    pub fn external_agent(&self, cli: &Cli) -> Result<Option<String>> {
+        let selected = cli.agent.as_deref();
+        let stored = self.session.as_ref().map(|session| {
+            session
+                .meta
+                .external
+                .as_ref()
+                .map_or("native", |e| e.identity.agent.as_str())
+        });
+        if let (Some(name), Some(previous)) = (selected, stored)
+            && name != previous
+        {
+            return Err(eyre!(
+                "session belongs to {previous}, cannot open with {name}"
+            ));
+        }
+        match stored.or(selected) {
+            None | Some("native") if cli.agent_profile.is_some() => {
+                Err(eyre!("--agent-profile requires an external agent"))
+            }
+            None | Some("native") => Ok(None),
+            Some(name) => {
+                cli.check_external()?;
+                Ok(Some(name.to_owned()))
+            }
+        }
+    }
+
     /// A session no flag asked for: the replacement tab `/reload` opens when a
     /// reload closed the last one. Minting the id here keeps every session id
     /// in the process coming from the same place, claim included.
@@ -95,12 +137,27 @@ enum Source {
 }
 
 impl Source {
-    fn from_flags(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Option<Self>> {
+    fn from_flags(
+        cli: &Cli,
+        cwd: &str,
+        storage: &StateDir,
+        plugin: Option<&str>,
+    ) -> Result<Option<Self>> {
         if let Some(raw) = &cli.resume {
             return parse_id(raw).map(|reference| Some(Self::Named(reference)));
         }
         if !cli.continue_session {
             return Ok(None);
+        }
+        if let Some(agent) = cli.agent.as_deref() {
+            let profile = cli.agent_profile.as_deref();
+            let id = StoredSession::latest_for_agent(cwd, agent, plugin, profile, storage)?
+                .ok_or_else(|| {
+                    eyre!(
+                        "No matching {agent} session in this directory. Drop -c to start a new one."
+                    )
+                })?;
+            return Ok(Some(Self::Latest(id)));
         }
         match StoredSession::latest_id(cwd, storage) {
             Ok(Some(id)) => return Ok(Some(Self::Latest(id))),
@@ -129,9 +186,16 @@ impl Source {
     /// parse. A busy one is intact and just belongs to someone else, and
     /// quietly opening another session would hide that. A session named by id
     /// has to open or fail loudly.
-    fn unreadable(&self, e: SessionError) -> Result<()> {
+    fn unreadable(&self, cli: &Cli, e: SessionError) -> Result<()> {
         match self {
-            Self::Latest(_) if !e.is_busy() => {
+            Self::Latest(_)
+                if cli.agent.is_none()
+                    && !e.is_busy()
+                    && !matches!(
+                        e,
+                        SessionError::ExternalIdentity | SessionError::IdMismatch { .. }
+                    ) =>
+            {
                 tracing::warn!(error = %e, "{LATEST_UNREADABLE}");
                 Ok(())
             }
@@ -151,8 +215,17 @@ impl Source {
 ///
 /// A run claims only the id it writes. The source of a copy is read without a
 /// claim, so another run holding it open does not stop the copy.
-pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
-    let source = Source::from_flags(cli, cwd, storage)?;
+pub fn resolve(
+    cli: &Cli,
+    cwd: &str,
+    storage: &StateDir,
+    external_spec: Option<&str>,
+) -> Result<Resolved> {
+    let plugin = match external_spec.map(ExecutionTarget::parse).transpose()? {
+        Some(ExecutionTarget::External { plugin, .. }) => Some(plugin),
+        _ => None,
+    };
+    let source = Source::from_flags(cli, cwd, storage, plugin)?;
     // `--fork-session` promises to leave the original alone, so its transcript
     // is never a candidate to write over, however the id lands.
     let in_place = source
@@ -167,7 +240,14 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
     if continues_in_place(in_place.as_ref(), &id) {
         match StoredSession::claim_and_load(id.id(), storage) {
             Ok((mut session, claim)) => {
-                session.set_cwd(cwd.to_owned());
+                if let (Some(spec), Some(meta)) = (external_spec, &session.meta.external)
+                    && !meta.identity.owns(spec)
+                {
+                    return Err(eyre!("The selected model {spec} does not own this session"));
+                }
+                if session.meta.external.is_none() {
+                    session.set_cwd(cwd.to_owned());
+                }
                 return Ok(Resolved {
                     id,
                     start_type: source.start_type(),
@@ -175,7 +255,7 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
                     session: Some(session),
                 });
             }
-            Err(e) => source.unreadable(e)?,
+            Err(e) => source.unreadable(cli, e)?,
         }
         return unwritten(target_id(cli, None)?, cli.fork_session, storage);
     }
@@ -184,9 +264,14 @@ pub fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
     // onto its own source id fails as an id already in use.
     let claim = claim_unused(&id, cli.fork_session, storage)?;
     let session = match StoredSession::read_only(source.reference().id(), storage) {
-        Ok(session) => Some(copy(session, &claim, cwd, storage)?),
+        Ok(session) => {
+            if cli.agent.as_deref().is_some_and(|name| name != "native") {
+                return Err(eyre!("cannot copy a session into an external agent"));
+            }
+            Some(copy(session, &claim, cwd, storage)?)
+        }
         Err(e) => {
-            source.unreadable(e)?;
+            source.unreadable(cli, e)?;
             None
         }
     };
@@ -282,14 +367,18 @@ mod tests {
 
     use clap::Parser;
     use maki_providers::{Message, TokenUsage};
-    use maki_storage::sessions::SESSIONS_DIR;
+    use maki_storage::sessions::{ExternalIdentity, ExternalMeta, SESSIONS_DIR};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
-    use super::*;
+    use super::{
+        BUSY_HINT, Cli, ID_IN_USE, ID_IN_USE_FORK_HINT, ID_IN_USE_HINT, MakiId, Resolved, Result,
+        SessionClaim, StateDir, StoredSession,
+    };
 
     const STORED_SPEC: &str = "zai/glm-4.6";
     const DECOY_SPEC: &str = "openai/gpt-5";
+    const EXTERNAL_SPEC: &str = "@global/init.lua/vibe";
     const STORED_MESSAGE: &str = "the turn the stored session already had";
     const DECOY_MESSAGE: &str = "an older session in the same directory";
     const MALFORMED_SESSION_ID: &str = "not-a-session-id";
@@ -309,6 +398,10 @@ mod tests {
     const HEX_SESSION_ID: &str = "01965087-4c71-7f00-8000-0000000000aa";
     const SPELLING: &str = "the reported id must keep the spelling the caller sent";
     const ORIGINAL_FREE: &str = "a fork holds its copy, not the session it copied";
+
+    fn resolve(cli: &Cli, cwd: &str, storage: &StateDir) -> Result<Resolved> {
+        super::resolve(cli, cwd, storage, None)
+    }
 
     fn empty_storage() -> (TempDir, StateDir, String) {
         let dir = tempdir().expect("tempdir");
@@ -365,6 +458,79 @@ mod tests {
             )
             .collect();
         Cli::parse_from(owned)
+    }
+
+    #[test_case(None; "agent_name")]
+    #[test_case(Some(EXTERNAL_SPEC); "canonical_model")]
+    fn continue_matching_agent(spec: Option<&str>) {
+        let (_dir, storage, cwd) = empty_storage();
+        let agent = "vibe";
+        let profile = "read";
+        let save_external = |plugin: &str, selected: &str| {
+            let mut session = StoredSession::new("", &cwd);
+            session.meta.external = Some(ExternalMeta {
+                identity: ExternalIdentity {
+                    agent: agent.into(),
+                    plugin: plugin.into(),
+                    profile: selected.into(),
+                    ..Default::default()
+                },
+                project: cwd.clone(),
+                status: "completed".into(),
+                remote_id: Some("private-id".into()),
+                ..Default::default()
+            });
+            session.push_message(Message::user(STORED_MESSAGE.to_owned()));
+            let claim = SessionClaim::acquire(session.id, &storage).unwrap();
+            session.save(&claim, &storage).unwrap();
+            session.id
+        };
+        let flags = cli(
+            &["--agent", agent, "--agent-profile", profile, "-c"],
+            MakiId::generate(),
+        );
+        let latest = || super::resolve(&flags, &cwd, &storage, spec);
+        assert!(latest().is_err());
+        let expected = save_external("global/init.lua", profile);
+        save_external("global/init.lua", "code");
+        let native = save_session(&storage, &cwd, DECOY_SPEC, DECOY_MESSAGE);
+        StoredSession::list(&cwd, &storage).unwrap();
+        let selected = latest().unwrap();
+        assert_eq!(selected.id.id(), expected);
+        assert_eq!(
+            selected.external_agent(&flags).unwrap().as_deref(),
+            Some(agent)
+        );
+        assert!(latest().is_err());
+        assert_eq!(
+            resolve(&cli(&["-c"], native), &cwd, &storage)
+                .unwrap()
+                .id
+                .id(),
+            native
+        );
+        let named = cli(&["--agent", agent, "-r", ID_PLACEHOLDER], native);
+        assert!(
+            resolve(&named, &cwd, &storage)
+                .unwrap()
+                .external_agent(&named)
+                .is_err()
+        );
+        drop(selected);
+        let replacement = save_external("replacement", profile);
+        let named = cli(&["--agent", agent, "-r", ID_PLACEHOLDER], replacement);
+        assert_eq!(
+            super::resolve(&named, &cwd, &storage, spec).is_err(),
+            spec.is_some()
+        );
+        assert_eq!(
+            latest().unwrap().id.id(),
+            if spec.is_some() {
+                expected
+            } else {
+                replacement
+            }
+        );
     }
 
     fn user_texts(resolved: &Resolved) -> Vec<&str> {

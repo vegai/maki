@@ -92,6 +92,7 @@ pub enum UsagePeriod {
 // one. `--fork-session` requires it, since forking nothing used to start a
 // blank session.
 #[command(group = ArgGroup::new("loaded").args(["continue_session", "resume"]))]
+#[command(group = ArgGroup::new("driver").args(["agent", "model"]).multiple(true))]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -103,6 +104,12 @@ pub struct Cli {
     /// Attach an image to the prompt in --print mode as vision content (repeatable)
     #[arg(long = "image", value_name = "PATH")]
     pub images: Vec<PathBuf>,
+
+    #[arg(long, value_name = "NAME", hide = true)]
+    pub agent: Option<String>,
+
+    #[arg(long, hide = true, requires = "driver", value_name = "PROFILE", hide_possible_values = true, value_parser = ["read", "code"])]
+    pub agent_profile: Option<String>,
 
     /// Model spec (provider/model-id). Defaults to last used model, then configured default_model, then auto-detected
     #[arg(short, long)]
@@ -149,7 +156,7 @@ pub struct Cli {
     #[arg(long)]
     pub no_jit: bool,
 
-    /// Skip all permission prompts (allow everything)
+    /// Start in YOLO mode. Deny rules and CLI checkout import confirmations still apply
     #[arg(long, alias = "dangerously-skip-permissions")]
     pub yolo: bool,
 
@@ -264,8 +271,44 @@ fn parse_budget_usd(value: &str) -> Result<f64> {
 }
 
 impl Cli {
-    pub fn warn_ignored_flags(&self) {
-        let ignored = [
+    pub fn check_external(&self) -> Result<()> {
+        if self.print && self.agent_profile.as_deref().is_some_and(|p| p != "read") {
+            bail!("external coding requires a qualified sandbox and reviewed import");
+        }
+        if self.model.is_some() {
+            bail!("choose either --agent or --model");
+        }
+        self.check_external_switch()
+    }
+
+    pub fn check_external_switch(&self) -> Result<()> {
+        if self.is_sdk_mode()
+            || !matches!(self.output_format, OutputFormat::Text)
+            || self.no_plugins
+            || (self.print && self.yolo)
+            || self.verbose
+            || self.system_prompt.is_some()
+            || self.append_system_prompt.is_some()
+            || !self.images.is_empty()
+            || self.max_turns.is_some()
+            || self.max_budget_usd.is_some()
+            || !self.allowed_tools.is_empty()
+            || !self.disallowed_tools.is_empty()
+            || self.permission_mode.is_some()
+            || self.permission_prompt_tool.is_some()
+            || self.include_partial_messages
+            || self.background_timeout.is_some()
+            || self.ignored_flags().any(|(_, set)| set)
+        {
+            bail!(
+                "CLI models support plain text without native model, tool, permission, system or budget overrides"
+            );
+        }
+        Ok(())
+    }
+
+    fn ignored_flags(&self) -> impl Iterator<Item = (&'static str, bool)> {
+        [
             ("fallback-model", self.fallback_model.is_some()),
             ("settings", self.settings.is_some()),
             ("setting-sources", self.setting_sources.is_some()),
@@ -280,9 +323,13 @@ impl Cli {
             ("json-schema", self.json_schema.is_some()),
             ("thinking", self.thinking.is_some()),
             ("thinking-display", self.thinking_display.is_some()),
-        ];
-        for (flag, set) in &ignored {
-            if *set {
+        ]
+        .into_iter()
+    }
+
+    pub fn warn_ignored_flags(&self) {
+        for (flag, set) in self.ignored_flags() {
+            if set {
                 eprintln!("warning: --{flag} is accepted but ignored");
             }
         }
@@ -337,9 +384,19 @@ impl Cli {
     /// `--verbose` stay out, because Claude Code wrappers pass them on every
     /// path. `every_visible_flag_is_placed` makes each new flag pick a side,
     /// and the matrix in `site/docs/content/cli/_index.md` is a copy by hand.
-    fn scoped_flags(&self) -> [ScopedFlag; 6] {
+    fn scoped_flags(&self) -> [ScopedFlag; 8] {
         let host_prompt = self.host_prompt();
         [
+            ScopedFlag {
+                name: "agent",
+                set: self.agent.is_some(),
+                paths: &[RunPath::Tui, RunPath::Print],
+            },
+            ScopedFlag {
+                name: "agent-profile",
+                set: self.agent_profile.is_some(),
+                paths: &[RunPath::Tui, RunPath::Print],
+            },
             ScopedFlag {
                 name: "system-prompt",
                 set: host_prompt.replaces(),
@@ -781,6 +838,13 @@ mod tests {
         assert_eq!(checked.err().map(|e| e.flag), rejected);
     }
 
+    #[test_case(&["--yolo"] => true; "interactive")]
+    #[test_case(&["-p", "--yolo"] => false; "headless")]
+    #[test_case(&["-p"] => true; "plain_read")]
+    fn cli_model_permission_mode(args: &[&str]) -> bool {
+        parse(args).check_external_switch().is_ok()
+    }
+
     #[test]
     fn every_visible_flag_is_placed() {
         let scoped = parse(&[]).scoped_flags().map(|flag| flag.name);
@@ -800,7 +864,12 @@ mod tests {
             );
         }
         for name in scoped.iter().chain(UNGUARDED_FLAGS) {
-            assert!(flags.contains(name), "--{name} is not a flag");
+            assert!(
+                command
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some(*name)),
+                "--{name} is not a flag"
+            );
         }
     }
 }

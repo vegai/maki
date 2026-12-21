@@ -596,7 +596,12 @@ pub async fn models(
     trust_mode: TrustMode,
 ) -> Result<()> {
     // Model listing calls plugin hooks, so the host outlives the fetch.
-    let (_host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    for agent in host.event_handle().external_agents().await? {
+        if let Some(spec) = agent.public_model(&config.provider.model_policy) {
+            println!("{spec}");
+        }
+    }
 
     let mut refresh_failure = None;
     if refresh {

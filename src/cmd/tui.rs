@@ -6,17 +6,25 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, bail};
 
 use maki_agent::command::{self, CustomCommand};
+use maki_agent::external::{Descriptor, READ};
+use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
 use maki_config::{
     Config, ProjectConfig, install_context_ceiling, load_env_files, load_permissions,
 };
-use maki_lua::{InitFiles, Interaction, PackPlan, PackReport, PluginHost};
-use maki_providers::model::Model;
+use maki_lua::{InitFiles, Interaction, PackPlan, PluginHost};
+use maki_providers::model::{EXTERNAL_PREFIX, ExecutionTarget, Model};
+use maki_providers::provider::startup_model_specs;
+use maki_providers::spec::Owner;
 use maki_storage::StateDir;
+use maki_storage::model::read_model;
+use maki_ui::external::{
+    Handoff, InitialModel, Reopen, Selection, choose_initial_model, session_owner,
+};
 use maki_ui::{OpenSession, RunOutcome};
 
 use crate::cli::Cli;
@@ -74,7 +82,7 @@ impl Drop for Teardown {
     }
 }
 
-fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
+pub(super) fn discover_commands(disable: bool, cwd: &Path) -> Vec<CustomCommand> {
     if disable {
         return Vec::new();
     }
@@ -126,23 +134,36 @@ fn config_or_fallback(
         (Err(e), None) => Err(e),
     }
 }
-/// What every generation is built from, unchanged for the life of the process.
+
 struct Launch<'a> {
-    cli: &'a Cli,
+    cli: Cli,
     cwd: &'a Path,
     storage: &'a StateDir,
     interaction: Interaction,
 }
 
-/// The one construction path for a generation: first startup passes
-/// `fallback: None` (fail-fast); `/reload` passes the last-good config and
-/// model so a broken config reopens the UI with a warning instead of exiting.
-async fn build_stack(
+pub(super) type LoadedHost = (PluginHost, Config, Vec<String>);
+
+pub(super) fn session_permissions(
+    host: &PluginHost,
+    config: &Config,
+    cwd: &Path,
+    project: &ProjectConfig,
+) -> Arc<PermissionManager> {
+    Arc::new(PermissionManager::new(
+        config.permissions.clone(),
+        cwd.to_owned(),
+        project.clone(),
+        host.plugin_rules(),
+    ))
+}
+
+async fn load_host(
     launch: &Launch<'_>,
     trust: &ProjectDecision,
-    fallback: Option<(Config, Model)>,
-) -> Result<(Stack, Vec<String>)> {
-    let cli = launch.cli;
+    fallback_config: Option<Config>,
+) -> Result<LoadedHost> {
+    let cli = &launch.cli;
     let mut plugin_host = PluginHost::start(
         Arc::clone(ToolRegistry::global_arc()),
         launch.interaction,
@@ -150,11 +171,10 @@ async fn build_stack(
     )
     .context("initialize lua plugin host")?;
 
-    let (fallback_config, fallback_model) = fallback.unzip();
-    let (mut config, mut warnings) = super::load_plugins(
+    let (config, warnings) = super::load_plugins(
         &mut plugin_host,
         cli.no_plugins,
-        if fallback_model.is_some() {
+        if fallback_config.is_some() {
             super::BuiltinFailure::Warn
         } else {
             super::BuiltinFailure::Fatal
@@ -175,25 +195,59 @@ async fn build_stack(
     )
     .await?;
 
+    Ok((plugin_host, config, warnings))
+}
+
+async fn reload_trusted_host(
+    launch: &Launch<'_>,
+    trust: &ProjectDecision,
+    mut host: LoadedHost,
+) -> Result<LoadedHost> {
+    host.0.begin_shutdown();
+    ToolRegistry::global().clear_lua();
+    drop(host);
+    load_env_files(&trust.project_config);
+    load_host(launch, trust, None).await
+}
+
+async fn native_stack(
+    launch: &Launch<'_>,
+    loaded: LoadedHost,
+    fallback_model: Option<Model>,
+    prepared: Option<&Model>,
+    session_model: Option<&str>,
+) -> Result<(Stack, Vec<String>)> {
+    let cli = &launch.cli;
+    let (plugin_host, mut config, mut warnings) = loaded;
     let commands = discover_commands(cli.no_commands, launch.cwd);
 
     setup::remember_thinking(&mut config.session_defaults, launch.storage);
-    let model_result =
-        setup::resolve_model(cli.model.as_deref(), &config.provider, launch.storage).await;
+    let model_result = match prepared {
+        Some(model) => Ok((model.clone(), None)),
+        None => {
+            setup::resolve_model(
+                cli.model.as_deref(),
+                &config.provider,
+                launch.storage,
+                session_model,
+            )
+            .await
+        }
+    };
     let (model, needs_login) = match (model_result, fallback_model) {
         (Ok((m, warning)), _) => {
             warnings.extend(warning);
             (m, false)
         }
-        (Err(e), Some(last_model)) => {
+        (Err(e), Some(last_model)) if config.provider.model_policy.allows(&last_model.spec()) => {
             warnings.push(format!("{MODEL_FALLBACK_WARNING}: {e:#}"));
             (last_model, false)
         }
-        (Err(_), None) if !cli.print => {
+        (Err(_), _) if !cli.print => {
             let placeholder = Model::from_spec(FALLBACK_MODEL_SPEC).expect("fallback model");
             (placeholder, true)
         }
-        (Err(e), None) => return Err(e),
+        (Err(e), _) => return Err(e),
     };
 
     Ok((
@@ -220,7 +274,7 @@ fn open_tab(resolved: Resolved, model: &str, explicit_model: bool, cwd: &str) ->
     tab
 }
 
-fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<String>> {
+pub(super) fn read_initial_prompt(cli_prompt: Option<String>) -> Result<Option<String>> {
     match cli_prompt {
         Some(p) => Ok(Some(p)),
         None if !io::stdin().is_terminal() => {
@@ -238,23 +292,21 @@ fn should_load_project_env(was_trusted: bool, now_trusted: bool) -> bool {
     !was_trusted && now_trusted
 }
 
-/// Replaces a generation's stack. The only site in the binary that loads the
-/// project environment, because the ordering is the whole safety argument: the
-/// old plugin host's thread must be joined before `load_env_files` touches the
-/// process env, and the env must be in place before the new host reads config.
-async fn rebuild(
+/// Join the old plugin host's thread before loading a newly trusted project
+/// environment. The new host needs it in place before reading config.
+async fn rebuild_host(
     launch: &Launch<'_>,
-    mut stack: Stack,
+    mut plugin_host: PluginHost,
+    config: Config,
     teardown: &mut Teardown,
     trust: &ProjectDecision,
     was_trusted: bool,
     pack: Option<PackPlan>,
-    fallback: Option<(Config, Model)>,
-) -> Result<(Stack, Vec<String>, Option<PackReport>)> {
+) -> Result<LoadedHost> {
     // Shut the old host down first so nothing can repopulate the registry after
     // the clear: its senders disconnect, the watchdog aborts in-flight
     // callbacks, and only this thread issues loads.
-    stack.plugin_host.begin_shutdown();
+    plugin_host.begin_shutdown();
     ToolRegistry::global().clear_lua();
 
     let load_env = should_load_project_env(was_trusted, trust.project_config.is_trusted());
@@ -263,9 +315,9 @@ async fn rebuild(
     // reload does neither and drops the stack in the background.
     if pack.is_some() || load_env {
         teardown.join();
-        drop(stack);
+        drop(plugin_host);
     } else {
-        teardown.defer(move || drop(stack));
+        teardown.defer(move || drop(plugin_host));
     }
     let pack_report = match pack {
         Some(plan) => Some(maki_lua::apply_pack_plan(plan).await),
@@ -273,21 +325,118 @@ async fn rebuild(
     };
 
     if load_env {
-        // This calls `std::env::set_var`. On the startup grant path nothing
-        // long-lived exists yet, so the join above is the whole story. The only
-        // site that reaches it with threads alive is `/trust`, a rare explicit
-        // action, and only after the join: tokio's worker threads and any
-        // telemetry exporter may still be parked.
+        // The plugin threads are joined before changing the environment.
+        // Tokio's workers and any telemetry exporter may still be parked.
         load_env_files(&trust.project_config);
     }
 
-    let (stack, warnings) = build_stack(launch, trust, fallback).await?;
-    Ok((stack, warnings, pack_report))
+    let mut host = load_host(launch, trust, Some(config)).await?;
+    if let Some(report) = pack_report {
+        let changes = report.changed().then(|| report.summary());
+        host.2
+            .splice(..0, changes.into_iter().chain(report.failures));
+    }
+    Ok(host)
 }
 
-pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
+enum StartupModel {
+    Native(Option<Model>),
+    External(String),
+    Picked(InitialModel),
+    Cancelled,
+}
+
+async fn startup_model(
+    (host, config, _): &LoadedHost,
+    launch: &Launch<'_>,
+    project: &ProjectConfig,
+    saved: Option<&str>,
+    allow_picker: bool,
+) -> Result<StartupModel> {
+    let policy = &config.provider.model_policy;
+    let default = config.provider.default_model.as_deref();
+    if let Some(spec) = saved {
+        if let Some(selector) = host.event_handle().model_alias(spec, false).await? {
+            return Ok(StartupModel::External(selector));
+        }
+        // Only resolve here if a saved native model could preempt a CLI default or picker.
+        if default.map_or(allow_picker, |s| s.starts_with(EXTERNAL_PREFIX))
+            && policy.allows(spec)
+            && let Ok(model) = setup::saved_model(spec).await
+        {
+            return Ok(StartupModel::Native(Some(model)));
+        }
+    }
+    if let Some(spec) = default {
+        return Ok(if spec.starts_with(EXTERNAL_PREFIX) {
+            StartupModel::External(spec.to_owned())
+        } else {
+            StartupModel::Native(None)
+        });
+    }
+    if !allow_picker {
+        return Ok(StartupModel::Native(None));
+    }
+    let agents = host.event_handle().external_agents().await?;
+    if !agents.iter().any(|a| a.model_spec(policy).is_some())
+        || !startup_model_specs(launch.storage, policy).is_empty()
+    {
+        return Ok(StartupModel::Native(None));
+    }
+    let picked = choose_initial_model(
+        &agents,
+        policy,
+        &session_permissions(host, config, launch.cwd, project),
+        launch.storage,
+        config.storage.max_log_bytes,
+        &config.ui,
+    )
+    .await?;
+    Ok(picked.map_or(StartupModel::Cancelled, StartupModel::Picked))
+}
+
+async fn checked_agents(
+    (host, config, warnings): &mut LoadedHost,
+    spec: Option<&str>,
+    tab: &OpenSession,
+) -> Result<Option<Vec<Descriptor>>> {
+    for warning in warnings.drain(..) {
+        eprintln!("warning: {warning}");
+    }
+    let agents = host.event_handle().external_agents().await?;
+    let policy = &config.provider.model_policy;
+    let unavailable =
+        spec.filter(|&spec| !agents.iter().any(|agent| agent.matches_model(policy, spec)));
+    if tab.session.meta.external.is_some()
+        && (unavailable.is_some() || session_owner(tab, &agents, policy).is_none())
+    {
+        eprintln!(
+            "The original model is unavailable or blocked by model policy. Showing local history."
+        );
+        return Ok(None);
+    }
+    if let Some(spec) = unavailable {
+        bail!("external model {spec} unavailable or blocked by model policy");
+    }
+    Ok(Some(agents))
+}
+
+fn take_external_model(cli: &mut Cli) -> Result<Option<String>> {
+    let Some(spec) = cli.model.as_deref() else {
+        return Ok(None);
+    };
+    let ExecutionTarget::External { agent, .. } = ExecutionTarget::parse(spec)? else {
+        return Ok(None);
+    };
+    if cli.agent.is_some() {
+        bail!("choose either --agent or --model");
+    }
+    cli.agent = Some(agent.to_owned());
+    Ok(cli.model.take())
+}
+
+pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
-    maki_providers::model_registry::load(&storage);
 
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
 
@@ -295,6 +444,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     // prompt. The other modes refuse the install with its reason and skip
     // untrusted project config with a warning, terminal or not.
     let headless = cli.print || cli.is_sdk_mode();
+    let can_ask = !headless && io::stdin().is_terminal() && io::stderr().is_terminal();
     let interaction = if headless {
         Interaction::None
     } else {
@@ -308,62 +458,237 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         TrustMode::Consult
     };
     let mut trust = project::resolve(&storage, &cwd, mode);
-    load_env_files(&trust.project_config);
     let mut teardown = Teardown::default();
-    let launch = Launch {
-        cli: &cli,
+    maki_providers::model_registry::load(&storage);
+    load_env_files(&trust.project_config);
+    let mut launch = Launch {
+        cli,
         cwd: &cwd,
         storage: &storage,
         interaction,
     };
-    let (mut stack, mut startup_warnings) = build_stack(&launch, &trust, None).await?;
-
+    let cli = &launch.cli;
+    // A provider-style alias must be pinned before -c searches by owner.
+    let mut loaded = if let Some(model) = &cli.model
+        && cli.agent.is_none()
+        && !cli.no_plugins
+        && !model.starts_with(EXTERNAL_PREFIX)
+        && let Some((slug, _)) = model.split_once('/')
+        && matches!(Owner::of(slug), Owner::Unknown)
+    {
+        let host = load_host(&launch, &trust, None).await?;
+        if let Some(selector) = host.0.event_handle().model_alias(model, false).await? {
+            launch.cli.model = Some(selector);
+        }
+        Some(host)
+    } else {
+        None
+    };
+    let mut external_spec = take_external_model(&mut launch.cli)?;
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let mut resolved = resume::resolve(&launch.cli, &cwd_str, &storage, external_spec.as_deref())?;
+    let mut picked = None;
+    let mut saved_native = None;
+    let mut notice = None;
+    let mut automatic_trust = |trust: &ProjectDecision, config: &Config| {
+        let pattern = policy_grant(&trust.state, &config.trust)?;
+        notice = Some(format!("{POLICY_GRANT_NOTICE} {pattern}"));
+        Some(TrustAnswer::Trust)
+    };
+    if launch.cli.model.is_none()
+        && launch.cli.agent.is_none()
+        && resolved.session_model().is_none()
+    {
+        let saved = read_model(&storage);
+        if saved
+            .as_deref()
+            .is_some_and(|s| s.starts_with(EXTERNAL_PREFIX))
+        {
+            launch.cli.model = saved;
+        } else {
+            let mut host = load_host(&launch, &trust, None).await?;
+            // A trusted project may supply the key that makes a saved native
+            // model available ahead of a CLI default or the initial picker.
+            if let Some(answer) = automatic_trust(&trust, &host.1) {
+                trust = project::apply_answer(&storage, trust, answer);
+                host = reload_trusted_host(&launch, &trust, host).await?;
+            }
+            let allow_picker =
+                can_ask && io::stdout().is_terminal() && launch.cli.check_external().is_ok();
+            match startup_model(
+                &host,
+                &launch,
+                &trust.project_config,
+                saved.as_deref(),
+                allow_picker,
+            )
+            .await?
+            {
+                StartupModel::Native(model) => saved_native = model,
+                StartupModel::External(spec) => launch.cli.model = Some(spec),
+                StartupModel::Picked(model) => {
+                    launch.cli.model = Some(model.spec.clone());
+                    picked = Some(model);
+                }
+                StartupModel::Cancelled => return Ok(()),
+            }
+            loaded = Some(host);
+        }
+        external_spec = take_external_model(&mut launch.cli)?;
+    }
+    let cli = &launch.cli;
+    let mut external = Default::default();
+    let mut host = if let Some(name) = resolved.external_agent(cli)? {
+        let tab = resolved.into_session("", &cwd_str);
+        if super::external::history_only(&tab, cli, external_spec.as_deref(), &cwd_str)? {
+            return super::external::history(tab, cli);
+        }
+        let was_trusted = trust.project_config.is_trusted();
+        if !was_trusted && let Some(model) = &mut picked {
+            model.release_terminal();
+        }
+        let mut startup = match loaded {
+            Some(host) => host,
+            None => load_host(&launch, &trust, None).await?,
+        };
+        let Some(mut agents) = checked_agents(&mut startup, external_spec.as_deref(), &tab).await?
+        else {
+            return super::external::history(tab, cli);
+        };
+        let config = &startup.1;
+        let answer = automatic_trust(&trust, config).or_else(|| {
+            if can_ask
+                && io::stdout().is_terminal()
+                && config.trust.prompt
+                && let Some(question) = trust.state.unrecorded()
+                && let Some(agent) = agents.iter().find(|agent| {
+                    agent.name == name
+                        && agent.supports_profile(cli.agent_profile.as_deref().unwrap_or(READ))
+                })
+            {
+                let model = agent.model_alias.as_deref().unwrap_or(&name);
+                Some(maki_ui::ask_agent_trust(question, model))
+            } else {
+                None
+            }
+        });
+        if let Some(answer) = answer {
+            trust = project::apply_answer(&storage, trust, answer);
+            if let Some(warning) = &trust.warning {
+                eprintln!("warning: {warning}");
+            }
+        }
+        if !trust.project_config.is_trusted() {
+            if tab.session.meta.external.is_some() {
+                return super::external::history(tab, cli);
+            }
+            bail!("CLI models require a trusted project. Review it before using --trust");
+        }
+        if !was_trusted {
+            startup = reload_trusted_host(&launch, &trust, startup).await?;
+            let Some(reloaded) =
+                checked_agents(&mut startup, external_spec.as_deref(), &tab).await?
+            else {
+                return super::external::history(tab, cli);
+            };
+            agents = reloaded;
+        }
+        let profile = cli
+            .agent_profile
+            .clone()
+            .or_else(|| {
+                tab.session
+                    .meta
+                    .external
+                    .as_ref()
+                    .map(|meta| meta.identity.profile.clone())
+            })
+            .or_else(|| {
+                (external_spec.is_none() || !can_ask || cli.exit_on_done).then(|| READ.to_owned())
+            });
+        let mut selection = Selection::Start {
+            tab: Box::new(tab),
+            name,
+            profile,
+            picked,
+            initial: read_initial_prompt(cli.initial_prompt.clone())?,
+        };
+        loop {
+            let permissions =
+                session_permissions(&startup.0, &startup.1, &cwd, &trust.project_config);
+            permissions.set_cwd(env::current_dir().context("resolve session directory")?);
+            match super::external::run(cli, &mut startup, agents, selection, &storage, permissions)
+                .await?
+            {
+                None => return Ok(()),
+                Some(Handoff::Native { tabs, native }) => {
+                    external = *tabs;
+                    resolved = native.map_or_else(
+                        || Resolved::fresh(&storage),
+                        |open| Resolved::from_open(*open),
+                    );
+                    break startup;
+                }
+                Some(Handoff::Reload { tabs, pack }) => {
+                    let was_trusted = trust.project_config.is_trusted();
+                    trust = project::resolve(&storage, &cwd, mode);
+                    if !trust.project_config.is_trusted() {
+                        bail!("Project trust changed. Review the project before restarting Maki.");
+                    }
+                    startup = rebuild_host(
+                        &launch,
+                        startup.0,
+                        startup.1,
+                        &mut teardown,
+                        &trust,
+                        was_trusted,
+                        pack,
+                    )
+                    .await?;
+                    agents = startup.0.event_handle().external_agents().await?;
+                    selection = Selection::Reload(tabs);
+                }
+            }
+        }
+    } else if let Some(host) = loaded {
+        host
+    } else {
+        load_host(&launch, &trust, None).await?
+    };
     // The card owns the terminal, so it is drawn before logging, telemetry and
     // the panic hook claim it, and while the process is still single-threaded.
     // Every mode settles the question here, so a policy grant reaches `-p` and
     // the SDK exactly as it reaches the UI; only the card is TUI-only.
-    let can_ask = !headless && io::stdin().is_terminal() && io::stderr().is_terminal();
-    // Declared before the early returns so a policy grant can name its pattern
-    // in the UI's first frame. A headless run returns before the UI exists and
-    // drops it; its grant is already visible through `maki trust list`.
-    let mut notice = None;
-    let answer = match policy_grant(&trust.state, &stack.config.trust) {
-        Some(pattern) => {
-            notice = Some(format!("{POLICY_GRANT_NOTICE} {pattern}"));
-            Some(TrustAnswer::Trust)
-        }
-        // `prompt = false` silences the card only: a `paths` match is an
-        // answer given in advance, not a prompt.
-        None => trust
+    let answer = automatic_trust(&trust, &host.1).or_else(|| {
+        trust
             .state
             .unanswered()
-            .filter(|_| can_ask && stack.config.trust.prompt)
-            .map(maki_ui::ask_trust),
-    };
+            .filter(|_| can_ask && host.1.trust.prompt)
+            .map(maki_ui::ask_trust)
+    });
     match answer {
         Some(answer) => {
             let was_trusted = trust.project_config.is_trusted();
             trust = project::apply_answer(&storage, trust, answer);
             if should_load_project_env(was_trusted, trust.project_config.is_trusted()) {
-                // The untrusted build's warnings describe a config this run no
-                // longer uses, and `build_stack` reports `trust.warning` itself.
-                (stack, startup_warnings, _) = rebuild(
-                    &launch,
-                    stack,
-                    &mut teardown,
-                    &trust,
-                    was_trusted,
-                    None,
-                    None,
-                )
-                .await?;
+                host = reload_trusted_host(&launch, &trust, host).await?;
+                saved_native = None;
             } else {
-                startup_warnings.extend(trust.warning.clone());
+                host.2.extend(trust.warning.clone());
             }
         }
         // A run that cannot ask says so instead of silently dropping the files.
-        None => startup_warnings.extend(trust.state.restricted_warning()),
+        None => host.2.extend(trust.state.restricted_warning()),
     }
+
+    let (mut stack, startup_warnings) = native_stack(
+        &launch,
+        host,
+        None,
+        external.prepared_model().or(saved_native.as_ref()),
+        resolved.session_model(),
+    )
+    .await?;
 
     setup::init_logging(&stack.config.storage, trust.project_config.config_root());
     setup::init_telemetry(&stack.config.telemetry);
@@ -386,8 +711,6 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     // Resolved before the modes diverge, so `--print`, the SDK and the UI
     // cannot pick different sessions, different ids or a different cwd to look
     // in, and all three report the same start to telemetry.
-    let cwd_str = cwd.to_string_lossy().into_owned();
-    let resolved = resume::resolve(&cli, &cwd_str, &storage)?;
     setup::report_session_start(resolved.start_type, Some(&resolved.id));
 
     if cli.is_sdk_mode() {
@@ -399,7 +722,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         let (resumed, claim) = resolved.into_resumed();
         let timeouts = stack.timeouts();
         let interrupt = crate::sdk_mode::run(crate::sdk_mode::SdkParams {
-            cli,
+            cli: launch.cli,
             resumed,
             claim,
             model: stack.model,
@@ -423,6 +746,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
     }
 
     if cli.print {
+        let cli = launch.cli;
         let (resumed, claim) = resolved.into_resumed();
         let timeouts = stack.timeouts();
         let background_wait = cli.background_wait();
@@ -455,22 +779,23 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
         return Ok(());
     }
 
+    let session_dir = env::current_dir().unwrap_or_else(|_| cwd.clone());
     let mut tabs = vec![open_tab(
         resolved,
         &stack.model.spec(),
         cli.model.is_some(),
-        &cwd_str,
+        &session_dir.to_string_lossy(),
     )];
     let mut focused = 0;
     let mut handed_over = Vec::new();
+    let mut reopen = Reopen::default();
     let mut warnings = startup_warnings;
-    let mut initial_prompt = read_initial_prompt(cli.initial_prompt.take())?;
-    let launch = Launch {
-        cli: &cli,
-        cwd: &cwd,
-        storage: &storage,
-        interaction,
+    let mut initial_prompt = if cli.agent.as_deref().is_some_and(|name| name != "native") {
+        None
+    } else {
+        read_initial_prompt(launch.cli.initial_prompt.take())?
     };
+    let cli = &launch.cli;
 
     loop {
         for OpenSession { session, .. } in &mut tabs {
@@ -478,12 +803,31 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 stack.config.session_defaults.seed(&mut session.meta);
             }
         }
+        // Write grants stay anchored at the launch directory, while the
+        // session directory follows the process one, so a `/reload` after
+        // `/cd` stays there.
+        let permissions = external.project_permissions().unwrap_or_else(|| {
+            session_permissions(
+                &stack.plugin_host,
+                &stack.config,
+                &cwd,
+                &trust.project_config,
+            )
+        });
+        match env::current_dir() {
+            Ok(current) => permissions.set_cwd(current),
+            Err(error) => tracing::warn!(
+                %error,
+                launch_dir = %cwd.display(),
+                "the current directory is unreadable, so the session directory falls back to the launch one"
+            ),
+        }
 
         let outcome = maki_ui::run(
             maki_ui::EventLoopParams {
-                external: Default::default(),
-                reopen: Default::default(),
-                allow_external: false,
+                external: std::mem::take(&mut external),
+                reopen: std::mem::take(&mut reopen),
+                allow_external: cli.check_external_switch().is_ok(),
                 // The startup default only (`--model`, then last-used, then
                 // config). It seeds `ModelSlots` and catches a session whose
                 // model will not resolve. Otherwise each tab runs on its own
@@ -508,12 +852,7 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
                 ui_config: stack.config.ui.clone(),
                 input_history_size: stack.config.storage.input_history_size,
                 max_log_bytes: stack.config.storage.max_log_bytes,
-                permissions: Arc::new(maki_agent::permissions::PermissionManager::new(
-                    stack.config.permissions.clone(),
-                    cwd.clone(),
-                    trust.project_config.clone(),
-                    stack.plugin_host.plugin_rules(),
-                )),
+                permissions,
                 timeouts: stack.timeouts(),
                 exit_on_done: cli.exit_on_done,
                 background_wait: cli.background_wait(),
@@ -564,43 +903,43 @@ pub async fn run(mut cli: Cli, mut legacy_notice: Option<String>) -> Result<()> 
             }
             RunOutcome::Reload {
                 tabs: reloaded,
+                reopen: saved,
                 focused: f,
                 pack,
                 mailboxes,
-                ..
             } => {
                 // Held across the rebuild: a result no run drained yet lives
                 // only there.
                 handed_over = mailboxes;
+                reopen = *saved;
                 let started = Instant::now();
-                let last_good = (stack.config.clone(), stack.model.clone());
                 let was_trusted = trust.project_config.is_trusted();
                 // Re-read the store: a `/trust` grant, or a `maki trust add`
                 // run in another terminal, only takes effect from here.
                 trust = project::resolve(&storage, &cwd, mode);
-                let (new_stack, new_warnings, pack_report) = rebuild(
+                let host = rebuild_host(
                     &launch,
-                    stack,
+                    stack.plugin_host,
+                    stack.config,
                     &mut teardown,
                     &trust,
                     was_trusted,
                     pack,
-                    Some(last_good),
                 )
                 .await?;
+                let fallback = (!stack.needs_login).then_some(stack.model);
+                let previous = fallback.as_ref().map(Model::spec);
+                let (new_stack, new_warnings) =
+                    native_stack(&launch, host, fallback, None, previous.as_deref()).await?;
                 tabs = reloaded;
-                if tabs.is_empty() {
+                if tabs.is_empty() && reopen.is_empty() {
                     let replacement = Resolved::fresh(&storage);
                     setup::report_session_start(replacement.start_type, Some(&replacement.id));
                     tabs.push(replacement.into_session(&new_stack.model.spec(), &cwd_str));
                 }
                 stack = new_stack;
-                if let Some(report) = pack_report {
-                    notice = report.changed().then(|| report.summary());
-                    warnings = super::sanitize_warnings(&report.failures);
-                }
-                warnings.extend(new_warnings);
-                focused = f.min(tabs.len() - 1);
+                warnings = new_warnings;
+                focused = f.min(tabs.len().saturating_sub(1));
                 tracing::info!(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     tabs = tabs.len(),
@@ -617,9 +956,10 @@ mod tests {
     use clap::Parser;
     use color_eyre::eyre::eyre;
     use maki_agent::tools::ToolRegistry;
-    use maki_config::RawConfig;
+    use maki_config::{ModelPolicy, RawConfig};
     use maki_providers::Message;
-    use maki_storage::sessions::SessionClaim;
+    use maki_storage::id::MakiId;
+    use maki_storage::sessions::{ExternalIdentity, ExternalMeta, SessionClaim};
     use maki_ui::AppSession;
     use std::fs;
     use std::path::PathBuf;
@@ -631,6 +971,63 @@ mod tests {
     const STORED_SPEC: &str = "zai/glm-4.6";
     const CWD: &str = "/project";
     const STORED_MESSAGE: &str = "the turn the stored session already had";
+    const EXTERNAL_SPEC: &str = "@global/init.lua/fake";
+    const OWNER: &str = "global/init.lua";
+
+    #[test_case("read"; "explicit_read")]
+    #[test_case("code"; "private_edits")]
+    fn external_model_keeps_explicit_profile(profile: &str) {
+        let mut cli =
+            Cli::try_parse_from(["maki", "-m", EXTERNAL_SPEC, "--agent-profile", profile]).unwrap();
+        let selector = take_external_model(&mut cli).unwrap();
+        assert_eq!(selector.as_deref(), Some(EXTERNAL_SPEC));
+        assert_eq!(cli.agent.as_deref(), Some("fake"));
+        assert_eq!(cli.agent_profile.as_deref(), Some(profile));
+        cli.check_external().unwrap();
+    }
+
+    #[test_case(EXTERNAL_SPEC, OWNER, true, true; "reregistered")]
+    #[test_case(EXTERNAL_SPEC, "replacement", true, false; "same_agent_different_plugin")]
+    #[test_case(EXTERNAL_SPEC, OWNER, false, false; "selection_withdrawn")]
+    #[test_case("", OWNER, false, true; "legacy_agent")]
+    fn external_owner_after_reload(spec: &str, plugin: &str, selectable: bool, available: bool) {
+        let dir = tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_owned());
+        let mut tab = OpenSession::fresh(spec, CWD, &storage);
+        let identity = ExternalIdentity {
+            agent: "fake".into(),
+            plugin: OWNER.into(),
+            profile: "read".into(),
+            ..Default::default()
+        };
+        let mut agents = [Descriptor {
+            unlisted: false,
+            name: identity.agent.clone(),
+            plugin: plugin.into(),
+            generation: MakiId::generate(),
+            profiles: vec![identity.profile.clone()],
+            selectable,
+            sandbox_checks: false,
+            display_name: String::new(),
+            model_alias: None,
+            inline_review: false,
+            model_label: None,
+            task_tool: None,
+            profile_scopes: Default::default(),
+        }];
+        tab.session.meta.external = Some(ExternalMeta {
+            identity,
+            project: CWD.into(),
+            ..Default::default()
+        });
+        let allowed = ModelPolicy::default();
+        let restricted = ModelPolicy::new(&[], &[EXTERNAL_SPEC.to_owned()]).unwrap();
+        assert!(session_owner(&tab, &[], &allowed).is_none());
+        assert_eq!(session_owner(&tab, &agents, &allowed).is_some(), available);
+        assert!(session_owner(&tab, &agents, &restricted).is_none());
+        agents[0].profiles.clear();
+        assert!(session_owner(&tab, &agents, &allowed).is_none());
+    }
 
     fn no_names(_: &PluginHost) -> Result<Vec<String>> {
         Ok(Vec::new())
@@ -811,7 +1208,7 @@ mod tests {
                 &storage,
             )
             .expect("write session to disk");
-        let resolved = resume::resolve(&Cli::parse_from(["maki", "-c"]), &cwd, &storage)
+        let resolved = resume::resolve(&Cli::parse_from(["maki", "-c"]), &cwd, &storage, None)
             .expect("continue resolves");
 
         let session = open_tab(resolved, STARTUP_SPEC, explicit_model, &cwd).session;

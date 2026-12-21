@@ -8,7 +8,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 
 use maki_config::{ModelPolicy, ProviderConfig, SessionDefaults};
-use maki_providers::model::{Model, ModelError, ModelTier};
+use maki_providers::model::{EXTERNAL_PREFIX, Model, ModelError, ModelTier};
 use maki_providers::provider::provider_for_slug;
 use maki_providers::spec::ProviderRegistry;
 use maki_providers::{AgentError, Timeouts, custom, plugin};
@@ -48,6 +48,7 @@ pub async fn resolve_model(
     explicit: Option<&str>,
     provider_config: &ProviderConfig,
     storage: &StateDir,
+    session_model: Option<&str>,
 ) -> Result<(Model, Option<String>)> {
     let policy = &provider_config.model_policy;
     if let Some(spec) = explicit {
@@ -61,31 +62,53 @@ pub async fn resolve_model(
             .context("invalid --model spec")?;
         return Ok((model, None));
     }
-    let Some(spec) = read_model(storage).filter(|spec| policy.allows(spec)) else {
-        return Ok((fallback_model(provider_config).await?, None));
+    let saved = read_model(storage);
+    let is_cli = |spec: &str| spec.starts_with(EXTERNAL_PREFIX);
+    let saved_cli = saved.as_deref().is_some_and(is_cli);
+    let saved = saved.as_deref().filter(|_| !saved_cli);
+    let default = provider_config.default_model.as_deref();
+    // A CLI selection belongs to a separate chat. In its place, try the
+    // session's native model under the same rules as a saved native choice.
+    let (resume, default) = match session_model {
+        Some(spec) if default.map_or(saved_cli, is_cli) => (Some(spec), None),
+        _ => (None, default),
     };
-    let skipped = match saved_model(&spec).await {
-        Ok(model) => return Ok((model, None)),
-        Err(reason) => format!("saved model {spec} unavailable ({reason:#})"),
+    let mut skipped = None;
+    let candidates = saved
+        .into_iter()
+        .chain(resume.filter(|s| Some(*s) != saved));
+    let chosen = 'choose: {
+        for spec in candidates {
+            if !policy.allows(spec) {
+                continue;
+            }
+            match saved_model(spec).await {
+                Ok(model) => break 'choose Ok(model),
+                Err(reason) => {
+                    skipped = Some(format!("saved model {spec} unavailable ({reason:#})"))
+                }
+            }
+        }
+        fallback_model(default, policy).await
     };
-    match fallback_model(provider_config).await {
-        Ok(model) => {
-            let warning = format!("{skipped}, using {}", model.spec());
+    match (chosen, skipped) {
+        (Ok(model), Some(reason)) => {
+            let warning = format!("{reason}, using {}", model.spec());
             Ok((model, Some(warning)))
         }
-        Err(error) => Err(error.wrap_err(skipped)),
+        (Err(error), Some(reason)) => Err(error.wrap_err(reason)),
+        (result, None) => Ok((result?, None)),
     }
 }
 
-async fn saved_model(spec: &str) -> Result<Model> {
+pub(crate) async fn saved_model(spec: &str) -> Result<Model> {
     let model = from_spec_or_warm_catalog(spec).await?;
     provider_ready(&model.provider)?;
     Ok(model)
 }
 
-async fn fallback_model(provider_config: &ProviderConfig) -> Result<Model> {
-    let policy = &provider_config.model_policy;
-    if let Some(spec) = provider_config.default_model.as_deref() {
+async fn fallback_model(default: Option<&str>, policy: &ModelPolicy) -> Result<Model> {
+    if let Some(spec) = default {
         if !policy.allows(spec) {
             return Err(eyre!(
                 "default model {spec:?} is not allowed by provider model policy"
@@ -379,7 +402,7 @@ mod tests {
             ..ProviderConfig::default()
         };
 
-        let (model, warning) = resolve_model(None, &config, &storage).await.unwrap();
+        let (model, warning) = resolve_model(None, &config, &storage, None).await.unwrap();
 
         assert_eq!(model.spec(), ALLOWED_MODEL);
         assert_eq!(warning, None);
