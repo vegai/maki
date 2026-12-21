@@ -461,8 +461,9 @@ with `/yolo` to let the CLI edit its private copy, run sandboxed commands
 and request read-only research without stopping for each approval.
 Importing changes into your checkout still requires Ctrl+Y.
 
-Some commands need a native model. These include `/fork`, `/btw`, `/mcp`
-and `/workflow`. The CLI manages its own context limit and tool list.
+The palette hides `/fork`, `/btw`, `/mcp`, `/workflow` and `/fast` in CLI
+tabs. These commands need a native model. The CLI manages its own context
+limit and tool list.
 
 Use `/close` to close the current tab or `/exit` to quit Maki.
 Open the keybinding list with `/help` or Ctrl+H. Use `/theme` to preview
@@ -642,23 +643,37 @@ If your Vibe config grants tools, set `vibe_code_config` to the absolute
 path of a clean TOML file outside the project. You can reuse the file
 from `vibe_read_config`.
 
-Set `vibe_read_config` to an absolute path outside the project. Put
-each named model in `<vibe_read_config>.d/NAME.toml` with
-`active_model = "NAME"`. With an empty `read_models`, the plugin discovers
-matching local files. Listing these names does not start Vibe.
+To use the models in Vibe's local catalog, add `vibe/*` to `read_models`
+in `plugins.acp`. For Build, set `vibe_python` as above and add `vibe/*` to
+`code_models` too. Keep any existing entries in both lists.
 
-Use `read_models` to list specific models. Add a subset to `code_models`
-for Build. For example, with Vibe editing enabled and the matching files
-installed, these settings allow GLM to edit and keep DeepSeek in Plan.
+```lua
+read_models = "vibe/*",
+code_models = "vibe/*",
+```
+
+Run `maki models | grep '^vibe/'` to see eligible models. Listing them
+does not start Vibe. If the catalog is missing or expired, open Vibe
+to refresh it and restart Maki. For example, if Flash appears, start it
+with `maki -m vibe/mistral-5-0-flash --yolo`. You still review changes
+before applying them to your checkout.
+
+To pin a model to its own configuration, set `vibe_read_config` to an
+absolute path outside the project. Create `<vibe_read_config>.d/NAME.toml`
+with `active_model = "NAME"`. With an empty `read_models`, the plugin
+discovers matching local files. You can also list specific models.
+With the matching files installed, these settings allow GLM to edit
+and keep DeepSeek in Plan.
 
 ```lua
 read_models = "vibe/zai-glm-5-3,vibe/deepseek-v4-1-flash-1017",
 code_models = "vibe/zai-glm-5-3",
 ```
 
-Each named Vibe model uses its own TOML file in both modes. Keep
-`allow_shell` off and `prepare` empty. The default `vibe/current` entry
-uses the configured files for Plan and Build.
+Explicit entries in `read_models` use their own TOML files in both modes.
+Even with `vibe/*`, add pinned models to `code_models` by name to allow
+edits. Keep `allow_shell` off and `prepare` empty. The default
+`vibe/current` entry uses the configured files for Plan and Build.
 
 Vibe runs on the host. Its file tools run in Bubblewrap without network
 access. Approving a Vibe edit lets it change the private copy.
