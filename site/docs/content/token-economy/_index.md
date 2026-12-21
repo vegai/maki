@@ -62,6 +62,45 @@ The same line shows dimmed under the output, so you see what the model was told.
 
 **Interrupted work is not wasted.** Press Esc on a long tool, or let its deadline hit, and whatever it printed so far still reaches the model, tagged as partial: bash keeps its streamed lines, `code_execution` the script output, a `task` subagent its half transcript. Otherwise the next turn starts from nothing and you pay to run it all again.
 
+## CLI models
+
+Claude Code and Vibe run their own agent loops. On supported versions,
+[compact source tools](/docs/cli/#compact-source-tools) let either CLI
+ask Maki for an outline and a few lines by default. For several files,
+`code_execution` can find files with `glob`, search lines with `grep`
+and compute a result locally. Only the answer goes back to the CLI.
+The model chooses which tools to call. Ask for one Maki Python call
+when you want a count or comparison across files. The extra tool
+definitions and a second model request can cost more than reading a
+small file once.
+
+Continue in the same tab to give the CLI a chance to reuse a cached
+prompt prefix. Maki keeps the tool definitions fixed for the session.
+The CLI builds model requests and the provider decides which tokens to
+cache. [Compacting the conversation](/docs/context/#cli-model-sessions)
+can change the prefix.
+
+Use `/context` to check cache activity. Claude Code reports cache reads
+separately from fresh input. Vibe includes cached tokens in its input
+count. Adding cache reads to input would count those tokens twice on Vibe.
+Maki displays the CLI's total as reported. It does not estimate a bill.
+
+The `compact_tools` option also shortens output from separately enabled
+[offline Cargo checks](/docs/permissions/#offline-cargo-checks).
+The plugin removes routine build progress and passing test rows. It
+keeps the exit status and marks truncated output. For a clean test pass
+it can send the captured text to `rtk pipe --filter cargo-test` in a
+separate offline sandbox. RTK never changes the approved command.
+The plugin uses its own summary if RTK is missing, fails or is disabled
+with `agent.rtk = false`.
+
+For [offline commands](/docs/permissions/#offline-commands), Maki uses the
+same rewrite rules as its Bash tool. It runs `rtk rewrite` in isolation
+before asking for approval. For example, the prompt may show
+`rtk git status`. If RTK is missing or disabled, Maki shows the original
+command. Output respects the Bash line and byte limits and the sandbox
+ceiling of 12 KiB. Maki never reruns a failed command automatically.
+
 ## Fewer round-trips
 
 Every round-trip re-sends the context, so round-trips are the other half of the bill.

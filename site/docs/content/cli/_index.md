@@ -309,3 +309,432 @@ maki prompt --tools --names
 ```
 
 For JSON / stream-json output, stdin prompts, and SDK wire mode, see [Headless Mode](/docs/headless/).
+
+## CLI models
+
+With the ACP plugin installed globally, choose Claude Code or Vibe in
+`/model` (Ctrl+L). You can also type `/model claude-code/haiku` or
+start Maki with the exact name from `maki models`.
+
+```sh
+maki -m claude-code/haiku
+maki -m vibe/current
+```
+
+The local Claude edition offers Haiku. It can also offer Sonnet and Opus.
+`vibe/current` uses the model in the Vibe configuration. For a named Vibe
+model, use its entry in `/model`. Maki checks the reported selection before
+sending the first prompt. Sign in with the corresponding CLI. The CLI
+controls billing and Vibe can use a configured API provider.
+
+A fresh interactive session opens in **Build** when the project is
+trusted, the plugin supports editing and your permissions allow it.
+Build edits a private copy. [Review the changes](#review-changes) before
+applying them to your checkout. **Plan** is read-only. Press Tab at an
+idle prompt to switch modes. Each mode has its own conversation and draft.
+Switching back returns to the previous one while it remains open.
+When both modes confirm the same model, Maki can attach the most recent
+completed exchange to your next prompt. Use `/handoff` to see the quote
+or `/handoff clear` to remove it. See [mode context](/docs/context/#cli-model-sessions).
+
+Press Ctrl+H to see the shortcuts available in this tab. The `!` and
+`!!` shell shortcuts are unavailable with CLI models. If you enter one,
+Maki keeps it in the editor without running it or sending it to the model.
+
+Choosing a model while in Plan keeps you in Plan. Selecting a different
+CLI model opens a new conversation. Use `/sessions` to return to a specific
+one. To start in Plan explicitly, add `--agent-profile read`. Print mode
+always uses Plan.
+
+The picker saves your choice for future runs. Maki stores the owning
+plugin and its original selector so another plugin cannot take over a
+saved session by claiming the same name. Older selectors such as
+`@acp/vibe` still work. Older plugins can use `--agent NAME`.
+
+If these are your only models, `maki` opens the picker before native login.
+Escape closes it without saving or starting a CLI. The picker can also
+start a native model. It uses locally known models until native discovery
+is running. SDK mode requires a native model.
+
+Keep plugin settings in global `init.lua`. Project overrides for the
+plugin block registration. An allowlist or exclusion in either model
+configuration blocks CLI models, including the `acp` tool. To set a default
+before you have saved a choice, put this in your global `init.lua`.
+
+```lua
+maki.setup({ provider = { default_model = "vibe/current" } })
+```
+
+The built-in Vibe launcher checks your configuration before starting.
+Project `.vibe` overrides, `config.d` fragments, custom agents, hooks,
+plugins, provider credential commands, MCP servers and tool settings can
+block launch.
+Use absolute PATH entries outside the project. Keep the Vibe coding
+interpreter, Claude executable, Node.js and Claude adapter outside the
+project too. Maki checks symlink targets before launch. To keep
+your usual Vibe settings intact, set up a separate home outside the project.
+
+```sh
+VIBE_HOME="$HOME/.vibe-maki" vibe --setup
+VIBE_HOME="$HOME/.vibe-maki" maki -m vibe/current
+```
+
+Check the provider and model in the new configuration before sending a
+prompt. Leave hooks, plugins, MCP servers and tool grants disabled.
+The launcher cannot detect configuration changes made after startup.
+
+In an interactive CLI tab, you can ask for a second opinion.
+
+> Use a Maki task to check how the parser handles missing files.
+> Ask the worker for file and line references.
+
+With [compact tools](#compact-source-tools) and the built-in `task` tool
+enabled, Maki asks you to approve the model and the complete question
+unless [YOLO mode](/docs/permissions/#yolo-mode) is on. Press `Ctrl+Y` to
+approve one request. The worker starts a fresh conversation
+on the same CLI model and reads the checkout. In Build it cannot see
+your private edits. Press `Esc` to cancel the parent and its worker.
+
+Research uses additional tokens. The task row shows the worker count
+when the CLI reports it. Workers cannot delegate again. Set
+`research = false` in the global ACP plugin options to turn off these
+requests in new tabs.
+
+To delegate from a native model, select a worker in the picker and press
+`#` to assign the weak tier. Ask the parent to run a research task with
+`model_tier = "weak"`. If you enable `plugins.task.allow_model`, the parent can
+also specify the exact ID with `model = "vibe/current"`. This requires a plugin
+revision that registers a task tool. External workers accept `research` tasks
+with plain text results. Maki rejects structured output, thinking overrides,
+steering and requests for the parent session's tools or MCP servers
+before starting a worker. The ACP plugin can offer its own
+[compact source tools](#compact-source-tools).
+The task row shows the worker, profile and any reported token count.
+The parent incurs its own usage. Worker tokens do not establish which
+account paid for the request.
+
+With file editing enabled, use a `general` task for a private copy.
+The task row shows the artifact ID when the worker reports changes.
+Ask the parent to run `acp_import` with that ID and `dry_run = true`
+before selecting files to apply. Keep the same parent session or resume
+it with `-r ID`. A different session cannot import the artifact.
+
+In workflow mode, try this prompt after assigning the weak tier.
+
+> Use gather to run two research tasks in parallel. Set model_tier to weak
+> for both. Have one task summarize the README and the other find the test
+> commands. Return plain text and cite the files each task read.
+
+To allow exact IDs, add this setting to your global configuration.
+
+```lua
+maki.setup({ plugins = { task = { allow_model = true } } })
+```
+
+> Use a research task with model `vibe/current` to find where the CLI parses
+> model names. Return file paths and function names.
+
+On first interactive use, Maki can ask you to trust the folder.
+Accepting saves folder trust for later runs, including native sessions.
+Use `--trust` for one run only. Escape cancels a pending connection.
+If the project loses its recorded trust, Maki stops the active turn
+when it detects the change and blocks the next prompt.
+Review the folder and restart Maki to continue.
+
+The CLI keeps its own file tools. Maki blocks direct launches and further
+prompts if a deny rule covers `read`, `grep`, `glob`, `index` or all tools,
+even for a single path. A deny default for these tools also blocks access.
+With the matching ACP plugin, Maki checks the profile scope (for example
+`acp:vibe:read`) and blocks delegated workers under the same read restrictions.
+These checks cannot stop a file read in a running CLI.
+
+### Session controls
+
+CLI models use the same Maki editor, command palette, keybindings and
+plugin commands as native models. Type `/` to open the palette. Use the
+arrow keys to select a command and Tab to complete its name. For `/yolo`,
+`/compact`, `/usage`, `/close`, `/exit`, `/apply` and `/discard`, Enter on a
+partial name completes it first. Press Enter again to run it.
+
+Use `/permissions` to review the rules. Toggle [YOLO mode](/docs/permissions/#yolo-mode)
+with `/yolo` to let the CLI edit its private copy, run sandboxed commands
+and request read-only research without stopping for each approval.
+Importing changes into your checkout still requires Ctrl+Y.
+
+Some commands need a native model. These include `/fork`, `/btw`, `/mcp`
+and `/workflow`. The CLI manages its own context limit and tool list.
+
+Use `/close` to close the current tab or `/exit` to quit Maki.
+Open the keybinding list with `/help` or Ctrl+H. Use `/theme` to preview
+a color theme. Press Enter to save it or Esc to restore the previous theme.
+
+Use Ctrl+P or `/sessions` to switch conversations. Use `/rename TITLE` to
+name the current one. Selecting a saved CLI conversation opens its history
+without starting a process. Use `maki -m vibe/current -r ID` to request
+reconnection for a [Plan or Build session](/docs/context/#cli-model-sessions).
+Use `-c` for the latest matching session
+in this directory. If the owner is unavailable, you can still read saved
+history. Maki rejects a piped prompt in a history-only session.
+
+From an idle Plan or Build tab, use `/new` or press Ctrl+N in the browser
+to start a blank conversation with the same model and mode. The CLI
+starts when you send the first prompt.
+
+Plugin keybindings can edit the focused draft, undo and redo changes,
+recall input history and submit plain messages in a connected tab.
+Press Enter yourself to send the first prompt in a
+blank tab or a prompt with [mode context](/docs/context/#cli-model-sessions)
+attached. Maki checks plugin permissions again before sending queued
+text. If a plugin loses access, the unsent text returns to the editor.
+
+In the browser, press Ctrl+D twice to delete a conversation. An open
+external tab keeps its history while it has a running turn, queued
+prompts, a draft or changes awaiting review.
+You can delete the last native session from an external tab once the
+native session is idle and its drafts are clear. Use `/model` to open a
+native session again. Closing the last remaining tab exits Maki.
+
+The status bar shows the model, thinking level and context use when the
+CLI reports them. Use [`/context` and `/compact`](/docs/context/#cli-model-sessions)
+to inspect cache counts and summarize a long conversation.
+
+Use `/thinking` to inspect the current setting.
+When the agent offers a choice, `/thinking` opens the picker. Press
+Alt+, or Alt+. to step down or up, or type a level such as `/thinking low`.
+External tabs accept only the levels the agent offers.
+
+Use the arrow keys to edit a prompt or recall prompts from this tab.
+After a successful reconnect, Up recalls prompts from the same conversation.
+Press Ctrl+L to open the model picker or Ctrl+P to browse sessions.
+Page Up and Page Down scroll a full page. Ctrl+U and Ctrl+D scroll half
+a page. With an empty prompt, End
+returns to the latest reply.
+
+Prompts you submit during a turn appear above the editor. Ctrl+Q removes
+the first one. Use `/queue` to select a prompt with the arrow keys, then
+Enter to remove it or Esc to return to the editor.
+
+With the editor focused and the palette closed, Esc cancels the current
+prompt and stops the queue. Maki returns unsent prompts to the editor
+above your draft. It does the same if the connection drops or the reply
+cannot be saved. Copy the draft before closing the tab with `/close`.
+
+Ctrl+C copies selected input. With no selection, it clears the draft.
+With an empty editor, Ctrl+C cancels the current turn or quits if idle.
+If another tab is working, press Ctrl+C again to confirm quitting.
+
+Use `/reload` in any tab to reload configuration and plugins. Finish queued
+prompts and clear CLI drafts first. If Maki warns about running work, use
+`/reload!` to stop it. Maki keeps the tabs in order and reconnects eligible
+conversations. Other CLI tabs open as local history. If a Build tab had
+unapplied changes, return to its original directory and use `/review`
+while the changes are still available.
+
+Tool calls appear inline in the order the agent reports them. Each row
+updates in place. If a turn ends without a final status for a call, the
+row shows `unconfirmed`. Use `/tools` to jump to the first call in the
+latest turn. When the CLI reports several project files, additional
+locations appear below the tool. Click a truncated row to expand it.
+Maki keeps up to 64 tool summaries for that turn. When you reopen the
+conversation, these appear together before the reply. Additional
+locations only appear during the live session.
+
+All tabs share one list in opening order. Shift+Tab moves to the previous
+tab from a CLI model. Closing a saved conversation returns to the previous
+session if it is still open.
+
+Finish or cancel active CLI work before using `/cd`. It disconnects idle
+CLI sessions and keeps their history in the original directory. From a
+CLI tab, `/cd` starts a blank conversation with the same model and mode in
+another directory of the trusted checkout. Return to the original directory
+to review changes. For a different project, start Maki there so it can
+load the project's trust settings and plugins.
+
+See [session recovery](/docs/context/#cli-model-sessions) and
+[headless mode](/docs/headless/#cli-models) for one-shot prompts.
+
+### Compact source tools
+
+The ACP plugin offers outlines and numbered line reads by default in
+Plan and Build. They require Linux, a Maki build with
+`maki.workspace.open_source` and a supported CLI. To turn them off, set
+`compact_tools = false` in the global `plugins.acp` options and start a
+new tab or task.
+
+| CLI | Requirement | Extra tools |
+| --- | --- | --- |
+| Claude Code 2.1.339 | Adapter 0.115.0 | `mcp__maki__index`, `mcp__maki__read`, `mcp__maki__code_execution` |
+| Vibe 3.2.7 with harness 0.1.49 or 3.2.4 with 0.1.44 | Set `vibe_python` to the absolute interpreter path. Plan can also use `vibe_thinking_python`. | `maki.index`, `maki.read`, `maki.code_execution` |
+
+Try a large source file in a trusted project.
+
+> Use Maki to outline src/lib.rs. Read only the lines that implement
+> load_config and explain how it handles a missing file.
+
+The outline lists signatures and line numbers. The reader takes a
+project-relative path, a starting line and a limit of 1 to 120 lines.
+In Plan the tools read the project. In Build they see the private copy,
+including edits made during the turn. Each reply fits in 8 KiB.
+
+To compare several files, ask the CLI to compute the answer in Maki.
+
+> Use Maki code_execution and gather() to read the first 60 lines of
+> src/lib.rs and src/main.rs together. Print only the imports they share.
+
+> Count the public functions in src. Use one Maki Python call to search
+> Rust files. Print only the count.
+
+`code_execution` runs Python locally. A script can make up to eight
+calls to `read`, `index`, `glob` and `grep`. Each call returns a string.
+Use `await` for one call or `await gather(...)` for independent calls.
+Only the script result goes back to the CLI.
+
+```python
+files, matches = await gather(
+    glob(pattern="*.rs", path="src"),
+    grep(pattern="^pub fn ", include="*.rs", path="src"),
+)
+if files.startswith("[ERROR]") or matches.startswith("[ERROR]"):
+    print("Narrow the search")
+else:
+    print(len(files.splitlines()), len(matches.splitlines()))
+```
+
+`glob` returns project-relative paths. `grep` returns one
+`path:line:text` per matching line. Both search recursively. Pass
+`limit` to take the first 1 to 120 results. Without a limit, more
+than 120 results returns an error. Narrow large searches with `path`.
+Searches skip links, excluded paths and directories named `target`,
+`node_modules`, `.venv` or `__pycache__`. They stop with an error
+after 16,384 directory entries, 16 MiB of file contents or two seconds.
+
+Inside Python, `read` preserves line endings. A range over 8 KiB or
+a line over 500 bytes returns an error to avoid calculating with
+clipped data. Search results have the same size limits. Python works
+in print mode and delegated tasks too. Set `code_execution = false`
+in `plugins.acp` to disable it.
+
+For a small file or a known range, ask for a direct read to skip the
+extra model request. The CLI chooses which tools to call. Its file tools stay
+available. See [permissions](/docs/permissions/#compact-source-tools)
+and [token use](/docs/token-economy/#cli-models).
+
+### Review changes
+
+The ACP plugin copies files tracked by Git, including local changes. A
+new repository can contain staged files before its first commit. Outside
+Git, a direct editing tab starts empty. It can create new files after
+review and cannot replace existing files. Maki leaves the directory
+outside Git. To edit an existing file, open a project that tracks it.
+
+If opening a plain directory fails with `fatal: not a git repository`,
+check the ACP plugin version. Upgrading Maki leaves the plugin pinned.
+Run `/packupdate acp` in a native tab, review the update and restart Maki.
+
+On Linux, set the ACP plugin option `vibe_python` to the absolute path of
+the Python interpreter in your Vibe environment. Use Vibe 3.2.7 with
+`mistralai-vibe-harness` 0.1.49, Vibe 3.2.4 with harness 0.1.44
+or Vibe 3.2.3 with harness 0.1.40.
+If your Vibe config grants tools, set `vibe_code_config` to the absolute
+path of a clean TOML file outside the project. You can reuse the file
+from `vibe_read_config`.
+
+Set `vibe_read_config` to an absolute path outside the project. Put
+each named model in `<vibe_read_config>.d/NAME.toml` with
+`active_model = "NAME"`. With an empty `read_models`, the plugin discovers
+matching local files. Listing these names does not start Vibe.
+
+Use `read_models` to list specific models. Add a subset to `code_models`
+for Build. For example, with Vibe editing enabled and the matching files
+installed, these settings allow GLM to edit and keep DeepSeek in Plan.
+
+```lua
+read_models = "vibe/zai-glm-5-3,vibe/deepseek-v4-1-flash-1017",
+code_models = "vibe/zai-glm-5-3",
+```
+
+Each named Vibe model uses its own TOML file in both modes. Keep
+`allow_shell` off and `prepare` empty. The default `vibe/current` entry
+uses the configured files for Plan and Build.
+
+Vibe runs on the host. Its file tools run in Bubblewrap without network
+access. Approving a Vibe edit lets it change the private copy.
+
+With this configuration, a native parent can also assign Vibe a `general`
+task. The `acp:vibe:code` permission covers edits in a private copy for that
+task. Plan mode and file edit denials block it. Inspect the returned
+artifact with `acp_import` and `dry_run = true`
+before importing selected paths. Workers without edit support reject
+`general` tasks.
+
+> Delegate a general task to the weak tier to fix the README typo.
+> Return the artifact ID and a summary. Leave the checkout unchanged.
+
+In the local Claude edition, set `claude_code_tab = true` to enable
+Build and Plan for Haiku. Use `claude_read_tab = true` alone for Plan.
+For additional models, use `claude-code/sonnet` or `claude-code/opus` in
+`read_models` and include the ones you want to edit with in `code_models`.
+Claude uses file tools in the private copy. Maki shows their verified
+names and status and hides raw file arguments and output.
+
+Claude tabs start at low effort. Use `/thinking` to see the levels the
+selected model and adapter both support. A change such as `/thinking medium`
+applies only to this tab. The CLI defaults and delegated tasks stay unchanged.
+
+With an empty `prepare` command and `allow_shell = false`, the local plugin
+also accepts `general` tasks. Each model has its own permission scope,
+such as `acp:claude:code:sonnet` for Sonnet.
+
+Live tests with Claude Code 2.1.339 and adapter 0.115.0 covered direct
+file review on all three models and a delegated edit on Haiku. Only the
+parent session that requested the edit could preview the proposed import.
+
+On [supported Linux systems](/docs/permissions/#offline-commands), both
+CLIs can request offline commands by default. Keep `allow_shell = false`
+and `prepare` empty. Look for **Offline commands** in a new
+Build tab. Interactive `general` tasks can request the same tool.
+To disable it, set `sandbox_commands = false` in the global `plugins.acp`
+options. Try a project with tracked Python tests.
+
+> Run python3 -m unittest. Fix the failing test with a file edit.
+> Run the tests again and show me git diff --stat.
+
+Each command starts with the latest private edits. Command writes
+disappear at exit. Use the CLI's file tools for changes you want to keep.
+
+For a Rust library that builds offline, enable [approved Cargo checks](/docs/permissions/#offline-cargo-checks)
+to offer only two fixed commands. Set `sandbox_commands = false`,
+set the option for your CLI and start a new Build session.
+
+| CLI | Option | Tool |
+| --- | --- | --- |
+| Claude Code 2.1.339 with adapter 0.115.0 | `claude_cargo_checks = true` | `mcp__maki__check` |
+| Vibe 3.2.7 with harness 0.1.49 or 3.2.4 with 0.1.44 | `vibe_cargo_checks = true` | `maki.check` |
+
+Look for **Offline checks**. The worker can ask to run
+two fixed commands in an editing tab or an interactive `general` task.
+Try this prompt.
+
+> Run the library tests. Fix the implementation without changing the
+> tests. Run the tests again, then Clippy. Report the exit codes.
+
+Check results appear with the proposed changes. An out-of-date result
+means the files changed after the check or Maki could not match the
+revision. Ask the model to rerun the check.
+
+At the end of a turn, Maki shows the diff in the conversation. When
+all changes are ready, press Enter with an empty prompt or use `/apply`.
+Check the file list and scroll through the command with the arrow keys
+or Page Up and Page Down. **Ctrl+Y** approves this import once. Esc
+declines. Bash permission rules still apply. Approving a test or a private
+edit leaves the checkout unchanged.
+
+Esc at the preview leaves the changes for later. Use `/review` to select
+them again. For a partial import, use `/review ID PATH ...` and
+`/apply ID PATH ...`. The review list shows the IDs. Conflicts, binary
+files and incomplete previews require manual review. `/discard` asks
+before dismissing a proposal and keeps its backups.
+
+To reopen a saved Build review in the same trusted project, use
+`maki -m claude-code/haiku -r SESSION_ID` with the original model.
+This opens local history without starting the CLI.

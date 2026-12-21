@@ -218,9 +218,21 @@ For MCP tools, both allow and deny decisions generalize to `*` (the entire tool)
 
 ## YOLO Mode
 
-To skip prompts on gated tools, toggle YOLO with `/yolo`, or run with `--yolo`. Explicit deny rules still apply. The status bar shows `[yolo]` while it is on, and `/yolo` is stored with the session, so a resume comes back the same way. `--yolo` only sets the starting value for sessions you never toggled. Tools that never declare permission scopes are unaffected (they never prompted).
+Toggle YOLO with `/yolo` in the current session. The status bar shows
+`[yolo]` while it is on. Maki saves the toggle with the session.
+`--yolo` sets the starting value for sessions you have never toggled.
+Explicit deny rules still apply. Tools without permission scopes run
+without prompting in either mode.
 
-To start in YOLO mode every time:
+In an interactive [CLI model tab](/docs/cli/#cli-models), YOLO approves
+eligible private edits, sandboxed commands, checks and read-only research
+requests. Each approval covers one request. Plan stays read-only. YOLO
+cannot enable a disabled tool or give the CLI a host shell. **Importing
+changes into your checkout always requires Ctrl+Y.** Commands and checks
+in a CLI task delegated by a native model still require separate approval.
+Maki rejects `--print --yolo` with CLI models.
+
+Set `always_yolo` to start new sessions in YOLO mode.
 
 ```lua
 -- ~/.config/maki/init.lua
@@ -315,3 +327,111 @@ A host Maki cannot resolve is left to the proxy. Sandboxes such as nono need thi
 ## Session Persistence
 
 When you save a session, its permission rules are saved too. Loading the session restores them.
+
+## External agents
+
+Direct agents require [folder trust](/docs/folder-trust/). Review the plugin,
+its command and the external CLI configuration before granting trust.
+The Vibe read profile runs in the checkout, limits the requested tools and
+denies permission requests. The external process can read files your account
+can access. Maki path rules do not confine that process.
+
+The native `acp` tool can delegate work when its plugin and tool permissions
+allow it. A scope such as `acp:vibe:read` controls dispatch. Review any
+returned artifact before approving a separate import.
+
+An interactive CLI tab can ask for a read-only Maki research task.
+The model must support a read-only worker. Maki checks the built-in
+`task` tool and the worker scope. Unless [YOLO mode](#yolo-mode) is on,
+you approve the exact question once, even with a saved tool grant.
+The worker starts on the same CLI model in the trusted checkout. It
+cannot run commands, edit files or delegate again. Plan and Build
+sessions keep their own conversations.
+
+### Compact source tools
+
+The [compact source tools](/docs/cli/#compact-source-tools) check folder
+trust and Maki read permissions during each call. They accept regular
+UTF-8 files up to 2 MiB. They reject links, nested mounts, Git metadata,
+common credential paths and the ACP plugin's `deny_read` patterns.
+These limits apply to the Maki tools. The CLI controls its own reads.
+
+The ACP plugin offers Python only when Maki's built-in `code_execution`
+tool is enabled and permitted. Scripts run in the Monty interpreter.
+They can call the checked `read`, `index`, `grep` and `glob` tools,
+including from `gather()`. Each function requires its own built-in tool.
+Scripts cannot open files directly, edit files, run commands or
+access the network. A denied call in `gather()` returns an `[ERROR]`
+string in its own position. Other results stay available.
+
+Claude uses one session-local MCP server over ACP. The adapter opens an
+authenticated loopback listener for the connection. Vibe uses its client
+tool interface. Neither receives the parent session's MCP configuration.
+
+### Offline commands
+
+The ACP plugin offers [offline commands in Build](/docs/cli/#review-changes)
+by default. Each run needs approval unless [YOLO mode](#yolo-mode) is on
+in that tab. The sandbox requires Linux
+with Bash, Git, Python 3 and Bubblewrap in `/usr/bin`.
+The systemd user manager must support cgroup v2 memory, CPU and task
+limits. Enable the bundled Bash tool. Any command denial, even a scoped
+one, disables the bridge because a project script can start other commands.
+
+Claude Code 2.1.339 with adapter 0.115.0 requests `mcp__maki__bash` over
+the local MCP server. Vibe 3.2.7 with harness 0.1.49 and Vibe 3.2.4 with
+harness 0.1.44 request `maki.run_command`.
+The CLI's own shell stays disabled. Plan, print mode and unattended tasks
+cannot approve commands.
+
+When prompted, review the command, directory and revision. The command
+includes any [RTK rewrite](/docs/token-economy/#cli-models). Ctrl+Y allows
+it once. Press **n** to decline. Task grants do not cover commands.
+The tool accepts one printable ASCII line up to 384 bytes.
+
+Each run gets a fresh writable copy at `/project`. Git compares it with
+the initial private copy. Host Git history, remotes, login files, network
+access and service sockets are unavailable. Include dependencies in the
+private copy. The signed-in CLI receives the exit status and up to 12 KiB
+of output, which can send project data to the model.
+
+The sandbox limits a command to one CPU, 1 GiB of RAM, 64 tasks and
+25 seconds. The project and temporary directory each have 256 MiB of
+writable space. Both disappear at exit. File edits made through the
+CLI remain available for separate review.
+
+### Offline Cargo checks
+
+The two fixed Cargo checks are off by default. To [enable checks for Claude
+or Vibe](/docs/cli/#review-changes), use Linux with
+Bubblewrap, a systemd user manager with cgroup v2 limits, and the system
+Rust toolchain with Clippy in `/usr/bin`. A command denial, including a
+scoped `bash` denial, disables checks. A task grant covers the private
+edits only.
+
+Claude uses the same local MCP server for checks. To offer only the
+check tool on this server, set `sandbox_commands = false` and
+`compact_tools = false`. Plan sessions and unattended workers have no
+check tool.
+
+When prompted, check the full command, working directory and revision.
+Ctrl+Y allows that invocation once. Press **n** to decline. The available
+commands are
+
+```sh
+/usr/bin/cargo test --frozen --lib --jobs=1
+/usr/bin/cargo clippy --frozen --lib --jobs=1 -- -D warnings
+```
+
+Both can execute project code, including build scripts. They run in a
+separate sandbox with a read-only copy at `/project`, a temporary home and
+disposable build output. The signed-in CLI stays outside. The command has
+no network or host Cargo cache. Commit a lockfile and include any required
+vendored dependencies in the private copy.
+
+The worker receives up to 12 KiB of output per invocation. This output
+can reach the model through your signed-in CLI. The sandbox
+limits a check to one CPU, 1 GiB of memory, 64 tasks and 25 seconds.
+The writable temporary filesystem holds 256 MiB. A failed or missing
+check leaves the edits available for review. Approval to import files is
+separate.

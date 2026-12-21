@@ -127,6 +127,7 @@ The rules:
 | [`maki.async.Permit`](#maki-async-Permit) | One slot in a semaphore, obtained from `Semaphore:acquire()`. |
 | [`maki.async.Task`](#maki-async-Task) | Handle returned by `maki.async.spawn`. |
 | [`maki.base64`](#maki-base64) | Base64 encoding and decoding, modelled after `vim.base64`. |
+| [`maki.claude`](#maki-claude) | Claude Code launch checks: the files Claude Code reads whatever its setting sources say, the shell environment of a coding worker, and the home state to hide from it. |
 | [`maki.env`](#maki-env) | Paths to maki's own directories (config, state, logs, legacy). |
 | [`maki.fn`](#maki-fn) | Process and environment helpers, modeled after Neovim's `vim.fn` job control. |
 | [`maki.fs`](#maki-fs) | File-system utilities, modelled after `vim.fs` and `vim.uv`. |
@@ -135,6 +136,7 @@ The rules:
 | [`maki.interpreter`](#maki-interpreter) | Run Python code in a memory-safe, time-limited sandbox. |
 | [`maki.json`](#maki-json) | JSON encoding, decoding, and schema validation. |
 | [`maki.json.SchemaValidator`](#maki-json-SchemaValidator) | A compiled JSON Schema validator. |
+| [`maki.toml`](#maki-toml) | Read TOML configuration. |
 | [`maki.keymap`](#maki-keymap) | Key mappings, modeled after `vim.keymap`. |
 | [`maki.log`](#maki-log) | Structured logging for plugins. |
 | [`maki.model`](#maki-model) | The model behind the focused session. |
@@ -159,6 +161,8 @@ The rules:
 | [`maki.ui.Buf`](#maki-ui-Buf) | A content buffer that holds styled lines of text. |
 | [`maki.uv`](#maki-uv) | System and environment utilities, modelled after `vim.uv`. |
 | [`maki.version`](#maki-version) | Version parsing and comparison with the same API as Neovim's `vim.version`. |
+| [`maki.workspace`](#maki-workspace) | Agent-neutral helpers for running a coding agent on a private copy of a checkout: path escaping, checkout and Git inspection, snapshot sanitizing, and private directories. |
+| [`maki.workspace.PrivateDir`](#maki-workspace-PrivateDir) | A private directory from `maki.workspace.private_dir`. |
 | [`maki.yaml`](#maki-yaml) | YAML encoding and decoding. |
 
 ## maki {#maki}
@@ -477,6 +481,30 @@ function. The handler receives `(input, ctx)` and returns either a plain
 string or a table with richer output fields.
 Invalid UTF-8 in the returned text becomes U+FFFD.
 
+`ctx:check_external_workspace(edit, local_only, scope)` returns true or `nil, error`.
+Call it before giving a separate process access to a workspace.
+It checks trust, model policy and read restrictions. Set `local_only` to
+true only for local artifact operations that never contact a model. Pass true for a writable copy
+to also check plan mode and file edit restrictions. Tool approval still applies.
+For a tool with kind `agent`, pass its resolved permission scope as the third
+argument to monitor access during the call, including when defaults apply.
+
+On Linux, a worker with a verified scope can call
+`ctx:external_source(handle, request)` with a handle from
+`maki.workspace.open_source`. Pass `{path=path}` for an outline or add
+`offset` and `limit` for a line range, as in `maki.agent.register`.
+Check `ctx:external_code_execution()` before offering or running
+sandboxed Python over those reads and before returning its output.
+
+A registered coding worker may offer offline checks when
+`ctx:external_checks()` is true. For disposable Bash commands also
+require `ctx:external_commands()` to return the Bash output limits.
+Ask before each invocation with
+`ctx:ask_external_check({id=id, check={argv=argv, cwd=cwd, revision=digest}})`.
+Use the same frozen revision and command as in `maki.agent.register`.
+Only `allow_once` authorizes that invocation. Cancel if the worker,
+call, command or revision changes while the user is deciding.
+
 `ctx:output_mode()` returns "compact" when the result goes to the model and
 "full" when code such as `code_execution` made the call. Apply output limits
 only in compact mode.
@@ -689,12 +717,13 @@ maki.api.register_prompt_hint({
 ### `maki.api.register_options()` {#maki-api-register_options}
 
 ```lua
-maki.api.register_options({spec})
+maki.api.register_options({spec}, {global_only?})
 ```
 
 Declare the options your plugin accepts under `plugins.<name>` in
 `maki.setup`, and get back what the user set merged with your defaults.
 Call it once, at the top level of your plugin file.
+Pass true as the second argument to refuse project overrides for launch settings.
 
 An unknown key, a wrong type, or a value below `min` fails the plugin
 load with a clear message, so users catch typos right away. Bad specs
@@ -707,6 +736,7 @@ fail the load too. The specs also feed the generated configuration docs.
   - `type` (`string`) Required when there is no default: "boolean", "integer", "number", or "string".
   - `min` (`number`) Optional. Minimum accepted value, numeric options only.
   - `desc` (`string`) Required. One line shown in the configuration docs.
+- `{global_only?}` (`boolean?`) Reject options from a project init.lua.
 
 **Returns:** (`table`) Merged options: the user's value where set, otherwise the default, or nil when neither exists.
 
@@ -1525,6 +1555,154 @@ maki.api.create_autocmd("SessionEnd", {
 
 ---
 
+### `maki.agent.register()` {#maki-agent-register}
+
+```lua
+maki.agent.register({spec})
+```
+
+Register an external conversation driver at plugin load. Requires `run`.
+Opening calls `open(ctx, opts)` with the trusted project directory,
+session ID, instructions and selected profile. `ctx.interactive` is true
+for a terminal tab and false for print mode. Return a table with
+`prompt(self, turn, text)`, `cancel(self)` and `close(self)`.
+Use `turn:emit({kind="text", delta=text})` for progress. Return
+`{status="completed", text=answer}` for the final message.
+
+On Linux, pin the workspace with `maki.workspace.open_source`. During a
+prompt, `turn:external_source(handle, {path=path})` returns the file outline
+or `nil, error`. Add both `offset` (first line, starting at 1) and `limit`
+(1 to 120) for numbered lines. Set `plain = true` on a range for
+the original text, including line endings. Plain reads fail if a line
+exceeds 500 bytes or the range needs clipping. Replies are limited to
+8 KiB. Only use a project-relative path, with no links, for a UTF-8
+file up to 2 MiB.
+If `ctx.code_execution` is true, you can offer Python over those same
+reads. Check `turn:external_code_execution()` before running a script
+and returning its result. Use `maki.interpreter.run` without `files`
+and expose only checked source tools as callbacks.
+
+`ctx.search_tools` lists the permitted search functions by name.
+In a worker call `ctx:external_search_tools()` instead. For each
+enabled function, call `turn:external_source(handle, {tool=name,
+pattern=pattern})`. Use a file pattern with `glob` and a line regex
+with `grep`. Both accept an optional relative directory in `path` and
+a result `limit` from 1 to 120. To restrict `grep` to matching paths,
+pass a file pattern in `include`. Results have one path per line or
+`path:line:text` for matches. An overlarge search returns `nil, error`.
+
+If `ctx.research` is true in a tab with a confirmed model, you can
+offer a read-only task. Emit a pending tool first. Call
+`turn:research(id, prompt)` with its ID and one line up to 512 bytes.
+The user must approve each request. Up to four requests per turn
+return `{text=answer, tokens=count}` or `nil, error`. The answer is
+limited to 8 KiB. The token count may be absent.
+The registered worker must check `ctx:external_research_model()`
+against the confirmed model before sending the prompt. A nil return
+means the caller did not request same-model research.
+
+Set `sandbox_checks = true` only for an isolated, offline check runner.
+Offer it only when `ctx.sandbox_checks` is true in a coding tab.
+Use `ctx.rtk` to decide whether to offer RTK filtering.
+After announcing a tool, call `turn:ask({id=id, action="check",
+check={argv=argv, cwd=cwd, revision=digest}})`. Use absolute paths,
+simple argument words and a 64-digit hex digest of the private copy.
+When `ctx.sandbox_commands` is present, you can also request
+`{"/usr/bin/bash", "--noprofile", "--norc", "-c", script}` on a
+disposable copy. Use one printable ASCII line. Apply any RTK rewrite
+before asking. The table gives the Bash limits `max_output_lines`
+and `max_output_bytes`.
+Only `allow_once` permits that exact invocation on the same revision.
+The driver enforces isolation, rejects changes and discards writes.
+
+Send tool progress with `turn:emit({kind="tool", id=id, title=title, state=state})`.
+Reuse the call ID for updates. If `turn.tool_locations` is true, the event
+can include `locations`, a list of project-relative paths for the live
+display. Omit the list to keep earlier locations or pass an empty list
+to clear them. Keep raw tool arguments and results out of the list.
+
+Set `selectable = true` to offer a read profile in the model picker.
+Only opt in after isolating launch settings and enforcing profile denials.
+Set `model_label` to a searchable description of the model or alias.
+Use `unlisted = true` to keep an old selector out of the model list
+while still accepting it by its owner-qualified name.
+Set `model_alias` to a unique `provider/model` name for a selectable
+model. Use a provider name that no API provider owns. Saved sessions
+and tier choices keep the original plugin identity.
+This requires the open and resume callbacks to report the selected
+model in `options.model.current` before the first prompt.
+
+To delegate through the task plugin, name a tool owned by this plugin
+in `task_tool`. The task plugin adds the prompt as `task` to a fresh copy
+of the string fields in `task_args`. The tool still needs permission.
+With a code profile and a review callback, supply `task_edit_args` for
+general tasks. These replace `task_args`. Keep research tasks read-only.
+To show external token usage and a review ID in the task row, return
+`state = { agent = name, profile = profile, tokens = count, review = id }`
+from the worker tool. Both `tokens` and `review` are optional. Only code
+tasks show a review ID. External usage stays separate from the parent bill.
+Map each profile to its tool scope in `profile_scopes` to apply denials
+to direct launches and further prompts too.
+
+Expose confirmed `options` by ID with `current` and `values`. Use an empty
+array for read-only choices. On success `configure(self, id, value)`
+updates and returns the full options table. Failure leaves it unchanged.
+Keep `remote_id` stable for the lifetime of the session.
+
+Include `usage` in a prompt result for the last turn. Copy reported
+`input_tokens`, `output_tokens`, `total_tokens`, `cached_read_tokens`
+and `cached_write_tokens` independently. Omit unknown counts. The
+`used` and `size` fields describe the current context window.
+
+Optional `usage(self)` returns `{status="completed", text=summary}` for
+the focused tab. Use only a verified local command. The UI displays
+this result without saving a message or changing turn usage. Omit the
+method if the agent has no such command.
+
+Optional `compact(self, instructions)` asks the connected CLI to
+summarize its own context. Verify support for the current session.
+Return `{status="completed", text=""}` only after confirmation, with
+optional `usage.used` and `usage.size` for the new window. Return
+`{status="refused", text=""}` if unavailable. Maki keeps the local
+transcript intact and gives this callback no tools or approvals.
+For automatic compaction during a prompt, if `turn.compaction_updates`
+is true, emit `{kind="compaction", active=true}` at the start and
+`{kind="compaction", active=false}` when it ends. Omit summary text.
+
+During startup, register a non-yielding `maki.async.on_cancel` hook
+to stop plugin-owned jobs if the user interrupts the connection.
+
+Optional `resume(ctx, opts)` restores a read session by `opts.resume_id`.
+Use `resume_build(ctx, opts)` for interactive Build sessions. Verify the
+private copy, its baseline and the completed CLI session before reconnecting.
+Return the same `remote_id` and confirmed options or fail without opening
+a new conversation. Do not replay saved messages or send a prompt.
+
+A code driver also supplies `review(request)`. Publish an immutable
+revision in the completed outcome's `artifact` field. A review receives
+`id`, `project` and `paths`. Only a user-selected apply request has an
+`apply({command=..., workdir=..., timeout=...})` callback. This asks for
+one-time approval and runs the reviewed command through the Bash tool.
+Return display text or `nil, reason`. A history review can run without open.
+With `inline_review = true`, an idle completed turn can also request a
+preview with `inline = true`. Return `text, nil, paths` to offer all the
+reviewed, ready relative paths for selection. Maki asks separately for
+approval before running an import. Omit paths for incomplete previews.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{spec}` (`table`) Unique name, display_name, profiles, open and optional resume and review callbacks.
+
+**Example:**
+
+```lua
+maki.agent.register({name="local", display_name="Local", profiles={"read"}, open=open_session})
+```
+
+---
+
 ### `maki.agent.resolve_model()` {#maki-agent-resolve_model}
 
 ```lua
@@ -1535,7 +1713,9 @@ Look up the model that the current agent is using, or pick a cheaper one.
 You might want a cheaper model for simple subtasks (summaries, classification)
 without hard-coding a model name.
 
-The returned table has fields: `id` (string), `tier` (string),
+External task targets return `spec`, `id`, `provider`, `task_tool` and
+`task_args`, plus `task_edit_args` for file-only coding workers. Run the tool through `call_tool` with the task text.
+Native targets have fields: `id` (string), `tier` (string),
 `provider` (string), `spec` (string), `assigned_tier` (string?).
 `assigned_tier` is set when the user assigned this model to that tier, and
 nil for an explicit `spec`, the inherited model or a curated default. Mention
@@ -1546,10 +1726,10 @@ assigned model no longer resolves, you get an error instead of another model.
 
 - `{ctx}` (`LuaCtx`) Agent context.
 - `{opts?}` (`table?`) Optional fields:
-  - `tier` (`string?`) target tier, e.g. `"fast"`, `"mid"`, `"best"`. Clamped to
-    the parent tier so you cannot escalate. Resolved by
-    `maki.model.tier`, so a `/model` pick for the tier wins over the
-    session provider's curated default.
+  - `tier` (`string?`) `"weak"`, `"medium"` or `"strong"`. Maki caps this at
+    the parent tier, then checks the assignment for that tier. A pick in
+    `/model` wins even at the parent tier. Omit both selectors to inherit
+    the parent model.
   - `spec` (`string?`) exact model spec string, e.g. `"claude-3-5-haiku-20241022"`.
     Takes precedence over `tier`.
 
@@ -1558,10 +1738,48 @@ assigned model no longer resolves, you get an error instead of another model.
 **Example:**
 
 ```lua
-local model, err = maki.agent.resolve_model(ctx, { tier = "fast" })
+local model, err = maki.agent.resolve_model(ctx, { tier = "weak" })
 if err then error(err) end
 print(model.spec, model.tier)
 ```
+
+---
+
+### `maki.agent.cwd()` {#maki-agent-cwd}
+
+```lua
+maki.agent.cwd({ctx})
+```
+
+The calling session's canonical working directory. Under ACP it can differ from
+the process directory. Outside a handler, returns nil and an error.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) Agent context.
+
+**Returns:** (`string?`, `string?`) Session directory, or nil and an error.
+
+---
+
+### `maki.agent.instructions()` {#maki-agent-instructions}
+
+```lua
+maki.agent.instructions({ctx})
+```
+
+Load the project and global instructions for the calling session's directory.
+Outside a handler, returns nil and an error.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{ctx}` (`LuaCtx`) Agent context.
+
+**Returns:** (`string?`, `string?`) Instruction text, or nil and an error.
 
 ---
 
@@ -1573,8 +1791,8 @@ maki.agent.system_prompt({ctx}, {opts})
 
 Build a system prompt from the parent's resolved prompt catalogue.
 Plugin template and section replacements apply. Environment variables like
-`{cwd}` are substituted automatically. Use this when you need a ready-made
-prompt for a subagent session.
+`{cwd}`, the session directory, are substituted automatically. Use this
+when you need a ready-made prompt for a subagent session.
 
 **Parameters:**
 
@@ -1586,8 +1804,8 @@ prompt for a subagent session.
 
   - `instructions` (`string|boolean?`) text inserted at the template's
     `{{instructions}}` marker.
-    `true` loads project instruction files.
-    `false` or nil omits them.
+    `true` loads the project instruction files of the session directory,
+    which needs the `fs_read` permission. `false` or nil omits them.
   - `tools` (`table[]?`) the definitions the session will get, as returned
     by `maki.agent.tools`. A plugin's hints are dropped when none of its
     tools are in it. Without it, the hints follow the config.
@@ -1745,9 +1963,12 @@ through optional callbacks while the tool runs.
   - `on_usage` (`function?`) called with a subagent's running total cost
     after each of its turns, like `"$0.072"`, or its token counts when the
     model has no price. Must not yield.
+  - `on_state` (`function?`) receives the child's saved display state once,
+    if present, before the call returns. Must not yield.
   - `on_movable` (`function?`) called with `true` when the child registers
     `ctx:on_background`, so the caller knows it may outlive the turn, and
-    `false` if it loses that. Must not yield.
+    `false` if it loses that. You can move the parent with
+    `ctx:background()` here. Don't wait for the child to finish.
   - `on_task` (`function?`) called with the task id when the child runs as
     a subagent, which `/tasks` then lists as a task of its own. Must not
     yield.
@@ -2627,6 +2848,102 @@ maki.base64.decode("aGVsbG8=") -- "hello"
 ```
 
 
+## maki.claude {#maki-claude}
+
+Claude Code launch checks: the files Claude Code reads whatever its
+setting sources say, the shell environment of a coding worker, and
+the home state to hide from it. Linux only. On other systems the
+table holds only `unsupported`, a message string, and
+`home_state_prefix`.
+
+```lua
+local launch, err = maki.claude.prepare_launch(maki.uv.os_environ(), nil, cwd)
+if not launch then
+  return { llm_output = err, is_error = true }
+end
+if #launch.conflicts > 0 then
+  return { llm_output = table.concat(launch.conflicts, "\n"), is_error = true }
+end
+```
+
+---
+
+### `maki.claude.shell_secret_problem()` {#maki-claude-shell_secret_problem}
+
+```lua
+maki.claude.shell_secret_problem({env})
+```
+
+Report credentials that a coding worker could read from its shell environment.
+
+**Parameters:**
+
+- `{env}` (`table`) Child environment.
+
+**Returns:** (`string?`) Reason to refuse the coding call.
+
+---
+
+### `maki.claude.home_state_files()` {#maki-claude-home_state_files}
+
+```lua
+maki.claude.home_state_files({home})
+```
+
+Existing home state and temporary copies that must be hidden from workers.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{home}` (`string`) Home directory.
+
+**Returns:** (`table?`, `string?`) State filenames, or nil and the error.
+
+---
+
+### `maki.claude.prepare_launch()` {#maki-claude-prepare_launch}
+
+```lua
+maki.claude.prepare_launch({environ}, {configured?}, {cwd})
+```
+
+Find what a Claude Code launch from {cwd} must protect and where its private
+files can go, and check the files Claude Code reads whatever its setting
+sources say: user, project and local settings, and the global config's
+`env` and project `allowedTools`. A fallback scratch base is created with
+mode 0700 when TMPDIR is unusable, even when `conflicts` is not empty.
+
+`configured` and the `CLAUDE_CONFIG_DIR` in {environ} must be exactly what
+the child gets: set the child's `CLAUDE_CONFIG_DIR` to a non-empty
+`configured`, else leave the inherited one. An empty value counts as
+unset, so drop an empty `CLAUDE_CONFIG_DIR` from the child's environment.
+{environ} must also carry the parent's `TMPDIR`, which picks the scratch
+base. The `allowedTools` check covers {cwd} and its ancestors, so pass
+the original checkout, not a snapshot of it. `denied` also holds a
+worktree's or submodule's external Git directory.
+
+Requires the `fs_read` and `fs_write` [plugin permissions](#plugin-permissions).
+
+**Parameters:**
+
+- `{environ}` (`table`) Parent environment variables, `TMPDIR` included.
+- `{configured?}` (`string?`) Explicit config directory.
+- `{cwd}` (`string`) Session directory: the original checkout, not a snapshot.
+
+**Returns:** (`table?`, `string?`) `config_dir` (the config directory Claude Code reads), `denied` (protected checkout directories), `scratch_base` and `conflicts` (one line per refused file or key, empty when none), or nil and the error.
+
+---
+
+### `maki.claude.home_state_prefix` {#maki-claude-home_state_prefix}
+
+```lua
+maki.claude.home_state_prefix
+```
+
+The name prefix of Claude Code's state files in the home directory, including the temporary copies it writes next to them.
+
+
 ## maki.env {#maki-env}
 
 Paths to maki's own directories (config, state, logs, legacy).
@@ -2769,7 +3086,18 @@ Requires the `run` [plugin permission](#plugin-permissions).
   `{ "tail", "-F", path }`.
 - `{opts?}` (`table?`) Optional settings:
   - `cwd` (`string?`) working directory (tilde is expanded).
-  - `env` (`table?`) extra environment variables, `{ VAR = "value" }`.
+  - `env` (`table?`) environment variables, `{ VAR = "value" }`, added to
+    maki's environment.
+  - `clear_env` (`boolean?`) use only `env` for the child environment
+    (default false). Without an explicit `PATH`, the program (or the
+    shell, for a string command) is resolved through maki's `PATH`.
+  - `guard` (`boolean?`) on Linux, stop remaining group members as soon as
+    the leader exits, including descendants that keep the output pipes
+    open, or when maki dies, even from SIGKILL. Elsewhere `jobstart`
+    answers nil plus an error.
+  - `timeout_ms` (`integer?`) stop the process group after this many
+    milliseconds, or at once for `0`. The deadline runs independently of
+    Lua callbacks.
   - `on_stdout` (`function?`) called with `(job_id, line, "stdout", bytes)`
     for each stdout line, the stream name third as in Neovim (which
     passes a list of lines where maki passes one). `bytes` is the line's
@@ -2777,10 +3105,18 @@ Requires the `run` [plugin permission](#plugin-permissions).
     the line was cut. Bytes that are not UTF-8 arrive as U+FFFD.
   - `on_stderr` (`function?`) called with `(job_id, line, "stderr", bytes)`
     for each stderr line.
-  - `on_exit` (`function?`) called with `(job_id, code)` when the process finishes.
+  - `on_exit` (`function?`) called with
+    `(job_id, code, "exit", timed_out, stderr_tail)` when the process
+    stops. `timed_out` is true when the `timeout_ms` deadline stopped the
+    job (on Unix, only while its leader still ran). `stderr_tail` holds up
+    to the last 10 stderr lines, each cut to 4096 bytes plus a
+    ` [truncated]` marker, even when `tail` is smaller.
   - `stdout` (`string|false?`) append stdout to this path, or `false` to
     discard it.
   - `stderr` (`string|false?`) same for stderr; both may name one path.
+  - `stdin` (`string?`) `"pipe"` to write to the job with `chansend`.
+    Defaults to `"null"`, no input. Neovim defaults to `"pipe"`, but a
+    job that reads an open pipe with no data hangs.
   - `scope` (`string|table?`) job lifetime. `"task"` (default) ends the job
     with the current call. `"plugin"` keeps it alive until the plugin
     unloads or reloads. `{ session = "<id>" }` keeps it alive until that
@@ -2874,12 +3210,13 @@ maki.fn.jobwait({job_id}, {timeout_ms?})
 ```
 
 Wait for a job to finish and collect its output. Returns a result
-table with `stdout`, `stderr`, `exit_code`, and `truncated`. The output
-starts from the job's captured tail, which holds what was delivered before
-the wait, and a live job adds every line from then on. `truncated` says
-whether that tail had already lost a line by then (`tail` too small or 0,
-or the stream redirected away). It doesn't count lines cut by
-`max_line_bytes`: those still arrive, ending in `...`.
+table with `stdout`, `stderr`, `exit_code`, `timed_out`, and `truncated`.
+The output starts from the job's captured tail, which holds what was
+delivered before the wait, and a live job adds every line from then on.
+`truncated` says whether that tail had already lost a line by then (`tail`
+too small or 0, or the stream redirected away). It doesn't count lines cut
+by `max_line_bytes`: those still arrive, ending in `...`.
+`timed_out` is true when the job's own `timeout_ms` deadline stopped it.
 
 While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 callbacks fire as events arrive (like Neovim), so you can stream
@@ -2895,8 +3232,8 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{job_id}` (`integer`) Job id returned by `jobstart`.
 - `{timeout_ms?}` (`integer?`) Maximum wait in milliseconds (default 30000).
 
-**Returns:** (`table?`, `string?`) `{ stdout, stderr, exit_code, truncated }`, or
-  nil plus an error on timeout or an unknown job.
+**Returns:** (`table?`, `string?`) `{ stdout, stderr, exit_code, timed_out,
+  truncated }`, or nil plus an error on timeout or an unknown job.
 
 **Example:**
 
@@ -2926,8 +3263,9 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{job_id}` (`integer`) Job id returned by `jobstart`.
 
 **Returns:** (`table|nil`, `string|nil`) `{ id, command, name, pid, session, status,
-  exit_code, elapsed_secs, stdout_lines, stderr_lines }`, or nil and
-  an error. `status` is `"running"` or `"exited"`.
+  exit_code, timed_out, elapsed_secs, stdout_lines, stderr_lines }`, or nil
+  and an error. `status` is `"running"` or `"exited"`. `timed_out` is true
+  once the job's own `timeout_ms` deadline stopped it.
 
 **Example:**
 
@@ -2958,7 +3296,7 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{session?}` (`string?`) Session id filter.
 
 **Returns:** (`table`) array of `{ id, command, name, pid, session, status,
-  exit_code, elapsed_secs }`.
+  exit_code, timed_out, elapsed_secs }`.
 
 **Example:**
 
@@ -2980,7 +3318,8 @@ callbacks of its session-owned jobs, but the processes keep running.
 
 Keys absent from {opts} leave the current callback alone. Attaching
 `on_exit` to a job that already exited still fires it once, with the
-recorded exit code, so a reload racing the exit cannot lose it.
+recorded exit code, timeout status and stderr tail, so a reload racing
+the exit cannot lose it.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -3040,6 +3379,93 @@ end
 
 ---
 
+### `maki.fn.jobcapabilities()` {#maki-fn-jobcapabilities}
+
+```lua
+maki.fn.jobcapabilities()
+```
+
+Check which child process controls this host supports before starting a job.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Returns:** (`table`) Boolean fields `guard` and `clear_env` for `jobstart`.
+
+**Example:**
+
+```lua
+local can_guard = maki.fn.jobcapabilities().guard
+```
+
+---
+
+### `maki.fn.chansend()` {#maki-fn-chansend}
+
+```lua
+maki.fn.chansend({job_id}, {data})
+```
+
+Write {data} to job {job_id}'s stdin. Start the job with `stdin = "pipe"`.
+Unlike `vim.fn.chansend`, an error returns nil and a message instead of 0.
+List items use newline separators. A newline inside an item becomes NUL.
+The final item has no newline suffix.
+
+Each call is written whole, so two calls never mix. Data the job has not
+read yet waits in a queue, and once about 16 MiB waits, `chansend` waits
+for the job to read. `chanclose`, `jobstop`, or a job that closes its
+stdin or exits ends a waiting call with an error.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{data}` (`string|integer|table`) Text to write, a number, or a list of
+  strings and numbers.
+
+**Returns:** (`integer?`, `string?`) Bytes accepted, or nil and an error.
+
+**Example:**
+
+```lua
+local id = maki.fn.jobstart({ "cat" }, { stdin = "pipe" })
+maki.fn.chansend(id, "hello\n")
+maki.fn.chanclose(id, "stdin")
+maki.fn.jobwait(id)
+```
+
+---
+
+### `maki.fn.chanclose()` {#maki-fn-chanclose}
+
+```lua
+maki.fn.chanclose({job_id}, {stream})
+```
+
+Close job {job_id}'s stdin, so the job reads end of file once it has read
+what `chansend` queued. Like `vim.fn.chanclose`, but only for the
+`"stdin"` stream: without a stream, Neovim closes every stream, while this
+closes stdin. The {stream} argument is kept, so a call written for Neovim
+works unchanged. A later `chansend` answers the no-pipe error.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{job_id}` (`integer`) Job id returned by `jobstart`.
+- `{stream}` (`string?`) `"stdin"`, which is also the default. Any other
+  stream throws.
+
+**Returns:** (`integer?`, `string?`) `1`, as Neovim returns, or nil and an error.
+
+**Example:**
+
+```lua
+maki.fn.chanclose(id, "stdin")
+```
+
+---
+
 ### `maki.fn.executable()` {#maki-fn-executable}
 
 ```lua
@@ -3064,6 +3490,33 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 if maki.fn.executable("rg") == 1 then
   -- use ripgrep
 end
+```
+
+---
+
+### `maki.fn.exepath()` {#maki-fn-exepath}
+
+```lua
+maki.fn.exepath({name})
+```
+
+Return the full path of the program {name} runs as, found the way
+`execvp` would from maki's current directory, or `""` when there is none.
+Like `vim.fn.exepath`.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{name}` (`string`) Program name (e.g. `"git"`) or a path to it.
+
+**Returns:** (`string`) Absolute path of the executable, or `""` if not found.
+
+**Example:**
+
+```lua
+local git = maki.fn.exepath("git")
+if git ~= "" then print("git at " .. git) end
 ```
 
 ---
@@ -3258,13 +3711,13 @@ print(("lines 101-%d of %d"):format(100 + #page.lines, page.total))
 ### `maki.fs.metadata()` {#maki-fs-metadata}
 
 ```lua
-maki.fs.metadata({path})
+maki.fs.metadata({path}, {opts?})
 ```
 
 Get metadata for the file or directory at {path}.
 Returns a table with `size` (integer), `is_file` (boolean), `is_dir` (boolean),
 and `mtime` (number, fractional seconds since the Unix epoch; absent when the
-filesystem does not report a modification time).
+filesystem does not report a modification time). `is_symlink` is true for an unfollowed link.
 If {path} does not exist, returns nil with no error.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
@@ -3272,6 +3725,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative path.
+- `{opts?}` (`table?`) `follow` (boolean, default true): follow symlinks.
 
 **Returns:** (`table?`, `string?`) Metadata table, nil if missing, or nil plus an error message.
 
@@ -3283,6 +3737,42 @@ if meta and meta.is_file then
   print("size: " .. meta.size)
 end
 ```
+
+---
+
+### `maki.fs.realpath()` {#maki-fs-realpath}
+
+```lua
+maki.fs.realpath({path})
+```
+
+Resolve a path to its canonical absolute name.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{path}` (`string`) Existing path.
+
+**Returns:** (`string?`, `string?`) Physical path, or nil and the error.
+
+---
+
+### `maki.fs.mkdtemp()` {#maki-fs-mkdtemp}
+
+```lua
+maki.fs.mkdtemp({template})
+```
+
+Create a temporary directory, mode 0700 on Unix. The caller owns its cleanup.
+
+Requires the `fs_write` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{template}` (`string`) Path ending in XXXXXX.
+
+**Returns:** (`string?`, `string?`) Created directory, or nil and the error.
 
 ---
 
@@ -3527,6 +4017,36 @@ for _, e in ipairs(entries) do
   print(e[1], e[2]) -- "main.rs" "file", "tests/lib.rs" "file"
 end
 ```
+
+---
+
+### `maki.fs.try_lock()` {#maki-fs-try_lock}
+
+```lua
+maki.fs.try_lock({path})
+```
+
+Try to hold an exclusive file lock. `close()` releases it, and so does the
+garbage collection of a handle nothing refers to any more. An existing lock
+file is used whoever owns it, so keep it in a directory only you can write.
+
+Requires the `fs_write` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{path}` (`string`) Lock file, created with mode 0600 on Unix if absent. On Unix a symlink as its last component is refused.
+
+**Returns:** (`userdata?`, `string?`) Lock with close(), nil and `maki.fs.lock_busy` if busy, or nil and an I/O error.
+
+---
+
+### `maki.fs.lock_busy` {#maki-fs-lock_busy}
+
+```lua
+maki.fs.lock_busy
+```
+
+The error string returned by `try_lock` while another caller holds the lock.
 
 ---
 
@@ -4050,7 +4570,7 @@ maki.interpreter.run({code}, {opts})
 ```
 
 Run Python code in a sandboxed interpreter with memory and time limits.
-Stdout lines are streamed to your {on_output} callback as they are produced.
+Set {on_output} to stream stdout lines as they are produced.
 If the Python code calls tools, those calls are dispatched to the Lua
 functions you provide in {opts}.tools.
 
@@ -4066,11 +4586,15 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{opts}` (`table`) Required fields:
   - `timeout` (`integer`) execution time limit in seconds.
   - `max_memory_mb` (`integer`) memory limit in megabytes.
-  - `on_output` (`function`) called with each stdout line (string) as it is
-    produced. Must not yield.
 
   Optional fields:
 
+  - `on_output` (`function?`) called with each stdout line (string) as it is
+    produced. Must not yield.
+  - `max_tool_calls` (`integer?`) end the run before dispatching a batch
+    that would put the total number of tool calls over this limit.
+  - `max_stdout_bytes` (`integer?`) cap printed bytes including line
+    endings. Exceeding the limit fails the run.
   - `preamble` (`string?`) Python source (imports, helpers) compiled ahead of
     {code}. Tracebacks are rebased so line 1 is {code} line 1.
   - `tools` (`table?`) map of `name -> function` for tools the sandbox may call.
@@ -4253,6 +4777,36 @@ local errs = validator:validate({ name = 123 })
 if errs then
   for _, msg in ipairs(errs) do print(msg) end
 end
+```
+
+
+## maki.toml {#maki-toml}
+
+Read TOML configuration.
+
+---
+
+### `maki.toml.decode()` {#maki-toml-decode}
+
+```lua
+maki.toml.decode({text})
+```
+
+Parse a TOML document into Lua tables. Arrays use one-based indices.
+Parse errors omit the source text so a malformed settings file cannot
+expose its values in a diagnostic.
+
+**Parameters:**
+
+- `{text}` (`string`) TOML document.
+
+**Returns:** (`table?`, `string?`) Parsed document or nil and an error.
+
+**Example:**
+
+```lua
+local config = assert(maki.toml.decode("[worker]\nenabled = true"))
+print(config.worker.enabled)
 ```
 
 
@@ -4643,8 +5197,7 @@ maki.log.error("failed to connect to API")
 
 The model behind the focused session. Good for a keybind that flips
 between your two go-to models, or lifts thinking for one hard question.
-Without an interactive UI every function returns
-`nil, "no interactive UI attached"`.
+`get`, `available` and `set` require an interactive UI.
 
 ---
 
@@ -4679,6 +5232,10 @@ differ from the provider fallback.
 `context_window` is the window the session uses, with any cap applied.
 `context_window_override` is the session's cap, or nil.
 
+External tabs report `external = true` and `profile`. The spec identifies
+the route. The worker supplies `resolved_model` and `context_window` when
+available.
+
 **Returns:** (`table|nil`, `string|nil`) `{spec, id, provider, thinking,
   thinking_shown, thinking_options, fast, supports_thinking,
   supports_fast, context_window, context_window_override?}`, or nil and an
@@ -4706,7 +5263,7 @@ Lists the model specs you can switch to: what the providers you are logged
 into offer, minus what your model policy blocks. The list fills in the
 background at startup, so right after launch it can still be empty.
 
-**Returns:** (`table|nil`, `string|nil`) Array of `"provider/id"` specs, or nil and an error.
+**Returns:** (`table|nil`, `string|nil`) Array of `"provider/id"` and `"@plugin/agent"` specs, or nil and an error.
 
 **Example:**
 
@@ -4727,12 +5284,16 @@ window cap. Fields you leave out stay as they are, so this doubles as a
 thinking-only switch. Answers with the new state, in the same shape `get`
 returns.
 
+Switch to an external model by spec alone. In an external tab you can
+set `thinking` separately to a name from `thinking_options`. Fast mode
+and context window caps require a native tab.
+
 Requires the `session_settings` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{opts}` (`string|table`) A model spec, or a table with any of:
-  - `spec` (`string`) `"provider/id"`, as listed by `available()`.
+  - `spec` (`string`) `"provider/id"` or `"@plugin/agent"`, as listed by `available()`;
   - `thinking` (`string|number`) `"off"`, `"adaptive"`, an effort level
     (`"minimal"` to `"max"`), a token budget, or `""` to toggle it on and off.
   - `fast` (`boolean`) Anthropic fast mode.
@@ -4807,9 +5368,14 @@ endpoint may never report. The provider's own adjustments apply, as they do
 for a session. Purely local -- no UI round-trip, no network -- so it also
 works from slash commands and headless embeddings.
 
+External routes return `spec`, `id`, `provider`, `provider_display`,
+`external = true` and `can_delegate`. Registration alone does not establish
+the underlying model, pricing, or permission to launch. The optional
+`model_label` describes the registered choice shown in the picker.
+
 **Parameters:**
 
-- `{spec}` (`string`) `"provider/id"`, as listed by `available()`.
+- `{spec}` (`string`) `"provider/id"` or `"@plugin/agent"`, as listed by `available()`.
 
 **Returns:** (`table|nil`, `string|nil`) `{spec, id, provider, provider_display,
   tier, family, subsidised_by?, context_window, max_output_tokens?, free?,
@@ -4843,6 +5409,29 @@ works from slash commands and headless embeddings.
 ```lua
 local m, err = maki.model.info("anthropic/claude-opus-4-6")
 if m and m.subsidised_by then print(m.subsidised_by, m.pricing.input) end
+```
+
+---
+
+### `maki.model.is_external()` {#maki-model-is_external}
+
+```lua
+maki.model.is_external({spec})
+```
+
+Whether `spec` uses plugin execution, including a registered model alias.
+This checks the name only. Use `maki.model.info` to check availability.
+
+**Parameters:**
+
+- `{spec}` (`string`) Model name or owner-qualified selector.
+
+**Returns:** boolean
+
+**Example:**
+
+```lua
+if maki.model.is_external(spec) then print("Separate session") end
 ```
 
 
@@ -5671,6 +6260,7 @@ The returned table:
 ```text
 {
   id, cwd, model, mode = "build" | "plan",
+  external,          -- agent identity for external history only
   thinking, fast,    -- nil under headless drivers
   status = "idle" | "working" | "needs_input" | "stored",
   focused, updated_at,
@@ -5684,7 +6274,9 @@ The returned table:
 ```
 
 `status` is `"stored"` for a session nothing here runs. Its `model` is the
-one it was saved with, resolved only when it opens.
+one it was saved with, resolved only when it opens. External history
+keeps the agent, plugin, profile and confirmed settings in `external`.
+The remote session ID stays private.
 
 `usage` and `cost` include subagent spend. `context_size` is the main
 session's own, since a subagent runs its own window. There is no
@@ -5958,6 +6550,13 @@ maki.session.new({opts?})
 Creates a session from the document `maki.session.export` returns, or
 from nothing.
 
+Headless imports of external transcripts preserve the agent identity
+as history only. The native TUI rejects external transcripts.
+
+In a live external read tab, `{ focus = true }` alone opens a fresh
+conversation on the same selectable route. The worker starts when the
+user submits a prompt. A prompt or transcript cannot inherit that route.
+
 Whatever the document leaves out is what a new tab would get: in the TUI
 the focused tab's project, model, mode, thinking, fast and workflow, under
 `maki -p` and sdk mode the project of the session they run, under ACP the
@@ -5981,9 +6580,10 @@ with its location, like `messages[12].content[2]: ...` (0-based, as in
 the JSON document). A block of a known type that does not parse, or one
 without a `type`, is refused too, while one of a type this build does not
 know is kept. Thinking blocks and `thought_signature` are dropped: they
-are bound to a system prompt the new session will not have. `model` is
-stored as given and resolved when the session opens, falling back with a
-warning like any resume.
+are bound to a system prompt the new session will not have. Native models
+resolve when the session opens, falling back with a warning like any resume.
+A registered CLI alias or `@plugin/agent` selector requires a transcript
+from the matching CLI.
 
 Image sources may be a `maki.image.Image` or the
 `{ type = "base64", media_type, data }` table `maki.json` gives. An empty
@@ -6033,10 +6633,10 @@ local id, err = maki.session.new({ prompt = "fix the tests", focus = true })
 maki.session.prompt({text}, {opts?})
 ```
 
-Sends {text} as a regular user prompt to a live session. The text is
-never interpreted: slash commands, `exit`, and `!` shell prefixes are
-all sent to the model verbatim. If the session is currently streaming,
-the prompt is queued and picked up when the agent reaches it.
+Sends {text} as a regular user prompt to a live session. A streaming
+session queues it. Native models receive the text verbatim. Connected
+CLI models accept plain prompts only. They refuse slash commands,
+`exit`, shell prefixes and prompts with pending mode context.
 
 Requires the `agent` and `session_write` [plugin permissions](#plugin-permissions).
 
@@ -9419,8 +10019,8 @@ Provides access to the working directory, home directory, environment
 variables and the wall clock. None of these functions throw.
 
 Filesystem location queries (`cwd`, `os_homedir`) need `fs_read`, while
-`os_getenv` reads the process environment, where secrets live, so it needs
-`env`.
+`os_getenv` and `os_environ` read the process environment, which can
+hold secrets, so they need `env`.
 
 ```lua
 local home = maki.uv.os_homedir()
@@ -9472,7 +10072,7 @@ local home = maki.uv.os_homedir() -- e.g. "/home/user"
 ### `maki.uv.os_getenv()` {#maki-uv-os_getenv}
 
 ```lua
-maki.uv.os_getenv({name})
+maki.uv.os_getenv({name}, {inherited?})
 ```
 
 Look up the environment variable {name}. Like `vim.uv.os_getenv`.
@@ -9483,6 +10083,7 @@ Requires the `env` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{name}` (`string`) Name of the environment variable.
+- `{inherited?}` (`boolean?`) When true, ignore values loaded from global and project `.env` files.
 
 **Returns:** (`string?`) Variable value, or nil if not set.
 
@@ -9490,6 +10091,32 @@ Requires the `env` [plugin permission](#plugin-permissions).
 
 ```lua
 local editor = maki.uv.os_getenv("EDITOR") or "vi"
+```
+
+---
+
+### `maki.uv.os_environ()` {#maki-uv-os_environ}
+
+```lua
+maki.uv.os_environ({inherited?})
+```
+
+Return every environment variable as a `{ NAME = value }` table, like
+`vim.uv.os_environ`. Variables whose name or value is not UTF-8 are left
+out.
+
+Requires the `env` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{inherited?}` (`boolean?`) When true, omit variables loaded from .env files.
+
+**Returns:** (`table`) Environment variables, with the name as the key.
+
+**Example:**
+
+```lua
+for name in pairs(maki.uv.os_environ()) do print(name) end
 ```
 
 ---
@@ -9697,6 +10324,243 @@ maki.version.last({ "1.9.0", "1.10.0", "1.2.0" }) -- "1.10.0", nil
 ```
 
 
+## maki.workspace {#maki-workspace}
+
+Agent-neutral helpers for running a coding agent on a private copy of
+a checkout: path escaping, checkout and Git inspection, snapshot
+sanitizing, and private directories. Linux only. On other systems the
+table holds only `unsupported`, a message string, and
+`object_id_lengths`.
+
+```lua
+local dir, err = maki.workspace.private_dir(base, root, {})
+if not dir then return err end
+local config = dir.path .. "/config.json"
+```
+
+---
+
+### `maki.workspace.escape_path()` {#maki-workspace-escape_path}
+
+```lua
+maki.workspace.escape_path({text}, {shell?})
+```
+
+Quote a path for Bash or escape invisible characters for display.
+
+**Parameters:**
+
+- `{text}` (`string`) Raw path bytes.
+- `{shell?}` (`boolean?`) Emit a Bash-quoted path.
+
+**Returns:** (`string`) Escaped path.
+
+---
+
+### `maki.workspace.project_git_dir()` {#maki-workspace-project_git_dir}
+
+```lua
+maki.workspace.project_git_dir({project})
+```
+
+Resolve the checkout's Git directory, for example to share a lock across
+worktree spellings. Pass an absolute path: a relative one resolves
+against maki's process directory, not the session's.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{project}` (`string`) Absolute checkout directory or one of its subdirectories.
+
+**Returns:** (`string?`, `string?`) Git directory, or nil and the error.
+
+---
+
+### `maki.workspace.sanitize_git()` {#maki-workspace-sanitize_git}
+
+```lua
+maki.workspace.sanitize_git({snapshot}, {quarantine}, {git}, {prune_links})
+```
+
+Move Git metadata out of a stopped worker's snapshot and restore its
+trusted root pointer. Embedded repositories are quarantined with their
+configs disabled. Directory links are not followed. Pass absolute paths:
+a relative one resolves against maki's process directory, not the
+session's.
+
+Requires the `fs_write` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{snapshot}` (`string`) Absolute snapshot directory.
+- `{quarantine}` (`string`) Absolute private directory for preserved metadata.
+- `{git}` (`string`) Absolute trusted artifact repository.
+- `{prune_links}` (`boolean`) Remove escaping links before the worker starts.
+
+**Returns:** (`table?`, `string?`) Metadata and repository paths, or nil and the error.
+
+---
+
+### `maki.workspace.unpack_blobs()` {#maki-workspace-unpack_blobs}
+
+```lua
+maki.workspace.unpack_blobs({batch}, {stage}, {hashes})
+```
+
+Unpack a `git cat-file --batch` output file into private stage files.
+Pass absolute paths: a relative one resolves against maki's process
+directory, not the session's.
+
+Requires the `fs_write` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{batch}` (`string`) Absolute path of the batch output file.
+- `{stage}` (`string`) Absolute path of the stage directory.
+- `{hashes}` (`table`) Requested object ids in batch order.
+
+**Returns:** (`boolean?`, `string?`) True, or nil and the error.
+
+---
+
+### `maki.workspace.resolve_root()` {#maki-workspace-resolve_root}
+
+```lua
+maki.workspace.resolve_root({root}, {cwd}, {denied})
+```
+
+Resolve an artifact root, including a missing tail, outside the checkout
+that holds {cwd} and outside every {denied} dir. A link to a missing
+target on the way to any of the paths fails the call, because the target
+could be made later inside the checkout. Pass absolute paths: a relative
+one resolves against maki's process directory, not the session's.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{root}` (`string`) Absolute artifact root.
+- `{cwd}` (`string`) Absolute session directory.
+- `{denied}` (`table`) Absolute protected checkout directories.
+
+**Returns:** (`string?`, `string?`) Resolved path, or nil and the error.
+
+---
+
+### `maki.workspace.checkout_files()` {#maki-workspace-checkout_files}
+
+```lua
+maki.workspace.checkout_files({paths})
+```
+
+Inspect import targets in one call. Missing entries are false. Pass
+absolute paths: a relative one resolves against maki's process directory,
+not the session's.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{paths}` (`table`) Absolute checkout file paths.
+
+**Returns:** (`table?`, `string?`) Regular and owner-executable flags, or nil and an I/O error.
+
+---
+
+### `maki.workspace.open_source()` {#maki-workspace-open_source}
+
+```lua
+maki.workspace.open_source({root}, {denied})
+```
+
+Pin a directory for the read-only tools of a CLI session or worker.
+Pass the returned handle to `turn:external_source` or `ctx:external_source`.
+Use the project root for Plan and the private copy for Build. The peer
+supplies only a relative file name. Links and nested mounts are refused.
+
+Requires the `fs_read` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{root}` (`string`) Absolute directory selected by the plugin.
+- `{denied}` (`table`) Project-relative globs to exclude, including directories.
+
+**Returns:** (`userdata?`, `string?`) Opaque source handle or nil and an error.
+
+---
+
+### `maki.workspace.private_dir()` {#maki-workspace-private_dir}
+
+```lua
+maki.workspace.private_dir({base}, {project}, {denied})
+```
+
+Make a directory that only the user can use, under {base} and outside the
+checkout. Its name carries this maki's boot, pid namespace and pid, so a
+later maki of the same boot sweeps the directories of a maki that died
+before removing them. A link to a missing target on the way to {project}
+or a {denied} dir fails the call. Pass absolute paths: a relative one
+resolves against maki's process directory, not the session's.
+
+Requires the `fs_write` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{base}` (`string`) Absolute parent directory outside the checkout.
+- `{project}` (`string`) Absolute checkout root.
+- `{denied}` (`table`) Absolute other protected checkout directories.
+
+**Returns:** ([`maki.workspace.PrivateDir?`](#maki-workspace-PrivateDir), `string?`) Handle, whose `path` field holds the canonical path, or nil and the error.
+
+---
+
+### `maki.workspace.object_id_lengths` {#maki-workspace-object_id_lengths}
+
+```lua
+maki.workspace.object_id_lengths
+```
+
+The hex lengths of a Git object id: 40 for SHA-1 and 64 for SHA-256.
+
+
+## maki.workspace.PrivateDir {#maki-workspace-PrivateDir}
+
+A private directory from `maki.workspace.private_dir`. It is removed
+on `close()`, and when the handle is garbage collected.
+
+Fields: `path` (the canonical path, read-only, kept after `close`).
+
+---
+
+### `PrivateDir:close()` {#PrivateDir-close}
+
+```lua
+PrivateDir:close()
+```
+
+Remove the directory and everything in it. A directory that is already
+gone, and extra calls, count as success. The handle lets go of the
+directory even when removal fails, so the error names what is left.
+
+**Returns:** (`boolean?`, `string?`) True, or nil and the error.
+
+---
+
+### `PrivateDir:close_empty()` {#PrivateDir-close_empty}
+
+```lua
+PrivateDir:close_empty()
+```
+
+Remove the directory only if it is empty, and keep it otherwise. Either
+way the handle lets go of it, so a later `close` does nothing. A kept
+directory stays until a later maki of the same boot sweeps it once this
+maki has exited.
+
+**Returns:** (`string?`) The path of a kept directory, or nil once it is gone.
+
+
 ## maki.yaml {#maki-yaml}
 
 YAML encoding and decoding. Works the same way as `maki.json`,
@@ -9761,6 +10625,18 @@ print(t.name) -- maki
 These ship inside maki; `require` them from any plugin. Small modules are
 shown as full source, larger ones as their public interface.
 
+### `require("maki.bash")`
+
+```lua
+--- Return the command and workdir. An explicit workdir keeps a leading cd in the command.
+function M.split(input)
+
+--- Return the effective command, workdir and command before rewriting.
+--- When RTK is enabled, supply run(command) returning {exit_code, stdout}
+--- from RTK rewrite in the caller's execution environment.
+function M.prepare(input, run)
+```
+
 ### `require("maki.color")`
 
 ```lua
@@ -9815,6 +10691,15 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 -- against a file the model no longer saw correctly. The fourth is how many
 -- spans it replaced.
 function M.replace(content, old_string, new_string, replace_all)
+```
+
+### `require("maki.gather")`
+
+```lua
+--!strict
+-- Pass `preamble` to maki.interpreter.run to add Python's await gather(...).
+-- Its results stay in call order. Each failed tool returns a string starting
+-- with `error_prefix`, the same marker as a failed child in batch.
 ```
 
 ### `require("maki.list_nav")`

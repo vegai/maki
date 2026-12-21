@@ -20,7 +20,7 @@ const PLUGIN_PROVIDER_MANIFEST: &str =
     include_str!("../../maki-lua/tests/fixtures/provider_plugin/plugin.toml");
 
 const UNKNOWN_PRICING: &str = "unknown";
-const TIER_PICKER_NOTE: &str = r#"Open the model picker with `/model` and press `!`, `@`, `#`, or `$` on any row to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved to `~/.local/state/maki/model-tiers` and apply across sessions."#;
+const TIER_PICKER_NOTE: &str = r#"Open the model picker with `/model` and press `!`, `^`, `#`, or `$` on any row to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved to `~/.local/state/maki/model-tiers` and apply across sessions."#;
 
 const COMPACTION_ORDER: &str = r#"Compaction uses the first model it finds:
 

@@ -250,3 +250,30 @@ Cost tracking:
 ```bash
 maki "refactor the database layer" -p --output-format json | jq '.total_cost_usd'
 ```
+
+## CLI models
+
+Run a read-only prompt with the ACP plugin in a [trusted project](/docs/folder-trust/).
+
+```bash
+maki -m vibe/current -p "Summarize this project"
+printf '%s\n' "List the entry points" | maki -m claude-code/haiku -p
+```
+
+Choose the name from `maki models`. [CLI models](/docs/cli/#cli-models)
+use the corresponding CLI account. Claude requires the local edition.
+
+Maki prints the completed answer once. A failed or interrupted turn exits
+with a nonzero status. Diagnostics go to stderr. Sign in with Vibe before
+running the command. Maki does not start a native model if Vibe fails.
+
+Use plain text. Print mode is read-only. Images, JSON output, SDK
+input, native model and prompt overrides, tool filters, permission overrides
+and cost or turn limits are unsupported.
+
+Supported CLIs can use [compact source tools](/docs/cli/#compact-source-tools)
+in print mode, including Python searches. Research requests,
+[offline commands](/docs/permissions/#offline-commands) and Cargo checks
+require interactive approval. Print mode leaves those tools disabled
+even with a saved task grant. To edit and run checks with Claude, start
+an interactive session with `maki -m claude-code/haiku` and select Build.

@@ -274,3 +274,99 @@ The checkpoint stays on disk until it is used, you delete the session, or `plugi
 If you quit or run `/reload` during a blocking task, the checkpoint stays but the error with the id does not reach the chat. Press `Esc` first, so the model can find the id later.
 
 Related: [Token Economy](/docs/token-economy/) for why all this frugality exists, [Configuration](/docs/configuration/) for the knobs.
+
+## CLI model sessions
+
+Each Claude Code or Vibe tab uses one CLI process for follow-ups.
+Press Tab in an idle conversation to switch between Plan and Build
+when both are available. Maki keeps the two histories separate.
+Switching back restores the original conversation, draft and pending
+reviews while the tab remains open.
+
+When both tabs confirm the same model, Maki attaches the latest
+completed exchange to your next message in the other mode. You can
+ask Plan for a fix, press Tab and type `Implement that fix`. The
+attachment quotes up to 1 KiB of your request and 3 KiB of the reply.
+It excludes tool rows and drafts. Plan reads the checkout, so it
+cannot see Build edits until you apply them.
+
+Use `/handoff` to preview the attachment. Press Esc to close the
+preview and Esc again to clear the attachment, or use `/handoff clear`.
+Switching modes alone sends no prompt. A new exchange replaces any
+unsent attachment on the next switch.
+
+Use `/context` to see the last turn's token counts, cache reads and writes,
+and how much of the context window is in use. It reads local data, even
+in a saved conversation. Maki omits counts the CLI did not report.
+
+In an idle Plan or Build tab, use `/compact` to ask the connected CLI to
+summarize the conversation. You can steer it with a line such as
+`/compact keep the failing test and the fixes we tried`. The CLI must
+advertise the command and confirm completion. Summarizing can use your
+subscription. Maki keeps your scrollback, tool rows and last turn's counts.
+The gauge clears until the CLI reports how many tokens remain in use.
+Vibe usually updates it on the next prompt.
+
+The CLI also decides when to compact automatically. For Vibe, you can
+set [`auto_compact_threshold`](https://docs.mistral.ai/vibe/code/cli/configuration-reference)
+on the model in your Vibe config. Maki's compaction settings apply only
+to native sessions.
+
+Use `/usage` to see the last reported token count. In an idle Vibe read tab,
+the ACP plugin can also ask Vibe for its plan allowance if the installed
+version supports the local command. This uses the CLI account. The allowance
+stays out of saved messages. External tokens stay separate
+from native model costs. A delegated `acp` call also uses the parent model
+to request the task and read the result.
+
+Use `maki -c` or `maki -r ID` to view saved messages and the last status
+without contacting the agent.
+
+To continue a completed Vibe session, return to its trusted project
+with the same Vibe login and run the following command in a terminal.
+
+```bash
+maki -m vibe/current -r ID
+```
+
+Use the same model name you chose from `maki models`.
+Replace `-r ID` with `-c` for the latest matching session in this directory,
+even if you used a native session more recently. If there is no matching
+session, drop `-c` to start one. The built-in Vibe launch
+uses ACP resume. Maki checks the plugin, project, profile, session ID and
+reported settings. Vibe does not confirm the billing account. If the agent
+cannot resume, open a fresh tab with `/model`. Imported history stays local.
+
+Build reconnects to the same private copy, including edits you have
+yet to apply. It keeps the original baseline. Changes you made in the
+checkout since then can cause conflicts at import. The plugin checks
+the copy, Git data and CLI conversation before reconnecting. A busy,
+expired or changed copy opens as history. Private copies expire after
+`artifact_ttl_hours` hours of inactivity, 24 by default.
+
+Use `/review` even in history while the saved changes are available.
+The review shows the status
+of the last [offline command](/docs/permissions/#offline-commands) and each
+Cargo check for that private copy. Later edits make results out of date.
+Applying a subset of files or editing the
+checkout can produce different results.
+
+For new interactive Claude tabs, set `claude_resume_read = true` for Plan
+or `claude_resume_build = true` for Build in the global plugin options.
+Both default to false. Each option lets Claude
+Code keep a second transcript in its own local store. Turning the option
+off or deleting Maki history leaves that copy in place. Print mode and
+delegated tasks keep Claude persistence off.
+
+Use the same project, login and model selector, for example
+`maki -m claude-code/haiku -c`. If the saved conversation or its settings
+no longer match, Maki opens history only. For a read tab saved before
+[compact source tools](/docs/cli/#compact-source-tools) became the default,
+set `compact_tools = false` to reconnect with the original tool set.
+A Claude tab opened with outlines and reads keeps those two tools on
+resume. Start a new tab to add Python.
+
+If the agent exits before replying, the saved turn stays `interrupted`.
+The prompt may already have reached the agent. Maki never retries it
+automatically. Start a fresh conversation with `maki -m vibe/current` and
+choose what to send again.
