@@ -1,3 +1,4 @@
+local bash = require("maki.bash")
 local truncate = require("maki.truncate")
 local ToolView = require("maki.tool_view")
 local output_limits = require("maki.output_limits")
@@ -9,6 +10,31 @@ local SPLIT_LINE = "split_line"
 
 local case = th.case
 local eq = th.eq
+
+case("bash_rewrites_the_command_after_resolving_its_directory", function()
+  local command, dir, original = bash.prepare({ command = "cd src && git status" }, function(raw)
+    eq(raw, "git status")
+    return { exit_code = 3, stdout = "rtk git status\n" }
+  end)
+  eq(dir, "src")
+  eq(command, "rtk git status")
+  eq(original, "git status")
+end)
+
+case("bash_preserves_unsupported_arguments_and_failed_rewrites", function()
+  local function prepare(command, code)
+    return (
+      bash.prepare({ command = command }, function(raw)
+        return { exit_code = code, stdout = "rtk " .. raw }
+      end)
+    )
+  end
+  for _, raw in ipairs({ "cargo test -- --nocapture", "find . -print0", "find . -exec echo {} +" }) do
+    eq(prepare(raw, 0), raw)
+  end
+  eq(prepare("git diff", 1), "git diff")
+  eq(prepare("git diff", 0), "rtk git diff")
+end)
 
 -- Mock buf that records set_lines calls
 local function mock_buf()

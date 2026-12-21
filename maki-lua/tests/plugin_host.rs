@@ -7038,6 +7038,36 @@ fn interpreter_on_output_streams_lines() {
 
 const SESSION_CLOSED_ERR: &str = "session closed";
 
+#[test_case::test_case("import os\nprint(os.getenv('HOME'))", "OS calls are not permitted"; "no_environment")]
+#[test_case::test_case("open('secret')", "OS calls are not permitted"; "no_file_access")]
+#[test_case::test_case("await read()\nawait read()", "tool call limit exceeded"; "total_limit")]
+#[test_case::test_case("import asyncio\nawait asyncio.gather(read(), read())", "tool call limit exceeded"; "batch_limit")]
+#[test_case::test_case("print(await read())", "ok"; "returns_stdout_without_streaming")]
+#[test_case::test_case("print('é')", "é"; "stdout_exactly_at_limit")]
+#[test_case::test_case("print('abc')", "stdout byte limit exceeded"; "stdout_counts_newline")]
+fn interpreter_without_a_file_host(python: &str, expected: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"maki.api.register_tool({{
+            name = "isolated",
+            description = "test",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local result, err = maki.interpreter.run([[{python}]], {{
+                    timeout = 5, max_memory_mb = 16, max_tool_calls = 1, max_stdout_bytes = 3,
+                    tools = {{ read = function() return "ok" end }},
+                }})
+                return err or result.stdout
+            end
+        }})"#
+    );
+    host.load_source("isolated", &src).unwrap();
+    let out = exec_tool(&reg, "isolated", serde_json::json!({})).unwrap();
+    assert!(out.contains(expected), "got: {out}");
+}
+
 fn interp_tool_plugin(name: &str, python: &str, tools_lua: &str) -> String {
     format!(
         r#"maki.api.register_tool({{

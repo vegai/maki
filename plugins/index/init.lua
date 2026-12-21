@@ -13,6 +13,17 @@ local opts = maki.api.register_options({
 local languages =
   maki.api.declare_slot(indexer.LANGUAGES_SLOT, indexer.default_languages, { capability = { "fs_read" } })
 
+maki.api.declare_slot("index.source", function(path, source)
+  if #source > opts.max_file_size_mb * 1024 * 1024 then
+    return nil
+  end
+  local specs = indexer.resolve(languages, path)
+  if specs then
+    return (indexer.index_specs(source, specs))
+  end
+  return nil
+end, { capability = { "fs_read" } })
+
 local function split_trailing_range(line)
   local pos = line:find(" %[%d[%d%-,]*%]$")
   if not pos then

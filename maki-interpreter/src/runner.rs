@@ -29,6 +29,9 @@ use crate::error::InterpreterError;
 
 const DEFAULT_MAX_RECURSION: usize = 100;
 const SCRIPT_NAME: &str = "agent.py";
+const ISOLATED_CWD: &str = "/";
+const STDOUT_LIMIT: &str = "stdout byte limit exceeded";
+const CALL_LIMIT: &str = "tool call limit exceeded";
 const OS_CALLS_DENIED: &str = "OS calls are not permitted";
 const BINARY_FILES_UNSUPPORTED: &str = "binary files are not supported, open in text mode";
 const EXCLUSIVE_CREATE_UNSUPPORTED: &str = "exclusive creation is not supported, open with 'w'";
@@ -97,19 +100,40 @@ pub struct InterpreterResult {
     pub stdout: String,
 }
 
+pub struct Limits {
+    resources: ResourceLimits,
+    pub max_stdout_bytes: usize,
+    pub max_tool_calls: usize,
+}
+
 struct StreamingWriter<'a> {
+    remaining: Option<usize>,
     buffer: String,
     flushed_pos: usize,
     on_line: &'a mut dyn FnMut(&str),
 }
 
+impl StreamingWriter<'_> {
+    fn charge(&mut self, bytes: usize) -> Result<(), MontyException> {
+        self.remaining = self.remaining.and_then(|left| left.checked_sub(bytes));
+        self.remaining.ok_or_else(|| runtime_error(STDOUT_LIMIT))?;
+        Ok(())
+    }
+
+    fn callback(&mut self) -> PrintWriter<'_> {
+        PrintWriter::Callback(self)
+    }
+}
+
 impl PrintWriterCallback for StreamingWriter<'_> {
     fn stdout_write(&mut self, output: Cow<'_, str>) -> Result<(), MontyException> {
+        self.charge(output.len())?;
         self.buffer.push_str(&output);
         Ok(())
     }
 
     fn stdout_push(&mut self, ch: char) -> Result<(), MontyException> {
+        self.charge(ch.len_utf8())?;
         self.buffer.push(ch);
         if ch == '\n' {
             (self.on_line)(&self.buffer[self.flushed_pos..]);
@@ -127,10 +151,11 @@ pub fn run(
     tools: &HashMap<String, ToolFn>,
     resolver: Option<&AsyncResolver>,
     files: Option<&FileFn>,
-    limits: ResourceLimits,
+    limits: Limits,
     on_output: &mut dyn FnMut(&str),
 ) -> Result<InterpreterResult, InterpreterError> {
     let mut writer = StreamingWriter {
+        remaining: Some(limits.max_stdout_bytes),
         buffer: String::new(),
         flushed_pos: 0,
         on_line: on_output,
@@ -141,15 +166,7 @@ pub fn run(
     } else {
         format!("{preamble}\n{code}")
     };
-    let output = execute(
-        script,
-        tools,
-        resolver,
-        files,
-        limits,
-        &mut PrintWriter::Callback(&mut writer),
-    )
-    .map_err(|e| {
+    let output = execute(script, tools, resolver, files, limits, &mut writer).map_err(|e| {
         let offset = preamble.lines().count();
         match e {
             InterpreterError::Parse(msg) => InterpreterError::Parse(rebase_traceback(&msg, offset)),
@@ -170,17 +187,25 @@ fn execute(
     tools: &HashMap<String, ToolFn>,
     resolver: Option<&AsyncResolver>,
     files: Option<&FileFn>,
-    limits: ResourceLimits,
-    print_writer: &mut PrintWriter<'_>,
+    limits: Limits,
+    print_writer: &mut StreamingWriter<'_>,
 ) -> Result<Option<Value>, InterpreterError> {
-    let _sandbox = limits.max_memory.is_some().then(SandboxScope::enter);
+    let _sandbox = limits
+        .resources
+        .max_memory
+        .is_some()
+        .then(SandboxScope::enter);
     let mut host = OsHost {
         files,
         pending: Vec::new(),
-        cwd: sandbox_cwd()?,
+        cwd: if files.is_some() {
+            sandbox_cwd()?
+        } else {
+            ISOLATED_CWD.to_owned()
+        },
         clock: HostClock {
             spent: Duration::ZERO,
-            limit: limits.max_total_sleep,
+            limit: limits.resources.max_total_sleep,
         },
     };
     let result = drive(script, tools, resolver, &mut host, limits, print_writer);
@@ -200,28 +225,43 @@ fn drive(
     tools: &HashMap<String, ToolFn>,
     resolver: Option<&AsyncResolver>,
     host: &mut OsHost<'_>,
-    limits: ResourceLimits,
-    print_writer: &mut PrintWriter<'_>,
+    limits: Limits,
+    print_writer: &mut StreamingWriter<'_>,
 ) -> Result<Option<Value>, InterpreterError> {
     let mut runner = MontyRun::new(script, SCRIPT_NAME, vec![], CompileOptions::default())
         .map_err(|e| InterpreterError::Parse(e.to_string()))?;
     runner.set_cwd(&host.cwd);
 
-    let tracker = ResourceTracker::new(limits);
+    let tracker = ResourceTracker::new(limits.resources);
+    let mut remaining_calls = limits.max_tool_calls;
 
     let mut progress = runner
-        .start(vec![], tracker, print_writer.reborrow())
+        .start(vec![], tracker, print_writer.callback())
         .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
 
     let mut pending_calls: HashMap<u32, PendingCall> = HashMap::new();
 
     loop {
+        // Python can catch a writer exception. Do not service another host
+        // call or return partial output after it exhausted stdout.
+        if print_writer.remaining.is_none() {
+            return Err(InterpreterError::Sandboxed(STDOUT_LIMIT.into()));
+        }
         match progress {
             RunProgress::Complete(obj) => {
                 return Ok((obj != MontyObject::none()).then(|| monty_to_json(obj.as_ref())));
             }
             RunProgress::FunctionCall(call) => {
                 let name = call.function_name.clone();
+                let Some(tool_fn) = tools.get(&name) else {
+                    progress = call
+                        .resume(ExtFunctionResult::NotFound(name), print_writer.callback())
+                        .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
+                    continue;
+                };
+                remaining_calls = remaining_calls
+                    .checked_sub(1)
+                    .ok_or_else(|| InterpreterError::Sandboxed(CALL_LIMIT.into()))?;
                 let args_json: Vec<Value> = call.args.args().map(monty_to_json).collect();
                 let kwargs_json: Vec<(String, Value)> = call
                     .args
@@ -236,7 +276,7 @@ fn drive(
                     "interpreter: function call"
                 );
 
-                if resolver.is_some() && tools.contains_key(name.as_str()) {
+                if resolver.is_some() {
                     let call_id = call.call_id;
                     pending_calls.insert(
                         call_id,
@@ -248,9 +288,9 @@ fn drive(
                         },
                     );
                     progress = call
-                        .resume_pending(print_writer.reborrow())
+                        .resume_pending(print_writer.callback())
                         .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
-                } else if let Some(tool_fn) = tools.get(name.as_str()) {
+                } else {
                     host.flush_all()?;
                     let result = tool_fn(&name, args_json, kwargs_json).map_err(|e| {
                         InterpreterError::ToolCall {
@@ -259,11 +299,7 @@ fn drive(
                         }
                     })?;
                     progress = call
-                        .resume(json_to_monty(result), print_writer.reborrow())
-                        .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
-                } else {
-                    progress = call
-                        .resume(ExtFunctionResult::NotFound(name), print_writer.reborrow())
+                        .resume(json_to_monty(result), print_writer.callback())
                         .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
                 }
             }
@@ -278,7 +314,7 @@ fn drive(
                 };
 
                 progress = lookup
-                    .resume(result, print_writer.reborrow())
+                    .resume(result, print_writer.callback())
                     .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
             }
             RunProgress::OsCall(mut call) => {
@@ -291,7 +327,7 @@ fn drive(
                 let os_call = mem::replace(&mut call.function_call, OsFunctionCall::GetEnviron);
                 let answer = host.serve(os_call)?;
                 progress = call
-                    .resume(answer, print_writer.reborrow())
+                    .resume(answer, print_writer.callback())
                     .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
             }
             RunProgress::ResolveFutures(state) => {
@@ -323,7 +359,7 @@ fn drive(
                     .collect();
 
                 progress = state
-                    .resume(results, print_writer.reborrow())
+                    .resume(results, print_writer.callback())
                     .map_err(|e| InterpreterError::Runtime(e.to_string()))?;
             }
         }
@@ -755,13 +791,17 @@ fn split_line_number(rest: &str) -> Option<(usize, &str)> {
     rest[..end].parse().ok().map(|n| (n, &rest[end..]))
 }
 
-pub fn limits(timeout: Duration, max_memory: usize) -> ResourceLimits {
-    ResourceLimits::default()
-        .max_feed_duration(timeout)
-        // Monty leaves enforcing this to the host, see `HostClock`.
-        .max_total_sleep(timeout)
-        .max_memory(max_memory)
-        .max_recursion_depth(DEFAULT_MAX_RECURSION)
+pub fn limits(timeout: Duration, max_memory: usize) -> Limits {
+    Limits {
+        resources: ResourceLimits::default()
+            .max_feed_duration(timeout)
+            // Monty leaves enforcing this to the host, see `HostClock`.
+            .max_total_sleep(timeout)
+            .max_memory(max_memory)
+            .max_recursion_depth(DEFAULT_MAX_RECURSION),
+        max_stdout_bytes: usize::MAX,
+        max_tool_calls: usize::MAX,
+    }
 }
 
 #[cfg(test)]
@@ -814,7 +854,7 @@ mod tests {
         code: &str,
         tools: &HashMap<String, ToolFn>,
         resolver: Option<&AsyncResolver>,
-        limits: ResourceLimits,
+        limits: Limits,
     ) -> Result<InterpreterResult, InterpreterError> {
         run(
             code,
@@ -904,7 +944,7 @@ mod tests {
     fn run_on_disk(
         code: &str,
         root: &Path,
-        limits: ResourceLimits,
+        limits: Limits,
     ) -> Result<InterpreterResult, InterpreterError> {
         let files: FileFn = Box::new(|op| {
             let done = match op {
@@ -955,11 +995,11 @@ mod tests {
         )
     }
 
-    fn default_limits() -> ResourceLimits {
+    fn default_limits() -> Limits {
         limits(Duration::from_secs(30), DEFAULT_MAX_MEMORY)
     }
 
-    fn small_memory_limits() -> ResourceLimits {
+    fn small_memory_limits() -> Limits {
         limits(Duration::from_secs(30), SMALL_MAX_MEMORY)
     }
 
@@ -1072,6 +1112,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.stdout.trim(), "hello world");
+    }
+
+    #[test_case("print('éé', end='')"; "multibyte")]
+    #[test_case("print('ab')\nprint()"; "cumulative_newlines")]
+    #[test_case("try:\n    print('abcd')\nexcept Exception:\n    peek()"; "caught_before_tool_call")]
+    fn stdout_limit_stops_the_run(code: &str) {
+        let mut limits = default_limits();
+        limits.max_stdout_bytes = "é\n".len();
+        let peek: ToolFn = Box::new(|_, _, _| Err(PEEK_TOOL.into()));
+        let tools = HashMap::from([(PEEK_TOOL.to_owned(), peek)]);
+        let err = run_code(code, &tools, None, limits).unwrap_err();
+        assert!(err.to_string().contains(STDOUT_LIMIT), "got {err:?}");
     }
 
     #[test]
@@ -1210,14 +1262,16 @@ mod tests {
     }
 
     #[test]
-    fn getcwd_reports_the_process_cwd() {
+    fn getcwd_hides_the_process_cwd_without_a_file_host() {
         let result = run_code(
             "import os\nos.getcwd()",
             &empty_tools(),
             None,
             default_limits(),
         );
-        assert_eq!(result.unwrap().output, Some(json!(sandbox_cwd().unwrap())));
+        assert_eq!(result.unwrap().output, Some(json!(ISOLATED_CWD)));
+        let result = run_on_disk("os.getcwd()", Path::new("."), default_limits()).unwrap();
+        assert_eq!(result.output, Some(json!(sandbox_cwd().unwrap())));
     }
 
     #[test_case("[os.path.exists(root + '/a.txt'), os.path.exists(root + '/nope'), os.path.isfile(root + '/sub'), Path(root + '/sub').is_dir()]", json!([true, false, false, true]) ; "predicates")]
@@ -1336,7 +1390,8 @@ mod tests {
     #[test_case("time.sleep(0.001)\nlist(os.walk(root))" ; "walk_cannot_absorb_it")]
     #[test_case("try:\n    time.sleep(1)\nexcept Exception:\n    pass" ; "script_cannot_catch_it")]
     fn host_time_is_bounded(code: &str) {
-        let limits = default_limits().max_total_sleep(Duration::from_millis(1));
+        let mut limits = default_limits();
+        limits.resources.max_total_sleep = Some(Duration::from_millis(1));
         let code = format!("import time\n{code}");
         let err = run_on_disk(&code, Path::new("."), limits).unwrap_err();
         assert!(err.to_string().contains(HOST_TIME_EXCEEDED), "got {err:?}");

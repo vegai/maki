@@ -4,6 +4,7 @@
 -- `maki.agent.call_tool`); orchestration policy is here.
 
 local ToolView = require("maki.tool_view")
+local gather = require("maki.gather")
 local output_limits = require("maki.output_limits")
 local partial = require("maki.partial")
 
@@ -18,12 +19,9 @@ local OPEN_APPEND_UNSUPPORTED_ERR = "open() cannot append because the write tool
 local NO_OUTPUT = "(no output)"
 local CANCELLED_ERR = "cancelled"
 local TIME_LIMIT_SUBSTR = "time limit exceeded"
--- Same marker the batch tool uses for a failed child, so a failure reads the
--- same wherever the model meets it.
-local ERROR_PREFIX = "[ERROR] "
 local ASYNCIO_GATHER = "asyncio.gather"
 local GATHER_HINT = "\n\nHint: `gather(...)` keeps the other results, returning `"
-  .. ERROR_PREFIX
+  .. gather.error_prefix
   .. "...` for the failed call."
 -- Mistakes the description leaves out to save tokens on every request: the
 -- hint costs tokens only when the model actually makes one. Each key is a
@@ -85,33 +83,14 @@ local ERROR_HINTS = {
   { "^AttributeError: '%l+' object has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
   { "^AttributeError: type object '%l+' has no attribute", METHOD_VALUE_HINT, when = passed_as_value },
 }
--- `asyncio.gather` cancels its siblings the moment one call raises, throwing away
--- results the model already paid for, so `gather` awaits each call in its own
--- `try` instead. Awaiting one at a time is still concurrent: every call was made
--- before the first await, so they all sit pending and the host dispatches them in
--- one batch. Tasks look like the obvious fix, but monty 0.0.21 fails the whole
--- gather on an external call error rather than raising inside the awaiting task,
--- and a coroutine wrapper is lazy, so a call handed over that way would run alone.
--- Only `RuntimeError` is caught, the shape a failed tool call arrives in; a
--- TypeError from the script itself must still stop the run.
-local PREAMBLE = ([[
+local PREAMBLE = [[
 import re
 import asyncio
 import sys
 import os
 import json
 import pathlib
-async def gather(*calls):
-    if len(calls) == 1 and isinstance(calls[0], list):
-        calls = calls[0]
-    results = []
-    for c in calls:
-        try:
-            results.append(await c)
-        except RuntimeError as e:
-            results.append('%s' + str(e))
-    return results
-]]):format(ERROR_PREFIX)
+]] .. gather.preamble
 local TOOLS_HEADER = "\n\nAvailable tools (async Python functions, keyword args only):\n"
 local WORKFLOW_TOOLS_NOTE =
   "\nWorkflow mode: orchestrate subagents from this script. Await every `task(...)` call and use `gather(task(...), task(...))` for parallel fan-out. Pass `output_schema` to task for machine-readable results (a JSON string, parse with `json.loads`).\n"

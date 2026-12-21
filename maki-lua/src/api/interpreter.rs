@@ -89,7 +89,7 @@ async fn call_lua_tool(lua: Lua, f: Option<Function>, pc: &PendingCall) -> Resul
 }
 
 /// Run Python code in a sandboxed interpreter with memory and time limits.
-/// Stdout lines are streamed to your {on_output} callback as they are produced.
+/// Set {on_output} to stream stdout lines as they are produced.
 /// If the Python code calls tools, those calls are dispatched to the Lua
 /// functions you provide in {opts}.tools.
 ///
@@ -101,9 +101,13 @@ async fn call_lua_tool(lua: Lua, f: Option<Function>, pc: &PendingCall) -> Resul
 /// @param opts table Required fields:
 ///   `timeout` (integer) - execution time limit in seconds.
 ///   `max_memory_mb` (integer) - memory limit in megabytes.
-///   `on_output` (function) - called with each stdout line (string) as it is
-///     produced. Must not yield.
 /// Optional fields:
+///   `on_output` (function?) - called with each stdout line (string) as it is
+///     produced. Must not yield.
+///   `max_tool_calls` (integer?) - end the run before dispatching a batch
+///     that would put the total number of tool calls over this limit.
+///   `max_stdout_bytes` (integer?) - cap printed bytes including line
+///     endings. Exceeding the limit fails the run.
 ///   `preamble` (string?) - Python source (imports, helpers) compiled ahead of
 ///     {code}. Tracebacks are rebased so line 1 is {code} line 1.
 ///   `tools` (table?) - map of `name -> function` for tools the sandbox may call.
@@ -146,11 +150,13 @@ async fn interpreter_run(
 ) -> LuaResult<Pair<Table>> {
     let timeout_secs: u64 = required(&opts, INTERPRETER_RUN, "timeout")?;
     let max_memory_mb: usize = required(&opts, INTERPRETER_RUN, "max_memory_mb")?;
-    let on_output: Function = required(&opts, INTERPRETER_RUN, "on_output")?;
+    let on_output: Option<Function> = opts.opt("on_output")?;
+    let stream = on_output.is_some();
     let preamble: String = opts.opt::<String>("preamble")?.unwrap_or_default();
     let tools_tbl: Option<Table> = opts.opt("tools")?;
     let files_tbl: Option<Table> = opts.opt("files")?;
     let file_fn = |name: &str| -> LuaResult<Option<Function>> { files_tbl.as_ref().opt(name) };
+    let serve_files = files_tbl.is_some();
     let read_fn = file_fn("read")?;
     let write_fn = file_fn("write")?;
     let inspect_fn = file_fn("inspect")?;
@@ -171,7 +177,13 @@ async fn interpreter_run(
     let cancel = active_task_cancel(&lua).map_or_else(CancelToken::none, |(_, cancel)| cancel);
 
     let timeout = Duration::from_secs(timeout_secs);
-    let limits = runner::limits(timeout, max_memory_mb * 1024 * 1024);
+    let mut limits = runner::limits(timeout, max_memory_mb * 1024 * 1024);
+    if let Some(max) = opts.opt("max_tool_calls")? {
+        limits.max_tool_calls = max;
+    }
+    if let Some(max) = opts.opt("max_stdout_bytes")? {
+        limits.max_stdout_bytes = max;
+    }
 
     let (tx, mut rx) = unbounded_channel::<BridgeMsg>();
     let run = spawn_blocking(move || {
@@ -219,9 +231,12 @@ async fn interpreter_run(
             &preamble,
             &tools,
             Some(&resolver),
-            Some(&files),
+            serve_files.then_some(&files),
             limits,
             &mut |chunk| {
+                if !stream {
+                    return;
+                }
                 flushed += chunk.len();
                 for line in chunk.lines() {
                     let _ = tx.send(BridgeMsg::Line(line.to_owned()));
@@ -229,7 +244,7 @@ async fn interpreter_run(
             },
         )
         .map_err(|e| e.to_string());
-        if let Ok(ir) = &result {
+        if stream && let Ok(ir) = &result {
             for line in ir.stdout[flushed..].lines() {
                 let _ = tx.send(BridgeMsg::Line(line.to_owned()));
             }
@@ -242,7 +257,9 @@ async fn interpreter_run(
         while let Some(msg) = rx.recv().await {
             match msg {
                 BridgeMsg::Line(line) => {
-                    on_output.call::<()>(line)?;
+                    if let Some(callback) = &on_output {
+                        callback.call::<()>(line)?;
+                    }
                     lines += 1;
                     if lines.is_multiple_of(LINES_PER_YIELD) {
                         yield_now().await;
