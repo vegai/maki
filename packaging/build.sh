@@ -7,7 +7,8 @@ case $target in
     fedora|arch|both) ;;
     *) echo "Usage: $0 [fedora|arch|both] [output-directory]" >&2; exit 2 ;;
 esac
-out=$(realpath -m "${2:-target/packages}")
+out=$(realpath -m -- "${2:-target/packages}")
+workdir=$(realpath -- "${TMPDIR:-/tmp}")
 cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 if [[ ! $CARGO_BUILD_JOBS =~ ^[1-9][0-9]*$ ]]; then
@@ -18,7 +19,7 @@ commit=$(git rev-parse --verify HEAD)
 revision=${commit:0:8}
 stamp=$(git show -s --format=%ct "$commit")
 source=maki-$revision
-work=$(mktemp -d "${TMPDIR:-/tmp}/maki-packages.XXXXXXXX")
+work=$(mktemp -d "$workdir/maki-packages.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work"/{SOURCES,SPECS,arch,dist}
 git archive --prefix="$source/" --format=tar.gz -o "$work/SOURCES/$source.tar.gz" "$commit"
@@ -34,6 +35,7 @@ echo "Packaging $version at $commit"
     test -s vendor-config.toml
     tar --sort=name --mtime="@$stamp" --owner=0 --group=0 --numeric-owner \
         -cf - vendor vendor-config.toml | xz -T4 -2 >"../SOURCES/$vendor"
+    rm -rf -- vendor
 )
 
 recipe() {
