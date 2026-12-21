@@ -8,11 +8,11 @@ use maki_storage::id::MakiId;
 use shell_words::split;
 use tokio::sync::oneshot;
 
-use super::{App, Backend, CODE, HISTORY_ONLY, READ, ReviewMode, SessionState};
+use super::{App, CODE, HISTORY_ONLY, READ, ReviewMode, SessionState};
 use crate::components::Action;
 use crate::components::command::{
-    BUILTIN_COMMANDS, BuiltinCommand, BuiltinGroups, LEGACY_AGENT, MODEL_PICKER, ParsedCommand,
-    PluginAccess,
+    BuiltinCommand, CliCommands, LEGACY_AGENT, MODEL_PICKER, ParsedCommand, PluginAccess,
+    requires_native_model,
 };
 
 const NEW_SESSION: &str = "/new";
@@ -127,23 +127,12 @@ impl Command {
 }
 
 impl SessionState {
-    pub(crate) fn command_groups(&self) -> BuiltinGroups {
-        match &self.backend {
-            Backend::Native(_) => &[BUILTIN_COMMANDS, &[LEGACY_AGENT]],
-            Backend::Cli(cli)
-                if cli.agent.is_some()
-                    && self
-                        .cli_identity()
-                        .is_some_and(|identity| identity.profile == CODE) =>
-            {
-                &[
-                    BUILTIN_COMMANDS,
-                    &[LEGACY_AGENT],
-                    CLI_COMMANDS,
-                    REVIEW_COMMANDS,
-                ]
-            }
-            Backend::Cli(_) => &[BUILTIN_COMMANDS, &[LEGACY_AGENT], CLI_COMMANDS],
+    pub(crate) fn cli_commands(&self) -> Option<CliCommands> {
+        let cli = self.as_cli()?;
+        if cli.agent.is_some() && self.cli_identity().is_some_and(|id| id.profile == CODE) {
+            Some(&[CLI_COMMANDS, REVIEW_COMMANDS])
+        } else {
+            Some(&[CLI_COMMANDS])
         }
     }
 }
@@ -160,7 +149,7 @@ impl App {
             CONTEXT if args.is_empty() => self.state.cli_mut().notice = self.cli_context(),
             CONTEXT => bail!("The CLI manages its context window"),
             "/yolo" if self.is_cli_history() => bail!(HISTORY_ONLY),
-            "/fork" | "/btw" | "/mcp" | "/workflow" => bail!("{name} needs a native model"),
+            name if requires_native_model(name) => bail!("{name} needs a native model"),
             NEW_SESSION => return external(Command::New),
             CLOSE => return external(Command::Close),
             AGENT => return external(Command::agent(args)?),

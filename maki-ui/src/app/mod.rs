@@ -733,8 +733,8 @@ impl App {
             chat_index: HashMap::new(),
             deleted_tasks: HashSet::new(),
             input_box,
-            command_palette: CommandPalette::with_builtins(
-                state.command_groups(),
+            command_palette: CommandPalette::with_cli_commands(
+                state.cli_commands(),
                 services.custom_commands.clone(),
                 mcp_reader.clone(),
                 services.lua_command_reader.clone(),
