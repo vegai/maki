@@ -4980,7 +4980,9 @@ fn drain_writer(app: App, writer: Arc<StorageWriter>) {
     let writer = Arc::try_unwrap(writer)
         .ok()
         .expect("app must hold the only other writer reference");
-    let unsaved = runtime().block_on(writer.shutdown(WRITER_DRAIN_TIMEOUT));
+    let unsaved = runtime()
+        .block_on(writer.shutdown(WRITER_DRAIN_TIMEOUT))
+        .unwrap();
     assert!(unsaved.is_empty(), "{ALL_LANDED}");
 }
 

@@ -763,7 +763,7 @@ impl Project<'_> {
             }));
         }
         state.clear_program_status();
-        state.finish_writes().await;
+        let writes = state.finish_writes().await;
         if let Some(open) = tabs.current_session()
             && let Err(error) = open.claim.mark_latest(&open.session.cwd)
         {
@@ -781,7 +781,7 @@ impl Project<'_> {
             })
         });
         let sessions: Vec<_> = tabs.entries.iter().map(Runtime::id).collect();
-        let closed = tabs.shutdown().await;
+        let closed = tabs.shutdown().await.and(writes);
         actions.close();
         let reason = if next.is_some() && closed.is_ok() {
             SessionEndReason::Reload

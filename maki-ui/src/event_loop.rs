@@ -103,6 +103,7 @@ use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cu
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const STORAGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const NOT_LIVE_ERR: &str = "session not live";
 const MODEL_PENDING_ERR: &str = "Another selection is pending";
@@ -1261,14 +1262,11 @@ impl UiState {
         }
     }
 
-    pub(crate) async fn finish_writes(&self) {
+    pub(crate) async fn finish_writes(&self) -> Result<()> {
         self.stored_writes.close();
-        if timeout(AGENT_SHUTDOWN_TIMEOUT, self.stored_writes.wait())
+        timeout(STORAGE_DRAIN_TIMEOUT, self.stored_writes.wait())
             .await
-            .is_err()
-        {
-            warn!("stored session writes did not finish within {AGENT_SHUTDOWN_TIMEOUT:?}");
-        }
+            .wrap_err("Timed out saving session changes")
     }
 
     /// Drained input and input that woke the loop both bypass the frame budget.
@@ -2633,7 +2631,7 @@ impl<'t> EventLoop<'t> {
         // Fatal errors still save every session, kill MCP process groups,
         // and drain the storage writer before the process exits.
         let report = self.shutdown().await;
-        result.map(|()| report)
+        result.and(report)
     }
 
     fn handle_agent(&mut self, idx: usize, envelope: Box<maki_agent::Envelope>) {
@@ -3316,7 +3314,7 @@ impl<'t> EventLoop<'t> {
             .persist(move |dir| model_registry::persist_overrides(dir, &overrides));
     }
 
-    async fn shutdown(mut self) -> ShutdownReport {
+    async fn shutdown(mut self) -> Result<ShutdownReport> {
         let external = self
             .tabs
             .current_session()
@@ -3403,14 +3401,12 @@ impl<'t> EventLoop<'t> {
             h.shutdown().await;
         }
         let mcp_shutdown_ms = lap();
-        let unsaved = match Arc::try_unwrap(self.ctx.services.storage_writer) {
-            Ok(writer) => writer.shutdown(AGENT_SHUTDOWN_TIMEOUT).await,
-            Err(_) => {
-                warn!("storage writer has outstanding references, skipping graceful shutdown");
-                Vec::new()
-            }
-        };
-        self.state.finish_writes().await;
+        let writer = Arc::try_unwrap(self.ctx.services.storage_writer)
+            .map_err(|_| eyre!("Storage writer still in use during shutdown"))?;
+        let (unsaved, stored) = tokio::join!(
+            writer.shutdown(STORAGE_DRAIN_TIMEOUT),
+            self.state.finish_writes(),
+        );
         let storage_drain_ms = lap();
         info!(
             session_end_ms,
@@ -3422,6 +3418,8 @@ impl<'t> EventLoop<'t> {
             total_ms = started.elapsed().as_millis() as u64,
             "ui shutdown phases"
         );
+        let unsaved = unsaved?;
+        stored?;
         let resume_id = match external {
             Some((claim, cwd)) => claim.mark_latest(&cwd).unwrap_or_else(|error| {
                 warn!(%error, "could not record the focused external session");
@@ -3432,7 +3430,7 @@ impl<'t> EventLoop<'t> {
                 .filter(|tab| session_has_content(&tab.session))
                 .map(|tab| tab.session.id),
         };
-        ShutdownReport {
+        Ok(ShutdownReport {
             resume_id,
             reopen,
             exit,
@@ -3440,7 +3438,7 @@ impl<'t> EventLoop<'t> {
             focused: self.tabs.last_native,
             unsaved,
             mailboxes,
-        }
+        })
     }
 }
 

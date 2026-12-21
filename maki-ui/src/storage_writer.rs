@@ -20,6 +20,8 @@ use std::mem;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use color_eyre::Result;
+use color_eyre::eyre::Context;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::{SessionClaim, SessionError};
 use maki_storage::{StateDir, StorageError, blocking};
@@ -30,6 +32,8 @@ use tracing::warn;
 
 use crate::AppSession;
 
+const WRITER_TIMEOUT: &str = "Timed out saving Maki state. Some changes may not have reached disk.";
+const WRITER_FAILED: &str = "The storage writer stopped before finishing its writes.";
 const SAVE_FAILED_PREFIX: &str = "Session save failed";
 const SAVE_RECOVERED: &str = "Session save recovered";
 
@@ -150,22 +154,12 @@ impl StorageWriter {
 
     /// Returns the sessions whose last write never reached disk. The caller
     /// reports them, since the screen is still up here.
-    #[must_use]
-    pub async fn shutdown(self, limit: Duration) -> Vec<MakiId> {
+    pub async fn shutdown(self, limit: Duration) -> Result<Vec<MakiId>> {
         drop(self.wake);
-        match timeout(limit, self.task).await {
-            Ok(Ok(failing)) => failing,
-            // The rest of the shutdown still has to run, so a writer that
-            // died only loses its own report.
-            Ok(Err(error)) => {
-                warn!(%error, "storage writer stopped before it drained");
-                Vec::new()
-            }
-            Err(_) => {
-                warn!("storage writer did not drain within {limit:?}");
-                Vec::new()
-            }
-        }
+        timeout(limit, self.task)
+            .await
+            .wrap_err(WRITER_TIMEOUT)?
+            .wrap_err(WRITER_FAILED)
     }
 }
 
@@ -298,7 +292,7 @@ mod tests {
     }
 
     async fn drain(writer: StorageWriter) {
-        let unsaved = writer.shutdown(DRAIN_TIMEOUT).await;
+        let unsaved = writer.shutdown(DRAIN_TIMEOUT).await.unwrap();
         assert!(unsaved.is_empty(), "{ALL_LANDED}");
     }
 
@@ -358,12 +352,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_writer_that_panicked_lets_shutdown_finish() {
+    async fn shutdown_reports_a_writer_that_panicked() {
         let (_tmp, dir) = state_dir();
         let (writer, _warn_rx) = writer(&dir);
         writer.delete(MakiId::generate(), None, |_| panic!("{JOB_PANIC}"));
 
-        assert!(writer.shutdown(DRAIN_TIMEOUT).await.is_empty());
+        let error = writer.shutdown(DRAIN_TIMEOUT).await.unwrap_err();
+        assert_eq!(error.to_string(), WRITER_FAILED);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_a_stalled_writer() {
+        let (_tmp, dir) = state_dir();
+        let (writer, _warn_rx) = writer(&dir);
+        let (release, stalled) = oneshot::channel();
+        writer.persist(move |_| {
+            let _ = stalled.blocking_recv();
+        });
+        let error = writer.shutdown(Duration::ZERO).await.unwrap_err();
+        let _ = release.send(());
+        assert_eq!(error.to_string(), WRITER_TIMEOUT);
     }
 
     /// Snapshots must coalesce per session id, not into one `latest` slot:
@@ -522,7 +530,7 @@ mod tests {
         writer.send(Arc::new(session), claim);
 
         assert_eq!(
-            writer.shutdown(DRAIN_TIMEOUT).await,
+            writer.shutdown(DRAIN_TIMEOUT).await.unwrap(),
             vec![id],
             "{REPORTED_UNSAVED}"
         );
