@@ -1,0 +1,33 @@
+pkgname=maki-claude-code-git
+pkgver=@VERSION@.r@STAMP@.g@REVISION@
+pkgrel=1
+pkgdesc="Maki terminal coding agent with ACP model selection"
+arch=('x86_64')
+url="https://github.com/vegai/maki"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'git')
+makedepends=('cargo' 'cmake')
+optdepends=('bubblewrap: isolate external coding tools and Vibe configuration')
+provides=("maki=$pkgver")
+conflicts=('maki')
+options=('!lto' '!debug')
+source=('maki-@REVISION@.tar.gz' '@VENDOR@')
+
+prepare() {
+    cd maki-@REVISION@
+    mv ../vendor .
+    cat ../vendor-config.toml >> .cargo/config.toml
+}
+
+build() {
+    cd maki-@REVISION@
+    export CARGO_HOME="$PWD/.cargo" CARGO_TARGET_DIR=target
+    export CARGO_PROFILE_RELEASE_LTO=off MAKI_BUILD_REVISION=@REVISION@
+    cargo build --frozen --release -p maki
+}
+
+package() {
+    cd maki-@REVISION@
+    install -Dm755 target/release/maki "$pkgdir/usr/bin/maki"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

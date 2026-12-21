@@ -19,7 +19,8 @@ fn main() {
         })
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=GIT_SHORT_HASH={hash}");
+    let revision = option_env!("MAKI_BUILD_REVISION").unwrap_or(&hash);
+    println!("cargo:rustc-env=GIT_SHORT_HASH={revision}");
 
     println!("cargo::rustc-check-cfg=cfg({WEBPKI_STORE_CFG})");
     let target_is = |key: &str, value: &str| env::var(key).is_ok_and(|v| v == value);
