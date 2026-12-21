@@ -31,8 +31,7 @@ pub fn session_owner<'a>(
     })
 }
 
-/// Only session data crosses a plugin reload. In particular a tab opened
-/// as local history must never start a connection on the next generation.
+/// A tab opened as local history must never start a connection on reload.
 #[derive(Default)]
 pub struct Reopen {
     tabs: Vec<SavedTab>,
@@ -43,6 +42,7 @@ pub struct Reopen {
 struct SavedTab {
     index: usize,
     open: OpenSession,
+    draft: String,
     restore: Restore,
     partner: Option<(MakiId, usize)>,
 }
@@ -51,6 +51,25 @@ enum Restore {
     Live,
     Review,
     History,
+}
+
+impl App {
+    fn reload_draft(&self) -> Option<&str> {
+        let (text, writers) = self.input_box.draft();
+        // A new plugin host cannot vouch for the previous writers' grants.
+        (writers.is_empty() && !self.input_box.has_images()).then_some(text)
+    }
+}
+
+impl Tabs {
+    pub(crate) fn blocks_reload(&self, removing_permission: bool) -> bool {
+        self.external_tabs().any(|app| {
+            !app.queue.is_empty()
+                || app
+                    .reload_draft()
+                    .is_none_or(|text| removing_permission && !text.is_empty())
+        })
+    }
 }
 
 impl Reopen {
@@ -66,6 +85,7 @@ impl Reopen {
                 Some(SavedTab {
                     index,
                     open: app.open_session(),
+                    draft: app.reload_draft().unwrap_or_default().to_owned(),
                     restore: match &cli.connection {
                         ConnectionState::Blank => Restore::Live,
                         ConnectionState::Connected(c) if !c.session.is_closed() => Restore::Live,
@@ -101,11 +121,16 @@ impl Reopen {
         for SavedTab {
             index,
             open,
+            draft,
             restore,
             partner,
         } in self.tabs
         {
-            let app = project.restore_tab(open, restore, stop).await?;
+            let mut app = project.restore_tab(open, restore, stop).await?;
+            if !draft.is_empty() {
+                app.input_box.set_input(&draft);
+                app.input_box.buffer.move_to_end();
+            }
             if let Some((partner, seen)) = partner {
                 pairs.push((app.state.session.id, partner, seen));
             }

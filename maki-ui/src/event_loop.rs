@@ -916,11 +916,11 @@ impl Tabs {
     }
 
     pub(crate) fn handle_exit(&mut self, index: usize, action: Action) {
-        let blocked = self.has_unsent_input();
+        let removing = matches!(action, Action::RemoveSavedPermission(_));
+        let blocked = self.blocks_reload(removing);
         let app = self.entries[index].app_mut();
         if blocked
-            && (matches!(app.exit_request, ExitRequest::Reload | ExitRequest::Pack(_))
-                || matches!(action, Action::RemoveSavedPermission(_)))
+            && (removing || matches!(app.exit_request, ExitRequest::Reload | ExitRequest::Pack(_)))
         {
             app.clear_exit_request();
             app.flash(RELOAD_DRAFTS.into());

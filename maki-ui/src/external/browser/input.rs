@@ -176,11 +176,11 @@ impl App {
                 writers.add(writer);
             }
         }
-        let unsent = self.input_box.buffer.value();
+        let (unsent, draft_writers) = self.input_box.draft();
         if !unsent.is_empty() {
             draft.push('\n');
             draft.push_str(unsent);
-            for writer in self.input_box.buffer.writers().iter() {
+            for writer in draft_writers.iter() {
                 writers.add(writer);
             }
         }
@@ -447,6 +447,26 @@ mod tests {
         assert!(tabs.input_request(req, AREA).is_err());
         assert_eq!(snapshot(&tabs).text, PROMPT);
         assert!(tabs.entries[0].app().state.cli().turn.is_none());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interrupted_queue_keeps_text_and_writers_under_a_history_recall() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        paste_and_enter(&mut tabs, "cancelled");
+        paste_and_enter(&mut tabs, "queued");
+        assert!(tabs.blocks_reload(false));
+        tabs.input_request(edit(&snapshot(&tabs), PROMPT), AREA)
+            .unwrap();
+        let tab = tabs.focused_app();
+        assert!(tab.input_box.history_up());
+        assert_eq!(tab.input_box.buffer.value(), "queued");
+        tab.next().await.unwrap().unwrap();
+        assert_eq!(tab.input_box.buffer.value(), format!("queued\n{PROMPT}"));
+        assert!(tab.queue.is_empty());
+        assert!(tabs.blocks_reload(false));
+        tabs.plugin_unloaded(PLUGIN);
+        assert!(tabs.focused_app().submit_cli_input(None).is_err());
         tabs.shutdown().await.unwrap();
     }
 

@@ -523,9 +523,12 @@ Ctrl+C copies selected input. With no selection, it clears the draft.
 With an empty editor, Ctrl+C cancels the current turn or quits if idle.
 If another tab is working, press Ctrl+C again to confirm quitting.
 
-Use `/reload` in any tab to reload configuration and plugins. Finish queued
-prompts and clear CLI drafts first. If Maki warns about running work, use
-`/reload!` to stop it. Maki keeps the tabs in order and reconnects eligible
+Use `/reload` in any tab to reload configuration and plugins. Maki keeps
+your CLI drafts in memory across the reload, even if a tab reopens as
+history. Finish queued prompts and clear drafts edited by plugins first.
+The new plugin host cannot verify the previous plugins' permissions.
+If Maki warns about running work, use `/reload!` to stop it.
+Maki keeps the tabs in order and reconnects eligible
 conversations. Other CLI tabs open as local history. If a Build tab had
 unapplied changes, return to its original directory and use `/review`
 while the changes are still available.

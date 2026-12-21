@@ -1306,11 +1306,6 @@ impl Tabs {
             .count()
     }
 
-    pub(crate) fn has_unsent_input(&self) -> bool {
-        self.external_tabs()
-            .any(|tab| !tab.input_box.is_empty() || !tab.queue.is_empty())
-    }
-
     pub(crate) fn present(&self) -> bool {
         self.external_tabs().next().is_some()
     }
@@ -2604,8 +2599,8 @@ impl App {
 mod tests {
     use super::{
         ALLOWANCE_UNAVAILABLE, AgentChoice, App, AppServices, COMPACT_UNAVAILABLE, COMPACTING,
-        CONTROL_BUSY, Command, ConnectionState, DISCONNECTED, EDIT_HINT, Project, TOOL_LIMIT, Tabs,
-        Usage, agent_picker, model_picker, usage_summary,
+        CONTROL_BUSY, Command, ConnectionState, DISCONNECTED, EDIT_HINT, Project, Reopen,
+        TOOL_LIMIT, Tabs, Usage, agent_picker, model_picker, usage_summary,
     };
     use crate::components::permissions_picker::{PermissionEntry, RuleLayer};
     use crate::components::status_bar::StatusBar;
@@ -3421,6 +3416,53 @@ maki.agent.register({
             !draft
         );
         tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(true; "blank_tab")]
+    #[test_case(false; "plugin_unavailable")]
+    #[tokio::test]
+    async fn reload_keeps_another_tabs_draft_without_submitting_it(available: bool) {
+        const DRAFT: &str = "unfinished\nsecond line";
+        let (host, _dir, mut tabs) = fixture_tabs(ECHO, &["read", "read"]).await;
+        tabs.input(Event::Paste(DRAFT.into()));
+        let tab = tabs.focused_app();
+        let project = Project {
+            services: &AppServices::from_host(
+                &host,
+                &tab.storage,
+                &UiConfig::default(),
+                100,
+                Vec::new(),
+            ),
+            agents: if available {
+                host.event_handle().external_agents().await.unwrap()
+            } else {
+                Vec::new()
+            },
+            permissions: tab.permissions.clone(),
+            instructions: &Default::default(),
+            max_log_bytes: 0,
+            timeouts: Default::default(),
+            policy: &ModelPolicy::default(),
+        };
+        tabs.focus_tab(0);
+        assert!(paste_and_enter(&mut tabs, "/reload"));
+        let saved = Reopen::capture(&tabs);
+        tabs.shutdown().await.unwrap();
+        let mut restored = Tabs::default();
+        saved
+            .restore(&mut restored, &project, &CancelToken::none())
+            .await
+            .unwrap();
+        assert!(restored.focused_app().input_box.is_empty());
+        restored.focus_tab(1);
+        let tab = restored.focused_app();
+        assert_eq!(tab.input_box.buffer.value(), DRAFT);
+        assert_eq!(tab.input_box.buffer.cursor_byte(), DRAFT.len());
+        assert_eq!(tab.is_cli_history(), !available);
+        assert!(tab.state.session.messages().is_empty());
+        assert!(tab.state.cli().turn.is_none());
+        restored.shutdown().await.unwrap();
     }
 
     #[test_case(true; "toggle_before_first_prompt")]

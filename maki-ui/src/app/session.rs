@@ -269,7 +269,7 @@ impl App {
             context_size: state.context_size,
             context_window: state.context_window,
             input_draft_writers: stored_writers(writers).filter(|_| has_draft),
-            input_draft: has_draft.then_some(draft),
+            input_draft: has_draft.then(|| draft.to_owned()),
             queued_messages: if self.recoverable_queue.is_empty() {
                 self.queue.text_messages()
             } else {

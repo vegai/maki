@@ -593,20 +593,11 @@ impl InputBox {
     /// The text the user is composing. Under an untouched history recall that
     /// is the draft it covers, since the recall is still in history. An edited
     /// recall is new work and wins over the draft, as it does on submit.
-    pub fn draft_text(&self) -> String {
+    pub fn draft(&self) -> (&str, &Writers) {
         if self.is_untouched_recall() {
-            self.draft.text.clone()
+            (&self.draft.text, &self.draft.writers)
         } else {
-            self.buffer.value().to_owned()
-        }
-    }
-
-    /// The plugins that wrote [`Self::draft_text`].
-    pub fn draft_writers(&self) -> &Writers {
-        if self.is_untouched_recall() {
-            &self.draft.writers
-        } else {
-            self.buffer.writers()
+            (self.buffer.value(), self.buffer.writers())
         }
     }
 
@@ -1269,7 +1260,7 @@ mod tests {
             input.buffer.clear();
             type_text(&mut input, edit);
         }
-        assert_eq!(input.draft_text(), parked);
+        assert_eq!(input.draft().0, parked);
 
         let swapped = input.swap_draft(Draft::default());
 
@@ -1293,7 +1284,7 @@ mod tests {
             .apply_edits(version, edits, cursor, None, None)
             .unwrap();
 
-        assert_eq!(input.draft_text(), parked);
+        assert_eq!(input.draft().0, parked);
     }
 
     #[test]

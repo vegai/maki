@@ -957,12 +957,12 @@ impl App {
 
     /// The session's draft is the main agent's, which the box only holds while
     /// the main chat is in front. Its writers come from the same place.
-    pub(super) fn main_draft(&self) -> (String, &Writers) {
+    pub(super) fn main_draft(&self) -> (&str, &Writers) {
         if self.is_main_chat() {
-            (self.input_box.draft_text(), self.input_box.draft_writers())
+            self.input_box.draft()
         } else {
             let draft = &self.chats[MAIN_CHAT].draft;
-            (draft.text.clone(), draft.writers())
+            (&draft.text, draft.writers())
         }
     }
 
