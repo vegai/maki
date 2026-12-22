@@ -27,7 +27,7 @@ const BTW_EVENT_CAPACITY: usize = 64;
 
 /// The reminder leads so the model treats the question as a quick aside, not a task to act on.
 fn btw_question(question: &str) -> Message {
-    Message::user(format!("{BTW_REMINDER}\n\n{question}"))
+    Message::user(App::side_question_text(question))
 }
 
 /// The tools ride along only for the cache; the reminder keeps the model off
@@ -40,6 +40,16 @@ fn reached_for_tool(name: &str) -> String {
 }
 
 impl App {
+    pub(crate) fn btw_sender(&mut self, question: &str) -> Sender<BtwEvent> {
+        let (tx, rx) = channel(BTW_EVENT_CAPACITY);
+        self.open_prompt(|app| app.btw_modal.open(question, rx));
+        tx
+    }
+
+    pub(crate) fn side_question_text(question: &str) -> String {
+        format!("{BTW_REMINDER}\n\n{question}")
+    }
+
     /// Building the request deep-copies the transcript, megabytes on a long
     /// session, so the loop only opens the modal and the copy runs on the
     /// blocking pool.
@@ -49,8 +59,7 @@ impl App {
         provider: Arc<dyn Provider>,
         model: Model,
     ) {
-        let (tx, rx) = channel(BTW_EVENT_CAPACITY);
-        self.open_prompt(|app| app.btw_modal.open(&question, rx));
+        let tx = self.btw_sender(&question);
         let snapshot = self.shared_history.as_ref().map(|h| h.load_full());
         let opts = self.request_options();
         let session_id = SessionRef::from(self.state.session.id);

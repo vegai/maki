@@ -13,6 +13,7 @@ mod mouse;
 mod plan_form;
 mod queue;
 mod session;
+pub(crate) use session::FORK_TITLE_PREFIX;
 pub(crate) mod session_state;
 pub(crate) mod shell;
 pub(crate) mod tasks;

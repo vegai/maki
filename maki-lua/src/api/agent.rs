@@ -1835,6 +1835,15 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 /// During startup, register a non-yielding `maki.async.on_cancel` hook
 /// to stop plugin-owned jobs if the user interrupts the connection.
 ///
+/// Set `can_fork = true` on a live session only when the driver can fork it.
+/// For `/fork`, `open(ctx, opts)` receives the original Maki session id in
+/// `opts.fork_from`. Branch the live conversation with the same model, mode
+/// and options. Return a distinct remote id. If that fails, return an error
+/// without replaying the transcript or substituting an empty conversation.
+/// For `/btw`, `opts.side_question` is true. Disable tools in the fork and
+/// provide `side_question(self, text)` with the same result as `prompt`.
+/// This one-off call has no turn handle. Maki closes it after the answer.
+///
 /// Optional `resume(ctx, opts)` restores a read session by `opts.resume_id`.
 /// Use `resume_build(ctx, opts)` for interactive Build sessions. Verify the
 /// private copy, its baseline and the completed CLI session before reconnecting.

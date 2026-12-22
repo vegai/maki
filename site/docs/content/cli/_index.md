@@ -463,9 +463,18 @@ with `/yolo` to skip eligible prompts. With [Maki project tools](#maki-project-t
 this includes commands on the host. A private copy still requires Ctrl+Y
 to import changes.
 
-The palette hides `/fork`, `/btw`, `/mcp`, `/workflow` and `/fast` in CLI
-tabs. These commands need a native model. The CLI manages its own context
-limit and tool list.
+After a completed turn, use `/fork` to continue the conversation in a new
+tab. Use `/btw QUESTION` to ask about it without changing the conversation.
+The side question runs without tools. Maki leaves it out of session history,
+but the CLI may keep its own transcript.
+
+Both commands require a live CLI session that supports forking. This works
+in Vibe Plan, Vibe Build with Maki project tools and Claude Plan with
+[session persistence](/docs/context/#cli-model-sessions) enabled.
+
+The CLI manages its tool list, so `/mcp` and `/workflow` are unavailable
+in these tabs. `/fast` checks whether the selected model supports fast mode.
+Vibe and Claude Code don't offer it through this integration.
 
 Use `/close` to close the current tab or `/exit` to quit Maki.
 Open the keybinding list with `/help` or Ctrl+H. Use `/theme` to preview

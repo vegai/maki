@@ -8,7 +8,9 @@ use maki_config::ModelPolicy;
 use maki_providers::model::EXTERNAL_PREFIX;
 use maki_storage::id::MakiId;
 
-use super::{App, CODE, ConnectionState, HISTORY_ONLY, HISTORY_REVIEW, Project, Runtime, Tabs};
+use super::{
+    App, CODE, ConnectionState, HISTORY_ONLY, HISTORY_REVIEW, Launch, Project, Runtime, Tabs,
+};
 use crate::OpenSession;
 
 pub fn session_owner<'a>(
@@ -176,7 +178,13 @@ impl Project<'_> {
                 }
                 let profile = meta.identity.profile.clone();
                 return self
-                    .open(open, &agent.name, &profile, stop.clone(), true)
+                    .open(
+                        open,
+                        &agent.name,
+                        &profile,
+                        stop.clone(),
+                        Launch::Interactive,
+                    )
                     .await;
             }
             if !meta.artifacts.is_empty() && self.permissions.project_config().still_trusted(cwd) {

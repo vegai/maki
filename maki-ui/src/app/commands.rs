@@ -39,7 +39,13 @@ impl App {
         }
         if matches!(
             resolved.as_str(),
-            EXIT_COMMAND | USAGE_COMMAND | COMPACT_COMMAND | NEW_COMMAND | MODEL_COMMAND
+            EXIT_COMMAND
+                | USAGE_COMMAND
+                | COMPACT_COMMAND
+                | NEW_COMMAND
+                | MODEL_COMMAND
+                | "/fork"
+                | "/btw"
         ) {
             return Err(format!("{resolved}{USER_ONLY_SUFFIX}"));
         }

@@ -70,7 +70,12 @@ pub struct BuiltinCommand {
     pub plugin_access: PluginAccess,
 }
 
-pub(crate) type CliCommands = &'static [&'static [BuiltinCommand]];
+#[derive(Default)]
+pub(crate) struct CliCommands {
+    pub extra: &'static [BuiltinCommand],
+    pub fork: bool,
+    pub review: bool,
+}
 
 pub(crate) const AGENT_COMMAND: &str = "/agent";
 pub(crate) const COMPACT_COMMAND: &str = "/compact";
@@ -82,8 +87,19 @@ pub(crate) const NEW_COMMAND: &str = "/new";
 pub(crate) const THEME_COMMAND: &str = "/theme";
 pub(crate) const USAGE_COMMAND: &str = "/usage";
 
-pub(crate) fn requires_native_model(name: &str) -> bool {
-    matches!(name, "/fork" | "/btw" | "/mcp" | "/workflow" | "/fast")
+impl CliCommands {
+    fn unavailable(&self, name: &str) -> Option<&'static str> {
+        match name {
+            "/fork" if !self.fork => Some("This CLI session cannot fork its conversation"),
+            "/btw" if !self.fork => Some("This CLI cannot answer a side question without tools"),
+            "/review" | "/apply" | "/discard" if !self.review => {
+                Some("This tab has no private workspace to review")
+            }
+            "/mcp" => Some("CLI sessions cannot connect to Maki's configured MCP servers"),
+            "/workflow" => Some("Workflow mode needs Maki's task and tool dispatcher"),
+            _ => None,
+        }
+    }
 }
 
 const fn view_command(name: &'static str, description: &'static str) -> BuiltinCommand {
@@ -279,6 +295,10 @@ pub struct CommandPalette {
 }
 
 impl CommandPalette {
+    pub(crate) fn cli_unavailable(&self, name: &str) -> Option<&'static str> {
+        self.cli_commands.as_ref()?.unavailable(name)
+    }
+
     #[cfg(test)]
     pub fn new(
         custom_commands: Arc<[CustomCommand]>,
@@ -302,7 +322,12 @@ impl CommandPalette {
         let lua_generation = lua_snap.generation;
         let lua_commands = lua_snap.commands.clone();
 
-        let nucleo = Self::build_nucleo(cli_commands, &custom_commands, &prompts, &lua_commands);
+        let nucleo = Self::build_nucleo(
+            cli_commands.as_ref(),
+            &custom_commands,
+            &prompts,
+            &lua_commands,
+        );
         Self {
             synced_version: None,
             selected: 0,
@@ -326,15 +351,12 @@ impl CommandPalette {
     /// Every command the palette knows, in display order. The one place that
     /// enumerates the four sources: matching and name lookup both read it.
     fn items<'a>(
-        cli_commands: Option<CliCommands>,
+        cli_commands: Option<&CliCommands>,
         custom_commands: &'a [CustomCommand],
         mcp_prompts: &'a [McpPromptInfo],
         lua_commands: &'a [LuaCommandInfo],
     ) -> impl Iterator<Item = CommandItem> + 'a {
-        let extras = cli_commands
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|group| group.iter());
+        let extras = cli_commands.map_or(&[][..], |cli| cli.extra);
         let builtins = BUILTIN_COMMANDS
             .iter()
             .chain([&LEGACY_AGENT])
@@ -362,7 +384,7 @@ impl CommandPalette {
     }
 
     fn build_nucleo(
-        cli_commands: Option<CliCommands>,
+        cli_commands: Option<&CliCommands>,
         custom_commands: &[CustomCommand],
         mcp_prompts: &[McpPromptInfo],
         lua_commands: &[LuaCommandInfo],
@@ -485,7 +507,7 @@ impl CommandPalette {
             self.lua_generation = lua_snap.generation;
             self.lua_commands = lua_snap.commands.clone();
             self.nucleo = Self::build_nucleo(
-                self.cli_commands,
+                self.cli_commands.as_ref(),
                 &self.custom,
                 &self.mcp_prompts,
                 &self.lua_commands,
@@ -561,8 +583,8 @@ impl CommandPalette {
             let cmd_item = &item.data;
             let col = &item.matcher_columns[0];
 
-            let exact_only = cmd_item.name == AGENT_COMMAND
-                || (self.cli_commands.is_some() && requires_native_model(&cmd_item.name));
+            let exact_only =
+                cmd_item.name == AGENT_COMMAND || self.cli_unavailable(&cmd_item.name).is_some();
             if exact_only && !typed.eq_ignore_ascii_case(&cmd_item.name) {
                 continue;
             }
@@ -661,8 +683,7 @@ impl CommandPalette {
             CommandType::Builtin(cmd) if self.cli_commands.is_some() => match cmd.name {
                 CONTEXT_COMMAND => "Show context and token usage reported by the CLI",
                 NEW_COMMAND => "Start a new session with this model",
-                name if requires_native_model(name) => "Requires a native model",
-                _ => cmd.description,
+                name => self.cli_unavailable(name).unwrap_or(cmd.description),
             },
             CommandType::Builtin(cmd) => cmd.description,
             CommandType::Custom(i) => PromptCommand::Custom(&self.custom[i]).description(),
@@ -691,7 +712,7 @@ impl CommandPalette {
     /// instead of running the closest neighbor.
     fn find_item(&self, name: &str) -> Option<CommandItem> {
         Self::items(
-            self.cli_commands,
+            self.cli_commands.as_ref(),
             &self.custom,
             &self.mcp_prompts,
             &self.lua_commands,
@@ -947,12 +968,28 @@ mod tests {
 
     #[test_case("/fork")]
     #[test_case("/btw")]
+    #[test_case("/fast")]
+    fn supported_cli_commands_are_suggested(name: &str) {
+        let mut cli = CommandPalette::with_cli_commands(
+            Some(CliCommands {
+                fork: true,
+                ..Default::default()
+            }),
+            Arc::from([]),
+            empty_snapshot(),
+            LuaCommandReader::empty(),
+        );
+        cli.sync(&name[..name.len() - 1]);
+        assert!(cli.filtered.iter().any(|m| cli.item_name(m) == name));
+    }
+
+    #[test_case("/fork")]
+    #[test_case("/btw")]
     #[test_case("/mcp")]
     #[test_case("/workflow")]
-    #[test_case("/fast")]
-    fn native_only_commands_remain_addressable_in_cli_tabs(name: &str) {
+    fn unavailable_commands_remain_addressable_in_cli_tabs(name: &str) {
         let mut cli = CommandPalette::with_cli_commands(
-            Some(&[]),
+            Some(CliCommands::default()),
             Arc::from([]),
             empty_snapshot(),
             LuaCommandReader::empty(),

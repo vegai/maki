@@ -29,7 +29,7 @@ use super::{App, MAIN_CHAT, Mode, PlanState, Sending, Status};
 /// The shortest gap between two writes that carry only UI state.
 const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 
-pub(super) const FORK_TITLE_PREFIX: &str = "fork of ";
+pub(crate) const FORK_TITLE_PREFIX: &str = "fork of ";
 pub(super) const FORK_EMPTY_MSG: &str = "Nothing to fork, the copy would be empty";
 const FORK_FAILED_MSG: &str = "Fork failed";
 

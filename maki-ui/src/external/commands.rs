@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
+use maki_agent::external::Fork;
 use maki_lua::UiReply;
 use maki_providers::model::EXTERNAL_PREFIX;
 use maki_storage::id::MakiId;
@@ -9,11 +10,16 @@ use maki_storage::sessions::NATIVE_AGENT;
 use shell_words::split;
 use tokio::sync::oneshot;
 
-use super::{App, CODE, HISTORY_ONLY, READ, ReviewMode, SessionState};
+use super::{
+    App, CODE, DISCONNECTED, HISTORY_ONLY, Launch, MODEL_UNAVAILABLE, Project, READ, ReviewMode,
+    SessionState, Startup, Tabs, same_registration,
+};
+use crate::OpenSession;
+use crate::app::FORK_TITLE_PREFIX;
 use crate::components::Action;
 use crate::components::command::{
     AGENT_COMMAND, BuiltinCommand, COMPACT_COMMAND, CONTEXT_COMMAND, CliCommands, MODEL_COMMAND,
-    NEW_COMMAND, ParsedCommand, PluginAccess, requires_native_model,
+    NEW_COMMAND, ParsedCommand, PluginAccess,
 };
 
 const AGENT_USAGE: &str = "Use /agent <name> [read|code]";
@@ -30,9 +36,6 @@ const CLI_COMMANDS: &[BuiltinCommand] = &[
         "Preview mode context or clear it with /handoff clear",
         1,
     ),
-];
-
-const REVIEW_COMMANDS: &[BuiltinCommand] = &[
     command(
         REVIEW,
         "Browse revisions or review selected files",
@@ -54,6 +57,10 @@ const fn command(name: &'static str, description: &'static str, max_args: usize)
 
 pub enum Command {
     New,
+    Fork {
+        source: MakiId,
+        question: Option<String>,
+    },
     ChangeDirectory(PathBuf),
     FirstPrompt {
         session: MakiId,
@@ -124,14 +131,88 @@ impl Command {
     }
 }
 
+impl Tabs {
+    pub(super) async fn fork_cli(
+        &mut self,
+        project: &Project<'_>,
+        cwd: &str,
+        id: MakiId,
+        question: Option<&str>,
+        ui: &mut Startup<'_>,
+    ) -> Result<()> {
+        let source = self.idle_tab()?;
+        let parent = &source.state.session;
+        let agent = source.check_trust()?;
+        if id != parent.id
+            || parent.cwd != cwd
+            || !project.agents.iter().any(|a| same_registration(a, agent))
+        {
+            bail!(MODEL_UNAVAILABLE);
+        }
+        let original = source.live()?.info();
+        if !original.can_fork
+            || original.remote_id.as_deref().is_none_or(str::is_empty)
+            || !parent
+                .meta
+                .external
+                .as_ref()
+                .is_some_and(|meta| meta.status == "completed")
+        {
+            bail!("Fork requires a completed turn in a supported live session");
+        }
+        let mut local = OpenSession::fresh(&parent.model, cwd, &project.services.storage);
+        if question.is_none() {
+            local.session.replace_messages(parent.messages().to_vec());
+            local
+                .session
+                .set_title(format!("{FORK_TITLE_PREFIX}{}", parent.title));
+            local.session.meta.yolo = source.permissions.persisted_yolo();
+        }
+        let launch = Launch::Fork {
+            request: Fork {
+                source: id,
+                side_question: question.is_some(),
+            },
+            original: &original,
+        };
+        if let Some(mut tab) = project
+            .open_interactive(local, &agent.name, source.profile(), launch, ui)
+            .await?
+        {
+            if let Some(question) = question {
+                let fork = tab
+                    .state
+                    .cli_mut()
+                    .connection
+                    .take()
+                    .ok_or_else(|| eyre!(DISCONNECTED))?;
+                let source = self.focused_app();
+                source.input_box.handle_paste(tab.input_box.buffer.value());
+                fork.answer_aside(source, question);
+            } else {
+                self.push_external(tab);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SessionState {
     pub(crate) fn cli_commands(&self) -> Option<CliCommands> {
         let cli = self.as_cli()?;
-        if cli.agent.is_some() && self.cli_identity().is_some_and(|id| id.profile == CODE) {
-            Some(&[CLI_COMMANDS, REVIEW_COMMANDS])
-        } else {
-            Some(&[CLI_COMMANDS])
-        }
+        Some(CliCommands {
+            extra: CLI_COMMANDS,
+            review: cli.agent.as_ref().is_some_and(|agent| {
+                self.session.meta.external.as_ref().is_some_and(|meta| {
+                    meta.identity.profile == CODE
+                        && (!agent.project_tools || !meta.artifacts.is_empty())
+                })
+            }),
+            fork: cli
+                .connection
+                .connected()
+                .is_some_and(|c| c.session.info().can_fork),
+        })
     }
 }
 
@@ -143,6 +224,9 @@ impl App {
         let external = |command| Ok(Some(vec![Action::External(command)]));
         let name = cmd.name.as_str();
         let args = &cmd.args;
+        if let Some(reason) = self.command_palette.cli_unavailable(name) {
+            bail!(reason);
+        }
         match name {
             TOOLS => self.show_tools(),
             COMPACT_COMMAND => self.compact(args.clone())?,
@@ -150,7 +234,12 @@ impl App {
             CONTEXT_COMMAND if args.is_empty() => self.state.cli_mut().notice = self.cli_context(),
             CONTEXT_COMMAND => bail!("The CLI manages its context window"),
             "/yolo" if self.is_cli_history() => bail!(HISTORY_ONLY),
-            name if requires_native_model(name) => bail!("{name} needs a native model"),
+            "/fork" => {
+                return external(Command::Fork {
+                    source: self.state.session.id,
+                    question: None,
+                });
+            }
             NEW_COMMAND => return external(Command::New),
             CLOSE => return external(Command::Close),
             AGENT_COMMAND => return external(Command::agent(args)?),

@@ -15,7 +15,7 @@ use maki_storage::sessions::SessionClaim;
 use serde_json::json;
 
 use super::{
-    App, Command, ConnectionState, HISTORY_ONLY, MODEL_CANCELLED, Project, Startup, Tabs,
+    App, Command, ConnectionState, HISTORY_ONLY, Launch, MODEL_CANCELLED, Project, Startup, Tabs,
     session_owner, shutdown_unconfirmed,
 };
 use crate::OpenSession;
@@ -178,7 +178,7 @@ impl Tabs {
         {
             let profile = meta.identity.profile.clone();
             let tab = project
-                .open_interactive(open, &agent.name, &profile, ui)
+                .open_interactive(open, &agent.name, &profile, Launch::Interactive, ui)
                 .await
                 .inspect_err(|err| self.shutdown_failed |= shutdown_unconfirmed(err))?
                 .ok_or_else(|| eyre!(MODEL_CANCELLED))?;

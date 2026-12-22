@@ -791,6 +791,10 @@ async fn open(lua: &Lua, request: Open, access: &Access) -> Result<(Table, Cance
     let opts = lua.create_table()?;
     opts.set("profile", request.profile)?;
     opts.set("resume_id", request.resume_id)?;
+    if let Some(fork) = request.fork {
+        opts.set("fork_from", fork.source.to_string())?;
+        opts.set("side_question", fork.side_question)?;
+    }
     if request.stop.is_cancelled() || unload.is_cancelled() {
         return Err(Error::runtime(UNAVAILABLE));
     }
@@ -1248,6 +1252,7 @@ impl Connection<'_> {
             return Err(Error::runtime(UNCONFIRMED_MODEL));
         }
         Ok(SessionInfo {
+            can_fork: self.session.opt_bool("can_fork").unwrap_or(false),
             choices,
             remote_id: self.session.opt::<String>("remote_id")?,
         })
@@ -1367,6 +1372,11 @@ impl Connection<'_> {
                         .pack_multi((self.session.clone(), turn, prompt.text.as_str()))?,
                 )
             }
+            Operation::SideQuestion => (
+                self.session.get::<Function>("side_question")?,
+                self.lua
+                    .pack_multi((self.session.clone(), prompt.text.as_str()))?,
+            ),
             Operation::Usage => {
                 let Some(callback) = self.session.opt::<Function>("usage")? else {
                     return Ok(empty_outcome(Status::Completed));

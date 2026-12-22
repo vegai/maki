@@ -21,8 +21,8 @@ use color_eyre::eyre::{bail, eyre};
 use color_eyre::{Report, Result};
 use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use maki_agent::external::{
-    CODE, Choices, Descriptor, Event, Open, Operation, Outcome, Progress, READ, RESEARCH, Session,
-    SessionError, SessionInfo, Status, Turn, Usage,
+    CODE, Choices, Descriptor, Event, Fork, Open, Operation, Outcome, Progress, READ, RESEARCH,
+    Session, SessionError, SessionInfo, Status, Turn, Usage,
 };
 use maki_agent::{CancelToken, Envelope, McpConfigErrors, McpSnapshotReader, ModelSlot, UiWaker};
 use maki_config::{InstructionsConfig, ModelPolicy, ToolKey, UiConfig};
@@ -53,6 +53,7 @@ use crate::OpenSession;
 use crate::app::session_state::rules_to_stored;
 use crate::app::{App, AppServices, Backend, Mode, SessionState};
 use crate::backend::Tui;
+use crate::components::btw_modal::BtwEvent;
 use crate::components::command::{COMPACT_COMMAND, USAGE_COMMAND};
 use crate::components::input::{COMMAND_PREFIX, InputBox, Placeholder, sent_text};
 use crate::components::keybindings::key;
@@ -142,12 +143,55 @@ fn shutdown_unconfirmed(error: &Report) -> bool {
     )
 }
 
+enum Launch<'a> {
+    Print,
+    Interactive,
+    Fork {
+        request: Fork,
+        original: &'a SessionInfo,
+    },
+}
+
 struct Connection {
     session: Session,
     closed: oneshot::Receiver<()>,
 }
 
 impl Connection {
+    async fn shutdown(self) -> Result<()> {
+        self.session.close();
+        self.closed
+            .await
+            .map_err(|_| SessionError::ShutdownUnconfirmed)?;
+        Ok(())
+    }
+
+    fn answer_aside(self, app: &mut App, question: &str) {
+        let tx = app.btw_sender(question);
+        let text = App::side_question_text(question);
+        tokio::spawn(async move {
+            let answer: Result<String> = async {
+                let turn = self.session.side_question(text)?;
+                tokio::select! {
+                    _ = tx.closed() => {
+                        turn.cancel.cancel();
+                        bail!("Side question cancelled");
+                    }
+                    result = turn.result => completed(result??),
+                }
+            }
+            .await;
+            let event = match self.shutdown().await.and(answer) {
+                Ok(text) => {
+                    let _ = tx.send(BtwEvent::TextDelta(visible(&text))).await;
+                    BtwEvent::Done
+                }
+                Err(err) => BtwEvent::Error(visible(&err.to_string())),
+            };
+            let _ = tx.send(event).await;
+        });
+    }
+
     async fn reconnect(self, meta: &ExternalMeta) -> Result<Option<Self>> {
         let info = self.session.info();
         if info.remote_id != meta.remote_id
@@ -159,10 +203,7 @@ impl Connection {
                 .iter()
                 .any(|(id, choice)| meta.identity.options.get(id) != Some(&choice.current))
         {
-            self.session.close();
-            self.closed
-                .await
-                .map_err(|_| SessionError::ShutdownUnconfirmed)?;
+            self.shutdown().await?;
             return Ok(None);
         }
         Ok(Some(self))
@@ -424,8 +465,13 @@ impl Project<'_> {
         name: &str,
         profile: &str,
         stop: CancelToken,
-        interactive: bool,
+        launch: Launch<'_>,
     ) -> Result<App> {
+        let interactive = !matches!(launch, Launch::Print);
+        let (fork, original) = match launch {
+            Launch::Fork { request, original } => (Some(request), Some(original)),
+            _ => (None, None),
+        };
         let agent = self.agents.iter().find(|a| a.name == name).ok_or_else(|| {
             eyre!("CLI model {name:?} unavailable. Check the plugin and its run permission")
         })?;
@@ -474,6 +520,7 @@ impl Project<'_> {
                     interactive,
                     tool_output_lines: self.services.ui_config.tool_output_lines,
                     resume_id,
+                    fork,
                     agent: agent.clone(),
                     session: local.session.id,
                     profile: profile.into(),
@@ -487,6 +534,18 @@ impl Project<'_> {
         let connection = match connect.await {
             Ok(Some(connection)) => match saved {
                 Some(meta) => connection.reconnect(meta).await?,
+                None if let Some(parent) = original => {
+                    let child = connection.session.info();
+                    if child.remote_id.as_deref().is_none_or(str::is_empty)
+                        || child.remote_id == parent.remote_id
+                        || child.choices != parent.choices
+                    {
+                        connection.shutdown().await?;
+                        bail!("The CLI did not confirm an independent fork with the same settings");
+                    }
+                    notice = format!("Forked, {} to switch back", key::SESSIONS.label);
+                    Some(connection)
+                }
                 None => Some(connection),
             },
             Ok(None) => None,
@@ -543,7 +602,9 @@ impl Project<'_> {
         text: String,
         stop: CancelToken,
     ) -> Result<()> {
-        let mut tab = self.open(local, name, READ, stop.clone(), false).await?;
+        let mut tab = self
+            .open(local, name, READ, stop.clone(), Launch::Print)
+            .await?;
         let result = async {
             if stop.is_cancelled() {
                 bail!("external startup interrupted");
@@ -583,6 +644,7 @@ impl Project<'_> {
         local: OpenSession,
         name: &str,
         profile: &str,
+        launch: Launch<'_>,
         ui: &mut Startup<'_>,
     ) -> Result<Option<App>> {
         let Startup {
@@ -602,7 +664,7 @@ impl Project<'_> {
             heading.push('\n');
             heading.push_str(&agent.display_name);
         }
-        let mut opening = Box::pin(self.open(local, name, profile, startup, true));
+        let mut opening = Box::pin(self.open(local, name, profile, startup, launch));
         let mut draft = InputBox::new(Default::default(), self.services.ui_config.max_input_lines);
         let heading = Paragraph::new(heading).wrap(Wrap { trim: false });
         let mut first = loop {
@@ -716,7 +778,9 @@ impl Project<'_> {
                         input,
                         stop: &stop,
                     };
-                    let Some(first) = self.open_interactive(*tab, &name, profile, &mut ui).await?
+                    let Some(first) = self
+                        .open_interactive(*tab, &name, profile, Launch::Interactive, &mut ui)
+                        .await?
                     else {
                         return Ok(false);
                     };
@@ -1303,6 +1367,13 @@ impl Tabs {
             | Action::AssignTier(..)
             | Action::UnassignTier(..) => return Some(action),
             _ if !app.is_cli() => return Some(action),
+            Action::Btw(question) => {
+                let source = app.state.session.id;
+                self.request(Command::Fork {
+                    source,
+                    question: Some(question),
+                });
+            }
             Action::RefreshUsage => app.show_usage(),
             Action::ChangeModel(spec) => self.request(Command::model(spec)),
             _ => app.flash(ACTION_UNAVAILABLE.into()),
@@ -1427,7 +1498,13 @@ impl Tabs {
         let mut local = tab.open_session();
         local.session.meta.external = None;
         if let Some(started) = project
-            .open_interactive(local, &tab.state.cli().name, tab.profile(), ui)
+            .open_interactive(
+                local,
+                &tab.state.cli().name,
+                tab.profile(),
+                Launch::Interactive,
+                ui,
+            )
             .await?
         {
             self.entries[index].app_mut().activate(started)?;
@@ -1524,6 +1601,10 @@ impl Tabs {
     ) -> Result<()> {
         match command {
             Command::New => self.push_external(self.blank(project, cwd)?),
+            Command::Fork { source, question } => {
+                self.fork_cli(project, cwd, *source, question.as_deref(), ui)
+                    .await?;
+            }
             Command::ChangeDirectory(path) => return self.enter_directory(project, path).await,
             Command::FirstPrompt { session, version } => {
                 let index = self.first_prompt_index(*session, *version)?;
@@ -1608,6 +1689,7 @@ impl Tabs {
                 OpenSession::fresh("", cwd, &project.services.storage),
                 name,
                 profile,
+                Launch::Interactive,
                 ui,
             )
             .await?
@@ -1679,12 +1761,11 @@ impl Tabs {
             }
             tab.state.cli_mut().alternate = None;
             tab.state.cli_mut().notice = tab.state.session.cwd.clone();
-            if let Some(connection) = tab.state.cli_mut().connection.take() {
-                connection.session.close();
-                if connection.closed.await.is_err() {
-                    self.shutdown_failed = true;
-                    bail!(SHUTDOWN_FAILED);
-                }
+            if let Some(connection) = tab.state.cli_mut().connection.take()
+                && connection.shutdown().await.is_err()
+            {
+                self.shutdown_failed = true;
+                bail!(SHUTDOWN_FAILED);
             }
         }
         Ok(())
@@ -1721,6 +1802,7 @@ impl App {
         if let Some(mode) = &mut started.state.cli_mut().alternate {
             mode.pair(self.state.cli().partner());
         }
+        self.command_palette = started.command_palette;
         self.state = started.state;
         self.permissions = started.permissions;
         let draft = &started.input_box.buffer;
@@ -2480,10 +2562,7 @@ impl App {
         self.stop();
         self.state.cli_mut().review.shutdown().await;
         if let Some(connection) = self.state.cli_mut().connection.take() {
-            connection
-                .closed
-                .await
-                .map_err(|_| SessionError::ShutdownUnconfirmed)?;
+            connection.shutdown().await?;
         }
         Ok(())
     }
@@ -2787,7 +2866,13 @@ maki.agent.register({
         for profile in modes {
             let local = OpenSession::fresh("", cwd.to_str().unwrap(), &storage);
             let tab = project
-                .open(local, "echo", profile, CancelToken::none(), true)
+                .open(
+                    local,
+                    "echo",
+                    profile,
+                    CancelToken::none(),
+                    super::Launch::Interactive,
+                )
                 .await
                 .unwrap();
             tabs.push_external(tab);

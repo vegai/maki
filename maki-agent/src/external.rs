@@ -129,11 +129,17 @@ impl Descriptor {
     }
 }
 
+pub struct Fork {
+    pub source: MakiId,
+    pub side_question: bool,
+}
+
 pub struct Open {
     pub stop: CancelToken,
     pub interactive: bool,
     pub tool_output_lines: ToolOutputLines,
     pub resume_id: Option<String>,
+    pub fork: Option<Fork>,
     pub agent: Descriptor,
     pub session: MakiId,
     pub cwd: PathBuf,
@@ -258,6 +264,7 @@ pub type Choices = BTreeMap<String, Choice>;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SessionInfo {
+    pub can_fork: bool,
     pub remote_id: Option<String>,
     pub choices: Choices,
 }
@@ -271,6 +278,7 @@ pub struct Configure {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Operation {
     Prompt,
+    SideQuestion,
     Usage,
     Compact,
 }
@@ -355,6 +363,10 @@ impl Session {
 
     pub fn prompt(&self, text: String) -> Result<Turn, SessionError> {
         self.submit(Operation::Prompt, text)
+    }
+
+    pub fn side_question(&self, text: String) -> Result<Turn, SessionError> {
+        self.submit(Operation::SideQuestion, text)
     }
 
     pub fn usage(&self) -> Result<Turn, SessionError> {
