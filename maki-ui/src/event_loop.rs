@@ -1680,7 +1680,6 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
 }
 
 pub(crate) struct Ui<'a> {
-    pub permissions: &'a PermissionManager,
     pub services: &'a AppServices,
     pub tabs: &'a mut Tabs,
     pub state: &'a mut UiState,
@@ -1828,6 +1827,7 @@ pub(crate) trait Workspace {
     async fn command(&mut self, command: &mut ExternalCommand) -> Result<()>;
     fn backend_action(&mut self, index: usize, action: Action);
     fn backend_wake(&mut self, event: Wake) -> Result<bool>;
+    async fn open_external(&mut self, open: OpenSession) -> Result<()>;
     fn open_native(&mut self, focus: PendingFocus, open: OpenSession) -> bool;
 
     fn tabs(&mut self) -> &mut Tabs {
@@ -1908,10 +1908,13 @@ pub(crate) trait Workspace {
             Wake::Opened(answer) => {
                 match answer.map(|answer| *answer) {
                     Some(OpenedSession(focus, Ok(BrowserSession::External(open)))) => {
-                        let ui = self.ui();
-                        ui.tabs.abandon_native_typeahead();
-                        ui.tabs.open_history(open, ui.services, ui.permissions);
-                        let _ = focus.reply_tx.send(Ok(json!(true)));
+                        self.tabs().abandon_native_typeahead();
+                        let reply = self
+                            .open_external(open)
+                            .await
+                            .map(|()| json!(true))
+                            .map_err(|err| err.to_string());
+                        let _ = focus.reply_tx.send(reply);
                     }
                     Some(OpenedSession(focus, Ok(BrowserSession::Native(open)))) => {
                         return Ok(self.open_native(focus, open));
@@ -2296,7 +2299,6 @@ pub(crate) async fn drive(workspace: &mut impl Workspace) -> Result<()> {
 impl Workspace for EventLoop<'_> {
     fn ui(&mut self) -> Ui<'_> {
         Ui {
-            permissions: &self.ctx.permissions,
             services: &self.ctx.services,
             state: &mut self.state,
             tabs: &mut self.tabs,
@@ -2410,6 +2412,28 @@ impl Workspace for EventLoop<'_> {
             () = self.models_fetched.notified() => Wake::ModelsDiscovered,
             event = self.state.activity(&mut self.tabs) => event,
         }
+    }
+
+    async fn open_external(&mut self, open: OpenSession) -> Result<()> {
+        let agents = if self.allow_external
+            && matches!(self.ctx.trust, TrustState::Trusted)
+            && self.ctx.in_launch_project(&self.ctx.permissions.cwd())
+        {
+            self.ctx.services.lua_event_handle.external_agents().await?
+        } else {
+            Vec::new()
+        };
+        self.tabs
+            .open_saved(
+                open,
+                &self.ctx.cli_project(agents),
+                &mut Startup {
+                    terminal: self.terminal,
+                    input: &mut self.input,
+                    stop: &CancelToken::none(),
+                },
+            )
+            .await
     }
 
     fn open_native(&mut self, focus: PendingFocus, open: OpenSession) -> bool {

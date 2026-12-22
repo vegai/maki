@@ -320,23 +320,18 @@ stays out of saved messages. External tokens stay separate
 from native model costs. A delegated `acp` call also uses the parent model
 to request the task and read the result.
 
-Use `maki -c` or `maki -r ID` to view saved messages and the last status
-without contacting the agent.
+To continue a completed CLI session, return to its trusted directory
+with the same login. Use `maki -c` for the latest session, `maki -r ID`
+for a specific one or select it in `/sessions`. Maki uses the saved model
+and mode. Opening the session sends no prompt.
 
-To continue a completed Vibe session, return to its trusted project
-with the same Vibe login and run the following command in a terminal.
-
-```bash
-maki -m vibe/current -r ID
-```
-
-Use the same model name you chose from `maki models`.
-Replace `-r ID` with `-c` for the latest matching session in this directory,
-even if you used a native session more recently. If there is no matching
-session, drop `-c` to start one. The built-in Vibe launch
-uses ACP resume. Maki checks the plugin, project, profile, session ID and
-reported settings. Vibe does not confirm the billing account. If the agent
-cannot resume, open a fresh tab with `/model`. Imported history stays local.
+To find the last session for a particular model, use its name from
+`maki models`, for example `maki -m vibe/mistral-5-0-flash -c`.
+The built-in Vibe launch uses ACP resume. Maki checks the plugin,
+project, profile, session ID and reported settings. Vibe does not confirm
+the billing account. If the CLI cannot resume, open a fresh tab with
+`/model`. Imported history stays local. To view a saved CLI conversation
+without reconnecting, run `maki -r ID </dev/null`.
 
 With [Maki project tools](/docs/cli/#maki-project-tools), Build reads the
 current project files when it reconnects. Switching between private edits

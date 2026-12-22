@@ -430,6 +430,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     // prompt. The other modes refuse the install with its reason and skip
     // untrusted project config with a warning, terminal or not.
     let can_ask = !cli.print && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let interactive = can_ask && io::stdout().is_terminal();
     let interaction = if cli.print {
         Interaction::None
     } else {
@@ -498,8 +499,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
                 trust = project::apply_answer(&storage, trust, answer);
                 host = reload_trusted_host(&launch, &trust, host).await?;
             }
-            let allow_picker =
-                can_ask && io::stdout().is_terminal() && launch.cli.check_external().is_ok();
+            let allow_picker = interactive && launch.cli.check_external().is_ok();
             match startup_model(
                 &host,
                 &launch,
@@ -525,7 +525,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     let mut external = Default::default();
     let mut host = if let Some(name) = resolved.external_agent(cli)? {
         let tab = resolved.into_session("", &cwd_str);
-        if super::external::history_only(&tab, cli, external_spec.as_deref(), &cwd_str)? {
+        if super::external::history_only(&tab, cli, interactive, &cwd_str)? {
             return super::external::history(tab, cli);
         }
         let was_trusted = trust.project_config.is_trusted();
@@ -542,8 +542,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
         };
         let config = &startup.1;
         let answer = automatic_trust(&trust, config).or_else(|| {
-            if can_ask
-                && io::stdout().is_terminal()
+            if interactive
                 && config.trust.prompt
                 && let Some(question) = trust.state.unrecorded()
                 && let Some(agent) = agents.iter().find(|agent| {

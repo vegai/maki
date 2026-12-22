@@ -17,20 +17,13 @@ use crate::interrupt::Interrupt;
 pub(super) fn history_only(
     tab: &OpenSession,
     cli: &Cli,
-    spec: Option<&str>,
+    interactive: bool,
     cwd: &str,
 ) -> Result<bool> {
     let Some(meta) = &tab.session.meta.external else {
         return Ok(false);
     };
-    if (cli.agent_profile.is_none() && spec.is_none())
-        || cli.agent.is_none()
-        || cli.print
-        || cli.initial_prompt.is_some()
-        || !io::stdin().is_terminal()
-        || !tab.claim.is_locked()
-        || tab.session.cwd != cwd
-    {
+    if !interactive || !tab.claim.is_locked() || tab.session.cwd != cwd {
         return Ok(true);
     }
     if cli
@@ -103,4 +96,36 @@ pub(super) async fn run(
     };
     interrupt.exit_if_caught();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use maki_storage::StateDir;
+    use maki_storage::sessions::ExternalMeta;
+    use maki_ui::OpenSession;
+    use tempfile::tempdir;
+    use test_case::test_case;
+
+    use super::history_only;
+    use crate::cli::Cli;
+
+    const PROJECT: &str = "/project";
+    const COMPLETED: &str = "completed";
+
+    #[test_case(true, PROJECT, COMPLETED, false; "use_saved_model")]
+    #[test_case(false, PROJECT, COMPLETED, true; "noninteractive")]
+    #[test_case(true, "/elsewhere", COMPLETED, true; "different_directory")]
+    #[test_case(true, PROJECT, "imported", true; "imported_history")]
+    fn continue_external(interactive: bool, cwd: &str, status: &str, history: bool) {
+        let dir = tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_owned());
+        let mut tab = OpenSession::fresh("@plugin/model", PROJECT, &storage);
+        tab.session.meta.external = Some(ExternalMeta {
+            status: status.into(),
+            ..Default::default()
+        });
+        let cli = Cli::parse_from(["maki", "-c"]);
+        assert_eq!(history_only(&tab, &cli, interactive, cwd).unwrap(), history);
+    }
 }

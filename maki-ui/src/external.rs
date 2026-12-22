@@ -814,7 +814,6 @@ struct Direct<'a, 'p> {
 impl Workspace for Direct<'_, '_> {
     fn ui(&mut self) -> Ui<'_> {
         Ui {
-            permissions: &self.project.permissions,
             services: self.project.services,
             tabs: self.tabs,
             state: self.state,
@@ -876,6 +875,10 @@ impl Workspace for Direct<'_, '_> {
             wake = Wake::next(self.ui.input, self.actions, &self.waker) => wake,
             event = self.state.activity(self.tabs) => event,
         }
+    }
+
+    async fn open_external(&mut self, open: OpenSession) -> Result<()> {
+        self.tabs.open_saved(open, self.project, &mut self.ui).await
     }
 
     fn open_native(&mut self, focus: PendingFocus, open: OpenSession) -> bool {

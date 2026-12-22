@@ -1,5 +1,6 @@
 mod input;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use color_eyre::Result;
@@ -13,7 +14,10 @@ use maki_storage::id::MakiId;
 use maki_storage::sessions::SessionClaim;
 use serde_json::json;
 
-use super::{App, Command, ConnectionState, HISTORY_ONLY, Project, Tabs};
+use super::{
+    App, Command, ConnectionState, HISTORY_ONLY, MODEL_CANCELLED, Project, Startup, Tabs,
+    session_owner, shutdown_unconfirmed,
+};
 use crate::OpenSession;
 use crate::app::AppServices;
 use crate::event_loop::{DELETE_FOCUSED_ERR, MODEL_PENDING_ERR};
@@ -159,7 +163,33 @@ impl Tabs {
         None
     }
 
-    pub(crate) fn open_history(
+    pub(crate) async fn open_saved(
+        &mut self,
+        open: OpenSession,
+        project: &Project<'_>,
+        ui: &mut Startup<'_>,
+    ) -> Result<()> {
+        if open.claim.is_locked()
+            && project
+                .permissions
+                .project_still_trusted(Path::new(&open.session.cwd))
+            && let Some(agent) = session_owner(&open, &project.agents, project.policy)
+            && let Some(meta) = &open.session.meta.external
+        {
+            let profile = meta.identity.profile.clone();
+            let tab = project
+                .open_interactive(open, &agent.name, &profile, ui)
+                .await
+                .inspect_err(|err| self.shutdown_failed |= shutdown_unconfirmed(err))?
+                .ok_or_else(|| eyre!(MODEL_CANCELLED))?;
+            self.push_external(tab);
+        } else {
+            self.open_history(open, project.services, &project.permissions);
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_history(
         &mut self,
         open: OpenSession,
         services: &AppServices,

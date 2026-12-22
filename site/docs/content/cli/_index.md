@@ -472,12 +472,12 @@ Open the keybinding list with `/help` or Ctrl+H. Use `/theme` to preview
 a color theme. Press Enter to save it or Esc to restore the previous theme.
 
 Use Ctrl+P or `/sessions` to switch conversations. Use `/rename TITLE` to
-name the current one. Selecting a saved CLI conversation opens its history
-without starting a process. Use `maki -m vibe/current -r ID` to request
-reconnection for a [Plan or Build session](/docs/context/#cli-model-sessions).
-Use `-c` for the latest matching session
-in this directory. If the owner is unavailable, you can still read saved
-history. Maki rejects a piped prompt in a history-only session.
+name the current one. In the original trusted directory, selecting a saved
+[Plan or Build session](/docs/context/#cli-model-sessions) reconnects to
+its CLI when possible. The same applies to `maki -c` and `maki -r ID`.
+Use `maki -m vibe/current -c` to limit the search to that model.
+If the CLI cannot reconnect, you can still read the saved history.
+Maki rejects a piped prompt in a history-only session.
 
 From an idle Plan or Build tab, use `/new` or press Ctrl+N in the browser
 to start a blank conversation with the same model and mode. The CLI
@@ -792,6 +792,6 @@ them again. For a partial import, use `/review ID PATH ...` and
 files and incomplete previews require manual review. `/discard` asks
 before dismissing a proposal and keeps its backups.
 
-To reopen a saved Build review in the same trusted project, use
-`maki -m claude-code/haiku -r SESSION_ID` with the original model.
-This opens local history without starting the CLI.
+To reopen a saved Build review, run `maki -r SESSION_ID` in the same
+trusted directory. Use `/review` to inspect unexpired changes even if
+the CLI cannot reconnect.
