@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::CancelToken;
 use crate::permissions::{PermissionCheck, PermissionManager};
-use maki_config::{ModelPolicy, ToolKey};
+use crate::{AgentEvent, CancelToken};
+use maki_config::{ModelPolicy, ToolKey, ToolOutputLines};
 use maki_providers::model::{EXTERNAL_PREFIX, ExecutionTarget};
 use maki_storage::id::MakiId;
 pub use maki_storage::sessions::ExternalUsage as Usage;
@@ -132,6 +132,7 @@ impl Descriptor {
 pub struct Open {
     pub stop: CancelToken,
     pub interactive: bool,
+    pub tool_output_lines: ToolOutputLines,
     pub resume_id: Option<String>,
     pub agent: Descriptor,
     pub session: MakiId,
@@ -169,6 +170,9 @@ pub enum Progress {
     },
     Tool {
         id: String,
+        /// Local identity for the row and any Maki tool dispatched against it.
+        #[serde(skip, default = "MakiId::generate")]
+        key: MakiId,
         title: String,
         state: String,
         locations: Option<Vec<String>>,
@@ -194,6 +198,7 @@ pub enum Decision {
 #[derive(Debug)]
 pub enum Event {
     Progress(Progress),
+    ProjectTool(Box<AgentEvent>),
     ToolPermission {
         id: String,
         tool: ToolKey,

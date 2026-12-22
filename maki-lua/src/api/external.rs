@@ -917,7 +917,7 @@ fn permission_answer(
 
 #[derive(PartialEq)]
 enum ToolState {
-    Available,
+    Available(MakiId),
     Asked,
     Finished,
 }
@@ -928,6 +928,7 @@ struct TurnPermissions {
     cancel: CancellationToken,
     expired: CancellationToken,
     tools: Mutex<HashMap<String, ToolState>>,
+    project: Option<project::Answers>,
 }
 
 impl TurnPermissions {
@@ -943,12 +944,12 @@ impl TurnPermissions {
         let Ok(slot) = self.events.try_reserve() else {
             return Ok(false);
         };
-        if let Progress::Tool { id, state, .. } = &progress
+        if let Progress::Tool { id, key, state, .. } = &progress
             && !id.trim().is_empty()
         {
             let mut ids = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
             if ids.len() < MAX_PERMISSION_TOOLS || ids.contains_key(id) {
-                let current = ids.entry(id.clone()).or_insert(ToolState::Available);
+                let current = ids.entry(id.clone()).or_insert(ToolState::Available(*key));
                 if matches!(state.as_str(), "completed" | "failed") {
                     *current = ToolState::Finished;
                 }
@@ -958,18 +959,19 @@ impl TurnPermissions {
         Ok(true)
     }
 
-    fn claim(&self, id: &str) -> bool {
+    fn claim(&self, id: &str) -> Option<MakiId> {
         let mut ids = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(state @ ToolState::Available) = ids.get_mut(id) else {
-            return false;
+        let state = ids.get_mut(id)?;
+        let ToolState::Available(key) = *state else {
+            return None;
         };
         *state = ToolState::Asked;
-        true
+        Some(key)
     }
 
     async fn ask(self: Arc<Self>, lua: Lua, request: Table) -> Result<&'static str> {
         let tool_id = request.get::<String>("id")?;
-        if !self.claim(&tool_id)
+        if self.claim(&tool_id).is_none()
             || !matches!(&self.access.scope, AccessScope::Registered(_, profile) if profile == CODE)
         {
             return Ok(CANCELLED);
@@ -1008,6 +1010,16 @@ impl TurnPermissions {
         target: String,
         allowed: bool,
     ) -> &'static str {
+        // Research shares the prompt with project tools, including parallel Bash calls.
+        let _prompt = match &self.project {
+            Some(project) => tokio::select! {
+                biased;
+                _ = self.expired.cancelled() => return CANCELLED,
+                _ = self.cancel.cancelled() => return CANCELLED,
+                guard = project.pending.lock() => Some(guard),
+            },
+            None => None,
+        };
         let can_approve = || {
             !self.cancelled()
                 && self.access.check(lua).is_ok()
@@ -1084,8 +1096,9 @@ fn turn_table(
         cancel: prompt.cancel.clone(),
         expired,
         tools: Mutex::default(),
+        project: matches!(access.checks, Checks::Project(_)).then(project::Answers::new),
     });
-    if matches!(access.checks, Checks::Project(_)) {
+    if permissions.project.is_some() {
         project::install(lua, &turn, &permissions)?;
     }
     if let Some(model) = model

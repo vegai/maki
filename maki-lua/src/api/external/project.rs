@@ -10,10 +10,10 @@ use maki_agent::tools::{
 };
 use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender};
 use maki_config::Permission;
-use maki_storage::id::MakiId;
 use mlua::{Error, Lua, Result, Table, Value};
 use serde_json::Value as JsonValue;
-use tokio::sync::{Mutex, mpsc::unbounded_channel};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout;
 
 use super::{
@@ -38,6 +38,21 @@ const BUILD_TOOLS: &[&str] = &[
 ];
 const RUN_ID: u64 = 0;
 const STOP_GRACE: Duration = Duration::from_secs(2);
+
+pub(super) struct Answers {
+    respond: UnboundedSender<String>,
+    pub(super) pending: Arc<Mutex<UnboundedReceiver<String>>>,
+}
+
+impl Answers {
+    pub(super) fn new() -> Self {
+        let (respond, answers) = unbounded_channel();
+        Self {
+            respond,
+            pending: Arc::new(Mutex::new(answers)),
+        }
+    }
+}
 
 impl Access {
     fn project_access(&self, lua: &Lua) -> Result<()> {
@@ -128,7 +143,9 @@ impl TurnPermissions {
         input: JsonValue,
     ) -> Pair<String> {
         let access = &self.access;
-        let (Some(parent), Checks::Project(files)) = (&access.parent, &access.checks) else {
+        let (Some(parent), Checks::Project(files), Some(prompts)) =
+            (&access.parent, &access.checks, &self.project)
+        else {
             return err_pair(UNAVAILABLE);
         };
         if self.cancelled()
@@ -136,12 +153,13 @@ impl TurnPermissions {
             || (name == CODE_EXECUTION_TOOL_NAME && !access.code_execution(lua))
             || !access.builtin(&name)
             || access.project_access(lua).is_err()
-            || !self.claim(&id)
         {
             return err_pair(UNAVAILABLE);
         }
+        let Some(key) = self.claim(&id) else {
+            return err_pair(UNAVAILABLE);
+        };
         let (events, mut rx) = unbounded_channel();
-        let (respond, answers) = unbounded_channel();
         let (stop, cancel) = CancelToken::new();
         let mut ctx = execution_ctx(
             &AgentMode::Build,
@@ -149,10 +167,13 @@ impl TurnPermissions {
             cancel,
             Arc::clone(&access.permissions),
             Arc::clone(files),
-            Some(Arc::new(Mutex::new(answers))),
+            Some(Arc::clone(&prompts.pending)),
             Arc::clone(&access.registry),
         );
+        let key = key.to_string();
         ctx.session_id = Some(parent.session.into());
+        ctx.tool_use_id = Some(key.clone());
+        ctx.tool_output_lines = parent.tool_output_lines;
         ctx.tool_filter = Arc::new(access.project_filter(&name));
         ctx.output_mode = ToolOutputMode::Compact;
         if let Some(config) = lua.app_data_ref::<LaunchRestrictions>() {
@@ -162,24 +183,19 @@ impl TurnPermissions {
             ctx.config.max_output_bytes =
                 config.max_output_bytes.resolve(ctx.config.max_output_bytes);
         }
-        let call = tool_dispatch::run(
-            MakiId::generate().to_string(),
-            &name,
-            &input,
-            &ctx,
-            CallOrigin::Model,
-        );
+        let call = tool_dispatch::run(key.clone(), &name, &input, &ctx, CallOrigin::Model);
         tokio::pin!(call);
         let revoked = access.revoked(lua);
         tokio::pin!(revoked);
         let forward = async {
-            while let Some(event) = rx.recv().await {
+            while let Some(envelope) = rx.recv().await {
+                let event = envelope.event;
                 if let AgentEvent::PermissionRequest {
                     id,
                     tool,
                     scopes,
                     reason,
-                } = event.event
+                } = event
                 {
                     let (reply, mut answers) = unbounded_channel();
                     if self
@@ -199,25 +215,53 @@ impl TurnPermissions {
                     let Some(answer) = answers.recv().await else {
                         return;
                     };
-                    if access.project_access(lua).is_err() || respond.send(answer).is_err() {
+                    if access.project_access(lua).is_err() || prompts.respond.send(answer).is_err()
+                    {
                         return;
                     }
+                    continue;
+                }
+                if event.tool_row_id() != Some(&key) {
+                    continue;
+                }
+                let terminal = matches!(event, AgentEvent::ToolDone(_));
+                if self
+                    .events
+                    .send(Event::ProjectTool(Box::new(event)))
+                    .await
+                    .is_err()
+                    || terminal
+                {
+                    return;
                 }
             }
         };
-        tokio::select! {
-            biased;
-            _ = self.expired.cancelled() => (),
-            _ = self.cancel.cancelled() => (),
-            _ = &mut revoked => (),
-            _ = forward => (),
-            done = &mut call => {
-                let output = done.output.as_text();
-                return if done.is_error { err_pair(output) } else { (Some(output), None) };
+        tokio::pin!(forward);
+        let mut result = None;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.expired.cancelled() => break,
+                _ = self.cancel.cancelled() => break,
+                _ = &mut revoked => break,
+                _ = &mut forward => {
+                    if let Some(output) = result {
+                        return output;
+                    }
+                    break;
+                }
+                done = &mut call, if result.is_none() => {
+                    let output = done.output.as_text();
+                    result = Some(if done.is_error { err_pair(output) } else { (Some(output), None) });
+                    // A fast tool can finish with its start and render events still queued.
+                    ctx.event_tx.try_send(AgentEvent::ToolDone(Box::new(done)));
+                }
             }
         }
-        stop.cancel();
-        let _ = timeout(STOP_GRACE, call).await;
+        if result.is_none() {
+            stop.cancel();
+            let _ = timeout(STOP_GRACE, call).await;
+        }
         err_pair(UNAVAILABLE)
     }
 }

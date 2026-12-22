@@ -10245,6 +10245,7 @@ fn policy_request(host: &PluginHost, cwd: &Path, fault: &str, resume: bool) -> E
     ExternalOpen {
         stop: CancelToken::none(),
         interactive: true,
+        tool_output_lines: ToolOutputLines::default(),
         resume_id: resume.then(|| "original".into()),
         agent: runtime()
             .block_on(host.event_handle().external_agents())
@@ -10625,6 +10626,7 @@ maki.agent.register({
         let request = ExternalOpen {
             stop: CancelToken::none(),
             interactive,
+            tool_output_lines: ToolOutputLines::default(),
             resume_id: None,
             agent: handle.external_agents().await.unwrap().pop().unwrap(),
             cwd: permissions.cwd().as_ref().clone(),
@@ -10689,6 +10691,7 @@ fn external_turn_revalidates_access(text: &str, expected: Option<&str>, yolo: bo
         let request = ExternalOpen {
             stop: CancelToken::none(),
             interactive: true,
+            tool_output_lines: ToolOutputLines::default(),
             resume_id: None,
             agent: handle.external_agents().await.unwrap().pop().unwrap(),
             cwd: permissions.cwd().as_ref().clone(),
@@ -10809,6 +10812,7 @@ fn external_session_is_owned_by_its_plugin_generation(cancel: bool) {
         let request = || ExternalOpen {
             stop: CancelToken::none(),
             interactive: true,
+            tool_output_lines: ToolOutputLines::default(),
             resume_id: None,
             agent: agent.clone(),
             cwd: dir.path().canonicalize().unwrap(),

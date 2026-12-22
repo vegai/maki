@@ -24,7 +24,7 @@ use maki_agent::external::{
     CODE, Choices, Descriptor, Event, Open, Operation, Outcome, Progress, READ, RESEARCH, Session,
     SessionError, SessionInfo, Status, Turn, Usage,
 };
-use maki_agent::{CancelToken, McpConfigErrors, McpSnapshotReader, ModelSlot, UiWaker};
+use maki_agent::{CancelToken, Envelope, McpConfigErrors, McpSnapshotReader, ModelSlot, UiWaker};
 use maki_config::{InstructionsConfig, ModelPolicy, ToolKey, UiConfig};
 use maki_lua::session_snapshot::STATUS_IDLE;
 use maki_lua::{InputMode, PackPlan, PluginHost, PluginReach, SessionEndReason, UiAction, UiReply};
@@ -45,7 +45,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::oneshot;
 use tracing::warn;
 
@@ -472,6 +472,7 @@ impl Project<'_> {
                 .open_external(Open {
                     stop,
                     interactive,
+                    tool_output_lines: self.services.ui_config.tool_output_lines,
                     resume_id,
                     agent: agent.clone(),
                     session: local.session.id,
@@ -923,23 +924,34 @@ pub(crate) struct PreparedModel {
     pub reply: Option<oneshot::Sender<UiReply>>,
 }
 
+pub(crate) struct ExternalRuntime {
+    pub(crate) app: App,
+    pub(crate) restores: UnboundedReceiver<Envelope>,
+}
+
 pub(crate) enum Runtime {
     Native(Box<SessionRuntime>),
-    External(Box<App>),
+    External(Box<ExternalRuntime>),
 }
 
 impl Runtime {
+    fn external(mut app: App) -> Self {
+        let (tx, restores) = unbounded_channel();
+        app.connect_tool_restores(tx);
+        Self::External(Box::new(ExternalRuntime { app, restores }))
+    }
+
     pub(crate) fn app(&self) -> &App {
         match self {
             Self::Native(rt) => &rt.app,
-            Self::External(app) => app,
+            Self::External(rt) => &rt.app,
         }
     }
 
     pub(crate) fn app_mut(&mut self) -> &mut App {
         match self {
             Self::Native(rt) => &mut rt.app,
-            Self::External(app) => app,
+            Self::External(rt) => &mut rt.app,
         }
     }
 
@@ -949,14 +961,14 @@ impl Runtime {
 
     fn as_external(&self) -> Option<&App> {
         match self {
-            Self::External(tab) => Some(tab),
+            Self::External(rt) => Some(&rt.app),
             Self::Native(_) => None,
         }
     }
 
     fn as_external_mut(&mut self) -> Option<&mut App> {
         match self {
-            Self::External(tab) => Some(tab),
+            Self::External(rt) => Some(&mut rt.app),
             Self::Native(_) => None,
         }
     }
@@ -964,7 +976,7 @@ impl Runtime {
 
 impl Tabs {
     fn push_external(&mut self, tab: App) {
-        self.entries.push(Runtime::External(Box::new(tab)));
+        self.entries.push(Runtime::external(tab));
         self.focus_tab(self.entries.len() - 1);
     }
 
@@ -1622,6 +1634,7 @@ impl Tabs {
         let Runtime::External(closing) = self.remove_tab(index) else {
             unreachable!("closing an external tab")
         };
+        let closing = closing.app;
         if let Some(partner) = closing.state.cli().partner()
             && let Some(other) = self.position(partner)
             && let Some(mode) = &mut self.entries[other].app_mut().state.cli_mut().alternate
@@ -1693,7 +1706,7 @@ impl Tabs {
             .extract_if(.., |rt| matches!(rt, Runtime::External(_)))
         {
             if let Runtime::External(tab) = rt {
-                result = result.and(tab.close().await);
+                result = result.and(tab.app.close().await);
             }
         }
         result
@@ -2227,6 +2240,7 @@ impl App {
 
     fn progress(&mut self, event: Event) {
         match event {
+            Event::ProjectTool(event) => self.project_tool(*event),
             Event::ToolPermission {
                 id,
                 tool,
@@ -2264,6 +2278,7 @@ impl App {
             }
             Event::Progress(Progress::Tool {
                 id,
+                key,
                 title,
                 state,
                 locations,
@@ -2273,7 +2288,7 @@ impl App {
                 {
                     self.permission_prompt.close();
                 }
-                self.report_tool(id, &title, &state, locations);
+                self.report_tool(id, key, &title, &state, locations);
             }
             Event::Progress(Progress::Usage { usage }) => {
                 if let Some(meta) = &mut self.state.session_mut().meta.external {
@@ -2658,7 +2673,7 @@ mod tests {
     use maki_agent::permissions::PermissionManager;
     use maki_agent::tools::ToolRegistry;
     use maki_config::project::{self, TrustMode};
-    use maki_config::{Effect, ModelPolicy, PermissionRule, ToolKey, UiConfig};
+    use maki_config::{Effect, ModelPolicy, PermissionRule, PluginsConfig, ToolKey, UiConfig};
     use maki_lua::{ModelRequest, PluginHost, UiAction};
     use maki_providers::test_support::isolated_home;
     use maki_storage::id::MakiId;
@@ -2669,9 +2684,11 @@ mod tests {
     use std::fs;
     use std::mem;
     use std::sync::Arc;
+    use std::time::Duration;
     use tempfile::TempDir;
     use test_case::test_case;
     use tokio::sync::oneshot;
+    use tokio::time::timeout;
 
     const ECHO: &str = r#"
 maki.agent.register({
@@ -2722,6 +2739,15 @@ maki.agent.register({
 
     async fn fixture_tabs(source: &str, modes: &[&str]) -> (PluginHost, TempDir, Tabs) {
         let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        fixture_tabs_with(host, source, modes, &UiConfig::default()).await
+    }
+
+    async fn fixture_tabs_with(
+        host: PluginHost,
+        source: &str,
+        modes: &[&str],
+        ui: &UiConfig,
+    ) -> (PluginHost, TempDir, Tabs) {
         let dir = TempDir::new().unwrap();
         let cwd = dir.path();
         let storage = StateDir::from_path(cwd.to_owned());
@@ -2731,7 +2757,7 @@ maki.agent.register({
             services: &AppServices::from_host(
                 &host,
                 &storage,
-                &UiConfig::default(),
+                ui,
                 100,
                 vec![CustomCommand {
                     name: "expand".into(),
@@ -3703,7 +3729,13 @@ maki.agent.register({
         let tab = tabs.focused_app();
         if !first {
             tab.send("first".into()).unwrap();
-            tab.report_tool("read".into(), "Read file", "completed", None);
+            tab.report_tool(
+                "read".into(),
+                MakiId::generate(),
+                "Read file",
+                "completed",
+                None,
+            );
             tab.progress(AgentEvent::Progress(Progress::Usage {
                 usage: Usage {
                     total_tokens: Some(42),
@@ -3738,11 +3770,13 @@ maki.agent.register({
     #[tokio::test]
     async fn failed_settlement_restores_queued_input_before_draft(first: &str, messages: usize) {
         let (_host, _dir, mut tabs) = echo_tabs().await;
-        for text in [first, "second", "third"] {
-            paste_and_enter(&mut tabs, text);
-        }
-        tabs.input(Event::Paste("draft".into()));
+        paste_and_enter(&mut tabs, first);
         let tab = tabs.entries[0].app_mut();
+        // A lost reply can close the session before a second Enter reaches it.
+        for text in ["second", "third"] {
+            tab.queue.push(text.into(), Default::default());
+        }
+        tab.input_box.handle_paste("draft");
         if first != "disconnect" {
             tab.test_meta().project.clear();
         }
@@ -3779,10 +3813,16 @@ maki.agent.register({
         tab.progress(AgentEvent::Progress(Progress::Text {
             delta: preview.into(),
         }));
-        tab.report_tool("z".into(), "opening", "pending", None);
-        tab.report_tool("a".into(), "second", "in_progress", None);
-        tab.report_tool("z".into(), "first", "completed", None);
-        tab.report_tool("z".into(), "late", "pending", None);
+        tab.report_tool("z".into(), MakiId::generate(), "opening", "pending", None);
+        tab.report_tool(
+            "a".into(),
+            MakiId::generate(),
+            "second",
+            "in_progress",
+            None,
+        );
+        tab.report_tool("z".into(), MakiId::generate(), "first", "completed", None);
+        tab.report_tool("z".into(), MakiId::generate(), "late", "pending", None);
         tab.progress(AgentEvent::Progress(Progress::Text {
             delta: "ignored".into(),
         }));
@@ -3811,7 +3851,7 @@ maki.agent.register({
             assert_eq!(messages.last_message_text(), tail);
             assert_eq!(tab.state.session.messages().len(), 2);
             tab.send("next".into()).unwrap();
-            tab.report_tool("z".into(), "next", "failed", None);
+            tab.report_tool("z".into(), MakiId::generate(), "next", "failed", None);
             assert_eq!(
                 tab.chats[0].messages_panel.message_at(first).unwrap().text,
                 "first  completed"
@@ -3822,6 +3862,122 @@ maki.agent.register({
             );
             tab.next().await.unwrap();
         }
+        tabs.shutdown().await.unwrap();
+    }
+
+    async fn project_tabs() -> (PluginHost, TempDir, Tabs) {
+        const PLUGIN: &str = r#"
+maki.agent.register({
+  name = "echo", display_name = "Echo", profiles = {"code"},
+  project_tools = true, review = function() end,
+  open = function(ctx)
+    return {
+      prompt = function(_, turn, path)
+        local function run(id, name, args)
+          local call = {kind="tool", id=id, title="remote", state="in_progress"}
+          assert(turn:emit(call))
+          local result, err = turn:project_tool(id, name, args)
+          call.state = "completed"
+          assert(turn:emit(call))
+          return result, err
+        end
+        if path == "parallel" then
+          local function bash(id)
+            return function()
+              return assert(run(id, "bash", {command="printf " .. id}))
+            end
+          end
+          local replies = maki.async.gather({bash("first"), bash("second")})
+          for _, reply in replies do assert(reply.ok, reply.err) end
+        else
+          run("same", "read", {path=ctx.cwd .. "/" .. path, limit=1})
+        end
+        return { status = "completed", text = "done" }
+      end,
+      close = function() return true end,
+      cancel = function() return true end,
+    }
+  end,
+})
+"#;
+        let mut host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+        host.load_builtins(&PluginsConfig::from_plugins(Default::default()))
+            .unwrap();
+        let mut ui = UiConfig::default();
+        ui.tool_output_lines.read = 1;
+        fixture_tabs_with(host, PLUGIN, &["code"], &ui).await
+    }
+
+    #[test_case(true, ToolStatus::Success, "read  completed"; "rendered")]
+    #[test_case(false, ToolStatus::Error, "read  failed"; "missing_file")]
+    #[tokio::test]
+    async fn project_tool_owns_its_row_but_only_saves_a_label(
+        exists: bool,
+        status: ToolStatus,
+        label: &str,
+    ) {
+        const FILE: &str = "visible.txt";
+        const CONTENT: &str = "only in the live result";
+        let (_host, dir, mut tabs) = project_tabs().await;
+        if exists {
+            fs::write(dir.path().join(FILE), CONTENT).unwrap();
+        }
+        let tab = tabs.focused_app();
+        for index in [1, 4] {
+            tab.send(FILE.into()).unwrap();
+            while tab.next().await.unwrap().is_none() {}
+            let chat = &tab.chats[0];
+            assert_eq!(chat.message_count(), index + 2);
+            let row = chat.message_at(index).unwrap();
+            assert!(
+                matches!(&row.role, DisplayRole::Tool(tool) if tool.status == status && tool.name.as_ref() == "read"),
+                "{row:?}"
+            );
+            assert!(row.tool_raw_input.is_some() && row.tool_output.is_some());
+            if exists {
+                assert!(
+                    row.render_snapshot
+                        .as_ref()
+                        .unwrap()
+                        .text()
+                        .contains(CONTENT)
+                );
+            }
+            assert_eq!(tab.test_meta().last_tools, [label]);
+        }
+        assert_eq!(tab.state.session.messages().len(), 4);
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test_case('s', 1; "session_rule_covers_waiting_call")]
+    #[test_case('y', 2; "once_needs_two_answers")]
+    #[tokio::test]
+    async fn parallel_project_tools_share_permission_prompts(answer: char, expected: usize) {
+        const LIMIT: Duration = Duration::from_secs(10);
+        let (_host, _dir, mut tabs) = project_tabs().await;
+        tabs.focused_app().send("parallel".into()).unwrap();
+        let mut prompts = 0;
+        timeout(LIMIT, async {
+            while tabs.focused_app().next().await.unwrap().is_none() {
+                let tab = tabs.focused_app();
+                if tab.permission_prompt.tool().is_none()
+                    || (prompts == 0 && tab.chats[0].running_calls().len() < 2)
+                {
+                    continue;
+                }
+                prompts += 1;
+                tabs.input(Event::Key(KeyCode::Char(answer).into()));
+                if answer == 's' {
+                    tabs.input(Event::Key(KeyCode::Enter.into()));
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(prompts, expected);
+        let tab = tabs.focused_app();
+        assert_eq!(tab.test_meta().last_tools, ["bash  completed"; 2]);
         tabs.shutdown().await.unwrap();
     }
 
@@ -3838,11 +3994,12 @@ maki.agent.register({
         ];
         tab.report_tool(
             "z".into(),
+            MakiId::generate(),
             "opening",
             "pending",
             Some(locations.map(String::from).to_vec()),
         );
-        tab.report_tool("z".into(), "read", "completed", None);
+        tab.report_tool("z".into(), MakiId::generate(), "read", "completed", None);
         assert_eq!(
             tab.chats[0].messages_panel.last_message_text(),
             "read  completed\nsrc/lib.rs:7\nsrc/main.rs:4"
@@ -3887,7 +4044,7 @@ maki.agent.register({
         tabs.focus_native();
         let tab = tabs.entries[0].app_mut();
         for id in 0..count {
-            tab.report_tool(id.to_string(), TOOL, "completed", None);
+            tab.report_tool(id.to_string(), MakiId::generate(), TOOL, "completed", None);
         }
         let (reply, mut decision) = oneshot::channel();
         tab.progress(AgentEvent::Permission {
@@ -3903,6 +4060,7 @@ maki.agent.register({
         );
         tab.progress(AgentEvent::Progress(Progress::Tool {
             id: TOOL.into(),
+            key: MakiId::generate(),
             title: TOOL.into(),
             locations: None,
             state: "completed".into(),

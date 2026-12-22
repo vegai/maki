@@ -134,10 +134,8 @@ impl Reopen {
             if let Some((partner, seen)) = partner {
                 pairs.push((app.state.session.id, partner, seen));
             }
-            tabs.entries.insert(
-                index.min(tabs.entries.len()),
-                Runtime::External(Box::new(app)),
-            );
+            tabs.entries
+                .insert(index.min(tabs.entries.len()), Runtime::external(app));
         }
         tabs.last_native = last_native
             .and_then(|id| tabs.live_position(id))

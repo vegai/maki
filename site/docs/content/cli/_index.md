@@ -442,12 +442,13 @@ If the project loses its recorded trust, Maki stops the active turn
 when it detects the change and blocks the next prompt.
 Review the folder and restart Maki to continue.
 
-The CLI keeps its own file tools. Maki blocks direct launches and further
-prompts if a deny rule covers `read`, `grep`, `glob`, `index` or all tools,
+Maki blocks direct launches and further prompts if a deny rule covers
+`read`, `grep`, `glob`, `index` or all tools,
 even for a single path. A deny default for these tools also blocks access.
 With the matching ACP plugin, Maki checks the profile scope (for example
 `acp:vibe:read`) and blocks delegated workers under the same read restrictions.
-These checks cannot stop a file read in a running CLI.
+Plan and private Build sessions use the CLI's own file tools. These
+checks cannot stop a file read in a running CLI.
 
 ### Session controls
 
@@ -539,10 +540,11 @@ Tool calls appear inline in the order the agent reports them. Each row
 updates in place. If a turn ends without a final status for a call, the
 row shows `unconfirmed`. Use `/tools` to jump to the first call in the
 latest turn. When the CLI reports several project files, additional
-locations appear below the tool. Click a truncated row to expand it.
-Maki keeps up to 64 tool summaries for that turn. When you reopen the
-conversation, these appear together before the reply. Additional
-locations only appear during the live session.
+locations appear below the tool. [Maki project tools](#maki-project-tools)
+show commands, results and edit diffs in the chat. Click a truncated
+result to expand it. When you reopen the conversation, Maki shows up to
+64 tool summaries from the last turn. The expanded results and file
+locations are only available in the live tab.
 
 All tabs share one list in opening order. Shift+Tab moves to the previous
 tab from a CLI model. Closing a saved conversation returns to the previous
@@ -569,7 +571,9 @@ prompt. Try this in a trusted directory, with or without Git.
 Maki lists, reads and edits the actual files, including untracked files.
 **Edits take effect immediately.** There is no import step. Bash runs on
 the host with your environment and [normal permissions](/docs/permissions/).
-Review commands in the usual prompt. With YOLO on, commands can run
+Review commands in the usual prompt. If several commands need approval,
+Maki asks one at a time. A session rule also covers matching commands
+still waiting for approval. With YOLO on, commands can run
 without prompting. The offline command limits do not apply.
 
 Keep `compact_tools` enabled. Leave `prepare`, `dependencies` and
@@ -603,7 +607,7 @@ Try a large source file in a trusted project.
 
 The outline lists signatures and line numbers. The reader takes a
 project-relative path, a starting line and a limit of 1 to 120 lines.
-In Plan the tools read the project. In Build they see the private copy,
+In Plan the tools read the project. In private Build they see the copy,
 including edits made during the turn. Each reply fits in 8 KiB.
 
 To compare several files, ask the CLI to compute the answer in Maki.
@@ -710,8 +714,8 @@ Even with `vibe/*`, add pinned models to `code_models` by name to allow
 edits. Keep `allow_shell` off and `prepare` empty. The default
 `vibe/current` entry uses the configured files for Plan and Build.
 
-Vibe runs on the host. Its file tools run in Bubblewrap without network
-access. Approving a Vibe edit lets it change the private copy.
+Vibe runs on the host. In private Build, its file tools run in
+Bubblewrap without network access. Approving an edit changes the copy.
 
 With this configuration, a native parent can also assign Vibe a `general`
 task. The `acp:vibe:code` permission covers edits in a private copy for that
@@ -727,7 +731,7 @@ In the local Claude edition, set `claude_code_tab = true` to enable
 Build and Plan for Haiku. Use `claude_read_tab = true` alone for Plan.
 For additional models, use `claude-code/sonnet` or `claude-code/opus` in
 `read_models` and include the ones you want to edit with in `code_models`.
-Claude uses file tools in the private copy. Maki shows their verified
+In private Build, Claude edits the copy. Maki shows the tools' verified
 names and status and hides raw file arguments and output.
 
 Claude tabs start at low effort. Use `/thinking` to see the levels the
@@ -743,7 +747,7 @@ file review on all three models and a delegated edit on Haiku. Only the
 parent session that requested the edit could preview the proposed import.
 
 On [supported Linux systems](/docs/permissions/#offline-commands), both
-CLIs can request offline commands by default. Keep `allow_shell = false`
+CLIs can request offline commands in private Build. Keep `allow_shell = false`
 and `prepare` empty. Look for **Offline commands** in a new
 Build tab. Interactive `general` tasks can request the same tool.
 To disable it, set `sandbox_commands = false` in the global `plugins.acp`

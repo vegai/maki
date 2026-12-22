@@ -9,7 +9,7 @@ use maki_agent::tools::{
     CallOrigin, Deadline, FileAccess, TASK_TOOL_NAME, ToolFilter, execution_ctx,
 };
 use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender};
-use maki_config::ToolKey;
+use maki_config::{ToolKey, ToolOutputLines};
 use maki_storage::id::MakiId;
 use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Table};
 use serde::Serialize;
@@ -31,6 +31,7 @@ const FAILED: &str = "Research did not finish. Do not retry.";
 
 pub(super) struct Parent {
     pub(super) session: MakiId,
+    pub(super) tool_output_lines: ToolOutputLines,
     instructions: Arc<str>,
 }
 
@@ -38,6 +39,7 @@ impl Parent {
     pub(super) fn new(request: &Open) -> Self {
         Self {
             session: request.session,
+            tool_output_lines: request.tool_output_lines,
             instructions: request.instructions.as_str().into(),
         }
     }
@@ -122,7 +124,7 @@ impl TurnPermissions {
         model: String,
         prompt: String,
     ) -> Result<Answer, &'static str> {
-        if !self.claim(&id)
+        if self.claim(&id).is_none()
             || prompt.trim().is_empty()
             || prompt.len() > MAX_PROMPT
             || prompt.contains(char::is_control)

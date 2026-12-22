@@ -942,6 +942,20 @@ pub enum AgentEvent {
 }
 
 impl AgentEvent {
+    /// Events that update a single tool row without advancing an inference run.
+    pub fn tool_row_id(&self) -> Option<&str> {
+        match self {
+            Self::ToolStart(start) => Some(&start.id),
+            Self::ToolDone(done) => Some(&done.id),
+            Self::ToolOutput { id, .. }
+            | Self::ToolSnapshot { id, .. }
+            | Self::ToolHeaderSnapshot { id, .. }
+            | Self::LiveToolBuf { id, .. }
+            | Self::AllowedByPlugin { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
     pub fn error(error: &AgentError, totals: RunTotals) -> Self {
         Self::Error {
             message: error.user_message(),

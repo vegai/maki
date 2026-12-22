@@ -1600,8 +1600,14 @@ async fn session_wake(sessions: &mut [Runtime]) -> Wake {
     let mut waits: Vec<LocalBoxFuture<'_, Wake>> = Vec::with_capacity(sessions.len() * 2);
     for (i, rt) in sessions.iter_mut().enumerate() {
         match rt {
-            Runtime::External(tab) => waits.push(Box::pin(async move {
-                Wake::Progress(tab.next_progress().await)
+            Runtime::External(rt) => waits.push(Box::pin(async move {
+                tokio::select! {
+                    result = rt.app.next_progress() => Wake::Progress(result),
+                    envelope = next_or_pending(&mut rt.restores) => {
+                        rt.app.update(Msg::Agent(Box::new(envelope)));
+                        Wake::Repaint
+                    }
+                }
             })),
             Runtime::Native(rt) => {
                 let (agent_rx, shell_rx) = (&mut rt.handles.agent_rx, &mut rt.shell_rx);

@@ -149,12 +149,7 @@ impl AgentHandles {
             app.usage_cwd = Some(Arc::clone(&site.cwd));
         }
         app.queue.set_shared(self.queue.clone());
-        let restore_tx =
-            maki_agent::EventSender::new(self.agent_tx.clone(), crate::app::RESTORE_RUN_ID);
-        app.restore_event_tx = Some(restore_tx.clone());
-        for chat in &mut app.chats {
-            chat.set_restore_channel(Some(restore_tx.clone()));
-        }
+        app.connect_tool_restores(self.agent_tx.clone());
         self.publish_chat_settings(app);
     }
 

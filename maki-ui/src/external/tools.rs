@@ -1,3 +1,6 @@
+use maki_agent::AgentEvent;
+use maki_storage::id::MakiId;
+
 use super::{App, TOOL_LABEL_LIMIT, TOOL_LIMIT};
 use crate::components::ToolStatus;
 use crate::components::messages::MessagesPanel;
@@ -12,6 +15,7 @@ pub(super) struct ToolRow {
     key: String,
     pub label: String,
     status: ToolStatus,
+    project: bool,
 }
 
 fn label(text: &str) -> String {
@@ -59,6 +63,7 @@ impl ToolRow {
                     key,
                     label,
                     status,
+                    project: false,
                 }
             })
             .collect()
@@ -72,15 +77,48 @@ impl ToolRow {
             self.label.push_str(SEPARATOR);
             self.label.push_str(UNCONFIRMED);
             self.status = ToolStatus::Unconfirmed;
-            messages.report_tool(&self.key, &self.label, self.status, None);
+            if self.project {
+                messages.settle_tool(&self.key, self.status);
+            } else {
+                messages.report_tool(&self.key, &self.label, self.status, None);
+            }
         }
     }
 }
 
 impl App {
+    pub(super) fn project_tool(&mut self, event: AgentEvent) {
+        let Some(key) = event.tool_row_id() else {
+            return;
+        };
+        let Some(row) = self
+            .state
+            .cli_mut()
+            .tools
+            .iter_mut()
+            .find(|row| row.key == key)
+        else {
+            return;
+        };
+        if let AgentEvent::ToolDone(done) = &event {
+            let state = if done.is_error { "failed" } else { "completed" };
+            row.status = status(state);
+            row.label = format!("{}{SEPARATOR}{state}", done.tool);
+            // Invalid arguments and denied input hooks finish before ToolStart.
+            if !row.project {
+                self.chats[0]
+                    .messages_panel
+                    .report_tool(key, &row.label, row.status, None);
+            }
+        }
+        row.project = true;
+        self.chats[0].handle_event(event);
+    }
+
     pub(super) fn report_tool(
         &mut self,
         id: String,
+        key: MakiId,
         title: &str,
         state: &str,
         locations: Option<Vec<String>>,
@@ -97,18 +135,19 @@ impl App {
             if index >= TOOL_LIMIT {
                 return;
             }
-            let key = format!("tool-{}-{index}", self.state.session.messages().len());
+            let key = key.to_string();
             messages.tool_pending(key.clone(), cli.tool_source());
             self.state.cli_mut().tools.push(ToolRow {
                 remote: id,
                 key,
                 label: String::new(),
                 status: ToolStatus::InProgress,
+                project: false,
             });
             index
         };
         let row = &mut self.state.cli_mut().tools[index];
-        if matches!(row.status, ToolStatus::Success | ToolStatus::Error) {
+        if row.project || matches!(row.status, ToolStatus::Success | ToolStatus::Error) {
             return;
         }
         row.status = status(state);

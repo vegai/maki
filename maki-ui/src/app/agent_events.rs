@@ -1,10 +1,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolDoneEvent};
+use maki_agent::{AgentEvent, Envelope, EventSender, SubagentInfo, ToolDoneEvent};
 use maki_config::ToolKey;
 use maki_providers::{TokenUsage, add_cost};
 use maki_storage::sessions::StoredTokenUsage;
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
     AUTH_EXPIRED_MSG, App, ERROR_BUBBLE_MAX_CHARS, ExitOnDone, MAIN_CHAT, MISSING_TOOL_COMPLETION,
@@ -75,6 +76,14 @@ fn fill_missing_subagent_info(chat: &mut Chat, info: &SubagentInfo) {
 }
 
 impl App {
+    pub(crate) fn connect_tool_restores(&mut self, tx: UnboundedSender<Envelope>) {
+        let sender = EventSender::new(tx, RESTORE_RUN_ID);
+        for chat in &mut self.chats {
+            chat.set_restore_channel(Some(sender.clone()));
+        }
+        self.restore_event_tx = Some(sender);
+    }
+
     fn bill(&mut self, chat_idx: usize, model: &str, provider: &str, usage: StoredTokenUsage) {
         self.state.token_usage += TokenUsage::from(usage);
         add_cost(&mut self.state.cost, usage.cost);
