@@ -631,6 +631,15 @@ Git, a direct editing tab starts empty. It can create new files after
 review and cannot replace existing files. Maki leaves the directory
 outside Git. To edit an existing file, open a project that tracks it.
 
+For cleanup outside Git, set `inventory_dirs` in the global `plugins.acp`
+options to an exact absolute folder path and start a fresh Build tab.
+With compact tools enabled, the model can list regular files directly
+in that folder by name, size and modification time. The private copy
+contains only metadata. Hidden files, links and excluded paths stay out.
+Press Enter to review proposed deletions and Ctrl+Y to confirm each
+group. Use `/review` to return to the proposal. Backups occupy disk space
+until the plugin sweeps expired artifacts.
+
 If opening a plain directory fails with `fatal: not a git repository`,
 check the ACP plugin version. Upgrading Maki leaves the plugin pinned.
 Run `/packupdate acp` in a native tab, review the update and restart Maki.
