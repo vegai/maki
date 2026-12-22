@@ -28,6 +28,17 @@ use maki_config::{PermissionRule, PermissionTarget, RuleOrigin};
 const PERMISSION_RULE_GONE_MSG: &str = "Permission rule not found";
 
 impl App {
+    pub(crate) fn flash_fast(&mut self) {
+        let message = if self.state.pending_fast {
+            FAST_PENDING_MSG
+        } else if self.state.fast {
+            FAST_ON_MSG
+        } else {
+            FAST_OFF_MSG
+        };
+        self.flash(message.into());
+    }
+
     pub(super) fn resolve_command(
         &self,
         name: &str,
@@ -46,6 +57,9 @@ impl App {
                 | MODEL_COMMAND
                 | "/fork"
                 | "/btw"
+                | "/mcp"
+                | "/workflow"
+                | "/fast"
         ) {
             return Err(format!("{resolved}{USER_ONLY_SUFFIX}"));
         }
@@ -198,16 +212,7 @@ impl App {
             "/permissions" => self.open_permissions(),
             "/fast" => {
                 match self.set_fast(!self.state.fast_intent()) {
-                    Ok(()) => self.flash(
-                        if self.state.pending_fast {
-                            FAST_PENDING_MSG
-                        } else if self.state.fast {
-                            FAST_ON_MSG
-                        } else {
-                            FAST_OFF_MSG
-                        }
-                        .into(),
-                    ),
+                    Ok(()) => self.flash_fast(),
                     Err(msg) => self.flash(msg),
                 }
                 vec![]

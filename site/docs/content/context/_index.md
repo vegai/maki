@@ -360,6 +360,12 @@ Code keep a second transcript in its own local store. Turning the option
 off or deleting Maki history leaves that copy in place. Print mode and
 delegated tasks keep Claude persistence off.
 
+After a completed turn, use `/fork` for a separate conversation or
+`/btw QUESTION` for a side question without tools. Both work in Plan
+and in Build with Maki project tools. Claude needs persistence enabled
+for that mode. A fork has its own transcript and reconnects separately.
+Maki saves the workflow setting. Reopen `/mcp` to use MCP tools again.
+
 Use the same project, login and model selector, for example
 `maki -m claude-code/haiku -c`. If the saved conversation or its settings
 no longer match, Maki opens history only. For a read tab saved before

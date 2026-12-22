@@ -46,6 +46,7 @@ use self::config::{
 use self::error::McpError;
 use self::transport::{McpTransport, PromptMessage, PromptRole, ToolReply};
 use crate::McpPromptRef;
+use crate::agent::tool_dispatch::tool_aliases;
 use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
 use crate::types::TextOutput;
@@ -666,6 +667,42 @@ impl McpSession {
             .iter()
             .map(|d| d.wire_name().to_owned())
             .collect()
+    }
+
+    pub(crate) fn append_python_signatures(&self, out: &mut String, limit: usize) {
+        let index = self.handle.index.load();
+        let tools = &index.descriptors;
+        let aliases = tool_aliases(tools.iter().map(ToolDescriptor::wire_name));
+        let identifier = |s: &str| {
+            !s.is_empty()
+                && !s.as_bytes()[0].is_ascii_digit()
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        };
+        for (tool, alias) in tools.iter().zip(aliases) {
+            let name = alias.as_deref().unwrap_or_else(|| tool.wire_name());
+            if !identifier(name) || out.len() + name.len() + 3 > limit {
+                continue;
+            }
+            let start = out.len();
+            out.push('\n');
+            out.push_str(name);
+            out.push('(');
+            if let Some(args) = tool.definition["input_schema"]["properties"].as_object() {
+                for (i, arg) in args.keys().enumerate() {
+                    if !identifier(arg) || out.len() + arg.len() + 3 > limit {
+                        out.truncate(start);
+                        break;
+                    }
+                    if i != 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(arg);
+                }
+            }
+            if out.len() > start {
+                out.push(')');
+            }
+        }
     }
 
     /// A deferred tool the model calls straight from the catalog is loaded

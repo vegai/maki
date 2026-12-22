@@ -21,10 +21,13 @@ use color_eyre::eyre::{bail, eyre};
 use color_eyre::{Report, Result};
 use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use maki_agent::external::{
-    CODE, Choices, Descriptor, Event, Fork, Open, Operation, Outcome, Progress, READ, RESEARCH,
-    Session, SessionError, SessionInfo, Status, Turn, Usage,
+    CODE, Choices, Descriptor, Event, Fork, Open, Operation, Outcome, Progress, ProjectTools, READ,
+    RESEARCH, Session, SessionError, SessionInfo, Status, Turn, Usage,
 };
-use maki_agent::{CancelToken, Envelope, McpConfigErrors, McpSnapshotReader, ModelSlot, UiWaker};
+use maki_agent::{
+    CancelToken, Envelope, McpCommand, McpConfigErrors, McpHandle, McpSession, McpSnapshotReader,
+    ModelSlot, UiWaker, mcp,
+};
 use maki_config::{InstructionsConfig, ModelPolicy, ToolKey, UiConfig};
 use maki_lua::session_snapshot::STATUS_IDLE;
 use maki_lua::{InputMode, PackPlan, PluginHost, PluginReach, SessionEndReason, UiAction, UiReply};
@@ -46,7 +49,7 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use tokio::sync::oneshot;
+use tokio::sync::{OnceCell, oneshot};
 use tracing::warn;
 
 use crate::OpenSession;
@@ -58,6 +61,7 @@ use crate::components::command::{COMPACT_COMMAND, USAGE_COMMAND};
 use crate::components::input::{COMMAND_PREFIX, InputBox, Placeholder, sent_text};
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::mcp_picker::McpPicker;
 use crate::components::status_bar::UsageStats;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Status as UiStatus,
@@ -143,12 +147,12 @@ fn shutdown_unconfirmed(error: &Report) -> bool {
     )
 }
 
-enum Launch<'a> {
+enum Launch {
     Print,
     Interactive,
     Fork {
         request: Fork,
-        original: &'a SessionInfo,
+        original: SessionInfo,
     },
 }
 
@@ -193,7 +197,8 @@ impl Connection {
     }
 
     async fn reconnect(self, meta: &ExternalMeta) -> Result<Option<Self>> {
-        let info = self.session.info();
+        let mut info = self.session.info();
+        info.choices.remove("fast");
         if info.remote_id != meta.remote_id
             || info.choices.get("model").map(|choice| &choice.current)
                 != meta.identity.model.as_ref()
@@ -234,6 +239,7 @@ impl ConnectionState {
 
 pub(crate) struct Cli {
     agent: Option<Descriptor>,
+    mcp: Option<McpSession>,
     review: Review,
     alternate: Option<AlternateMode>,
     discard: Option<Discard>,
@@ -356,7 +362,9 @@ fn same_registration(a: &Descriptor, b: &Descriptor) -> bool {
     a.generation == b.generation && a.plugin == b.plugin && a.name == b.name
 }
 
-fn remember_choices(identity: &mut ExternalIdentity, choices: Choices) {
+fn remember_choices(identity: &mut ExternalIdentity, mut choices: Choices) {
+    // Speed is a live request preference. Never restore premium usage on reopen.
+    choices.remove("fast");
     identity.options = choices.into_iter().map(|(id, c)| (id, c.current)).collect();
     identity.model = identity.options.get("model").cloned();
 }
@@ -465,7 +473,7 @@ impl Project<'_> {
         name: &str,
         profile: &str,
         stop: CancelToken,
-        launch: Launch<'_>,
+        launch: Launch,
     ) -> Result<App> {
         let interactive = !matches!(launch, Launch::Print);
         let (fork, original) = match launch {
@@ -534,8 +542,10 @@ impl Project<'_> {
         let connection = match connect.await {
             Ok(Some(connection)) => match saved {
                 Some(meta) => connection.reconnect(meta).await?,
-                None if let Some(parent) = original => {
-                    let child = connection.session.info();
+                None if let Some(mut parent) = original => {
+                    let mut child = connection.session.info();
+                    parent.choices.remove("fast");
+                    child.choices.remove("fast");
                     if child.remote_id.as_deref().is_none_or(str::is_empty)
                         || child.remote_id == parent.remote_id
                         || child.choices != parent.choices
@@ -644,7 +654,7 @@ impl Project<'_> {
         local: OpenSession,
         name: &str,
         profile: &str,
-        launch: Launch<'_>,
+        launch: Launch,
         ui: &mut Startup<'_>,
     ) -> Result<Option<App>> {
         let Startup {
@@ -850,6 +860,9 @@ impl Project<'_> {
         });
         let sessions: Vec<_> = tabs.entries.iter().map(Runtime::id).collect();
         let closed = tabs.shutdown().await.and(writes);
+        if let Some((Some(handle), _)) = tabs.mcp.take() {
+            handle.shutdown().await;
+        }
         actions.close();
         let reason = if next.is_some() && closed.is_ok() {
             SessionEndReason::Reload
@@ -1083,6 +1096,7 @@ impl Tabs {
 
 #[derive(Default)]
 pub struct Tabs {
+    pub(crate) mcp: OnceCell<(Option<McpHandle>, McpConfigErrors)>,
     pub(crate) driver: Option<Box<UiDriver>>,
     pub(crate) entries: Vec<Runtime>,
     pub(crate) last_native: usize,
@@ -1367,6 +1381,13 @@ impl Tabs {
             | Action::AssignTier(..)
             | Action::UnassignTier(..) => return Some(action),
             _ if !app.is_cli() => return Some(action),
+            Action::ToggleMcp(server, enabled) => {
+                if let Some(handle) = &app.state.cli().mcp
+                    && app.check_trust().is_ok()
+                {
+                    handle.send(McpCommand::Toggle { server, enabled });
+                }
+            }
             Action::Btw(question) => {
                 let source = app.state.session.id;
                 self.request(Command::Fork {
@@ -1601,6 +1622,33 @@ impl Tabs {
     ) -> Result<()> {
         match command {
             Command::New => self.push_external(self.blank(project, cwd)?),
+            Command::Mcp(source) => {
+                let tab = self.idle_tab()?;
+                tab.check_trust()?;
+                if tab.state.session.id != *source
+                    || tab.state.session.cwd != cwd
+                    || !tab.live()?.info().can_mcp
+                {
+                    bail!(MODEL_UNAVAILABLE);
+                }
+                let (handle, errors) = self
+                    .mcp
+                    .get_or_init(|| {
+                        mcp::start(Path::new(cwd), project.permissions.project_config().clone())
+                    })
+                    .await;
+                let picker = McpPicker::new(
+                    handle
+                        .as_ref()
+                        .map_or_else(McpSnapshotReader::empty, McpHandle::reader),
+                    errors.clone(),
+                );
+                let session = handle.clone().map(|h| McpSession::new(h, &[]));
+                let app = self.focused_app();
+                app.state.cli_mut().mcp = session;
+                app.mcp_picker = picker;
+                app.mcp_picker.open();
+            }
             Command::Fork { source, question } => {
                 self.fork_cli(project, cwd, *source, question.as_deref(), ui)
                     .await?;
@@ -1866,6 +1914,7 @@ impl App {
             .map(|meta| visible(&meta.identity.agent))
             .unwrap_or_default();
         let cli = Cli {
+            mcp: None,
             alternate: agent.as_ref().and_then(|agent| {
                 AlternateMode::available(&local, agent, &permissions, &connection)
             }),
@@ -1912,6 +1961,9 @@ impl App {
             }
         }
         app.state.cli_mut().tools = tools;
+        app.state.fast = app.cli_fast().unwrap_or(false);
+        app.state.workflow =
+            app.state.session.meta.workflow && app.live().is_ok_and(|s| s.info().can_workflow);
         app
     }
 
@@ -2082,11 +2134,16 @@ impl App {
         }
         self.check_trust()?;
         session.configure(id, value).await?;
+        self.state.fast = self.cli_fast().unwrap_or(false);
         if id == "model" && self.pending_handoff().is_some() {
             self.clear_handoff();
         }
         self.save()?;
-        self.state.cli_mut().notice = format!("{id}  {value}");
+        if id == "fast" {
+            self.flash_fast();
+        } else {
+            self.state.cli_mut().notice = format!("{id}  {value}");
+        }
         Ok(())
     }
 
@@ -2104,13 +2161,19 @@ impl App {
     }
 
     fn sync_cli_permissions(&mut self) -> bool {
+        let workflow = if self.live().is_ok_and(|session| session.info().can_workflow) {
+            self.state.workflow
+        } else {
+            self.state.session.meta.workflow
+        };
         let yolo = self.permissions.persisted_yolo();
         let rules = rules_to_stored(&self.permissions.session_rules_snapshot());
         let meta = &self.state.session.meta;
-        if meta.yolo == yolo && meta.session_rules == rules {
+        if meta.yolo == yolo && meta.session_rules == rules && meta.workflow == workflow {
             return false;
         }
         let meta = &mut self.state.session_mut().meta;
+        meta.workflow = workflow;
         meta.yolo = yolo;
         meta.session_rules = rules;
         true
@@ -2289,7 +2352,11 @@ impl App {
             Some(context) => format!("{context}\n\nCurrent request\n{text}"),
             None => text,
         };
-        self.state.cli_mut().turn = Some(self.live()?.prompt(prompt)?);
+        let tools = ProjectTools {
+            workflow: self.state.workflow,
+            mcp: self.state.cli().mcp.clone(),
+        };
+        self.state.cli_mut().turn = Some(self.live()?.prompt_with_tools(prompt, tools)?);
         self.notifications.on_queue_item_consumed();
         self.state.cli_mut().allowance = None;
         self.status = UiStatus::Streaming;
@@ -2569,6 +2636,10 @@ impl App {
 }
 
 impl App {
+    fn cli_fast(&self) -> Option<bool> {
+        self.live().ok()?.info().fast()
+    }
+
     fn cli_thinking_levels(&self) -> Vec<String> {
         self.live()
             .ok()
@@ -2602,8 +2673,8 @@ impl App {
             "profile": identity.profile,
             "thinking_options": options,
             "supports_thinking": !options.is_empty(),
-            "supports_fast": false,
-            "fast": false,
+            "supports_fast": self.cli_fast().is_some(),
+            "fast": self.state.fast,
         }))
     }
 

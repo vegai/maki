@@ -4,13 +4,14 @@ mod research;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::result::Result as StdResult;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use maki_agent::agent::tool_dispatch::resolves_to_plugin;
 use maki_agent::external::{
     CODE, Choices, Configure, Decision, Descriptor, Driver, Event, Open, Operation, Outcome,
-    Progress, Prompt, READ, SessionError, SessionInfo, Status,
+    Progress, ProjectTools, Prompt, READ, SessionError, SessionInfo, Status,
 };
 use maki_agent::permissions::{PermissionCheck, PermissionManager};
 use maki_agent::tools::{
@@ -933,6 +934,9 @@ struct TurnPermissions {
     expired: CancellationToken,
     tools: Mutex<HashMap<String, ToolState>>,
     project: Option<project::Answers>,
+    features: ProjectTools,
+    research_model: Option<String>,
+    research_requests: AtomicUsize,
 }
 
 impl TurnPermissions {
@@ -1101,14 +1105,15 @@ fn turn_table(
         expired,
         tools: Mutex::default(),
         project: matches!(access.checks, Checks::Project(_)).then(project::Answers::new),
+        features: prompt.tools.clone(),
+        research_model: model.filter(|_| access.research_target(lua).is_some()),
+        research_requests: AtomicUsize::new(0),
     });
     if permissions.project.is_some() {
         project::install(lua, &turn, &permissions)?;
     }
-    if let Some(model) = model
-        && access.research_target(lua).is_some()
-    {
-        research::install(lua, &turn, &permissions, model)?;
+    if permissions.research_model.is_some() {
+        research::install(lua, &turn, &permissions)?;
     }
     let emitter = Arc::clone(&permissions);
     let interpreter = Arc::clone(&permissions);
@@ -1253,6 +1258,10 @@ impl Connection<'_> {
         }
         Ok(SessionInfo {
             can_fork: self.session.opt_bool("can_fork").unwrap_or(false),
+            can_workflow: matches!(self.access.checks, Checks::Project(_))
+                && self.session.opt_bool("can_workflow").unwrap_or(false),
+            can_mcp: matches!(self.access.checks, Checks::Project(_))
+                && self.session.opt_bool("can_mcp").unwrap_or(false),
             choices,
             remote_id: self.session.opt::<String>("remote_id")?,
         })
@@ -1324,7 +1333,7 @@ impl Connection<'_> {
     }
 
     async fn configure(&self, change: &Configure, before: &SessionInfo) -> Result<Choices> {
-        if !matches!(change.option.as_str(), "model" | "thinking")
+        if !matches!(change.option.as_str(), "model" | "thinking" | "fast")
             || !before
                 .choices
                 .get(&change.option)
@@ -1351,7 +1360,7 @@ impl Connection<'_> {
         {
             return Err(Error::runtime("agent did not confirm the requested value"));
         }
-        if change.option == "thinking" && choices.get("model") != before.choices.get("model") {
+        if change.option != "model" && choices.get("model") != before.choices.get("model") {
             return Err(Error::runtime(SESSION_CHANGED));
         }
         Ok(choices)
@@ -1360,11 +1369,13 @@ impl Connection<'_> {
     async fn prompt_once(&self, prompt: &Prompt, expired: CancellationToken) -> Result<Outcome> {
         let (callback, args) = match &prompt.operation {
             Operation::Prompt => {
-                let model = self
-                    .info()?
-                    .choices
-                    .remove("model")
-                    .map(|choice| choice.current);
+                let mut info = self.info()?;
+                if (prompt.tools.workflow && !info.can_workflow)
+                    || (prompt.tools.mcp.is_some() && !info.can_mcp)
+                {
+                    return Err(Error::runtime(UNAVAILABLE));
+                }
+                let model = info.choices.remove("model").map(|choice| choice.current);
                 let turn = turn_table(self.lua, prompt, &self.access, expired, model)?;
                 (
                     self.session.get::<Function>("prompt")?,

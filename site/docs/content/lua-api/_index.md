@@ -1658,6 +1658,14 @@ Expose confirmed `options` by ID with `current` and `values`. Use an empty
 array for read-only choices. On success `configure(self, id, value)`
 updates and returns the full options table. Failure leaves it unchanged.
 Keep `remote_id` stable for the lifetime of the session.
+Offer `fast` with values `{"off", "on"}` only if the CLI can confirm
+speed changes. Maki does not restore this option on resume or fork.
+
+In an interactive Build session with Maki project tools, set `can_mcp`
+when the CLI can use MCP tools through `project_code_execution`. Set
+`can_workflow` when it can also request read-only research. Maki adds
+the enabled tools and their instructions to individual turns. Keep
+the CLI's own tool list unchanged.
 
 Include `usage` in a prompt result for the last turn. Copy reported
 `input_tokens`, `output_tokens`, `total_tokens`, `cached_read_tokens`

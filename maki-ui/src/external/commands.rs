@@ -57,6 +57,7 @@ const fn command(name: &'static str, description: &'static str, max_args: usize)
 
 pub enum Command {
     New,
+    Mcp(MakiId),
     Fork {
         source: MakiId,
         question: Option<String>,
@@ -167,13 +168,14 @@ impl Tabs {
                 .session
                 .set_title(format!("{FORK_TITLE_PREFIX}{}", parent.title));
             local.session.meta.yolo = source.permissions.persisted_yolo();
+            local.session.meta.workflow = source.state.workflow;
         }
         let launch = Launch::Fork {
             request: Fork {
                 source: id,
                 side_question: question.is_some(),
             },
-            original: &original,
+            original,
         };
         if let Some(mut tab) = project
             .open_interactive(local, &agent.name, source.profile(), launch, ui)
@@ -200,6 +202,11 @@ impl Tabs {
 impl SessionState {
     pub(crate) fn cli_commands(&self) -> Option<CliCommands> {
         let cli = self.as_cli()?;
+        let info = cli
+            .connection
+            .connected()
+            .map(|c| c.session.info())
+            .unwrap_or_default();
         Some(CliCommands {
             extra: CLI_COMMANDS,
             review: cli.agent.as_ref().is_some_and(|agent| {
@@ -208,10 +215,10 @@ impl SessionState {
                         && (!agent.project_tools || !meta.artifacts.is_empty())
                 })
             }),
-            fork: cli
-                .connection
-                .connected()
-                .is_some_and(|c| c.session.info().can_fork),
+            fork: info.can_fork,
+            fast: info.fast().is_some(),
+            workflow: info.can_workflow,
+            mcp: info.can_mcp,
         })
     }
 }
@@ -225,9 +232,21 @@ impl App {
         let name = cmd.name.as_str();
         let args = &cmd.args;
         if let Some(reason) = self.command_palette.cli_unavailable(name) {
+            if args.is_empty() {
+                self.flash(reason.into());
+                return Ok(Some(vec![]));
+            }
             bail!(reason);
         }
         match name {
+            "/mcp" => return external(Command::Mcp(self.state.session.id)),
+            "/fast" => {
+                return external(Command::Configure {
+                    id: "fast",
+                    value: if self.state.fast { "off" } else { "on" }.into(),
+                    reply: None,
+                });
+            }
             TOOLS => self.show_tools(),
             COMPACT_COMMAND => self.compact(args.clone())?,
             HANDOFF => self.handoff(args)?,

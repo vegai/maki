@@ -797,11 +797,19 @@ pub fn callable(ctx: &ToolContext) -> Vec<Callable> {
 /// publishing both `get-docs` and `get_docs`) leaves both aliases unset rather
 /// than pointing one name at the other's tool.
 fn assign_aliases(tools: &mut [Callable]) {
-    let aliases: Vec<Option<String>> = tools.iter().map(|t| identifier_alias(&t.name)).collect();
+    let aliases = tool_aliases(tools.iter().map(|t| t.name.as_str()));
+    for (tool, alias) in tools.iter_mut().zip(aliases) {
+        tool.alias = alias;
+    }
+}
+
+pub(crate) fn tool_aliases<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<Option<String>> {
+    let mut aliases: Vec<_> = names.clone().map(identifier_alias).collect();
     let mut claims: HashMap<String, usize> = HashMap::new();
-    for claimant in tools
-        .iter()
-        .map(|t| t.name.clone())
+    for claimant in names
+        .map(str::to_owned)
         .chain(aliases.iter().flatten().cloned())
     {
         *claims.entry(claimant).or_default() += 1;
@@ -809,11 +817,12 @@ fn assign_aliases(tools: &mut [Callable]) {
     // An alias always claims itself once, and never its own name, or
     // `identifier_alias` would have declined it. A second claim is therefore
     // another tool's name or alias, and then neither of them may have it.
-    for (tool, alias) in tools.iter_mut().zip(aliases) {
-        if alias.as_deref().is_some_and(|a| claims[a] == 1) {
-            tool.alias = alias;
+    for alias in &mut aliases {
+        if alias.as_deref().is_some_and(|a| claims[a] != 1) {
+            *alias = None;
         }
     }
+    aliases
 }
 
 fn identifier_alias(name: &str) -> Option<String> {

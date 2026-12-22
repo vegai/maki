@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::{FutureExt, future::OptionFuture};
 use maki_agent::agent::tool_dispatch;
 use maki_agent::external::{CODE, Event};
 use maki_agent::tools::{
@@ -180,6 +181,15 @@ impl TurnPermissions {
         ctx.tool_output_lines = parent.tool_output_lines;
         ctx.tool_filter = Arc::new(access.project_filter(&name));
         ctx.output_mode = ToolOutputMode::Compact;
+        let mut workflow = None;
+        if name == CODE_EXECUTION_TOOL_NAME {
+            ctx.mcp = self.features.mcp.clone();
+            if self.features.workflow && self.research_model.is_some() {
+                workflow = Some(self.workflow(lua, &mut ctx, &id));
+            }
+        }
+        let workflow = OptionFuture::from(workflow).fuse();
+        tokio::pin!(workflow);
         if let Some(config) = lua.app_data_ref::<LaunchRestrictions>() {
             ctx.config.rtk = !config.no_rtk;
             ctx.config.max_output_lines =
@@ -248,6 +258,7 @@ impl TurnPermissions {
                 _ = self.expired.cancelled() => break,
                 _ = self.cancel.cancelled() => break,
                 _ = &mut revoked => break,
+                _ = &mut workflow => {},
                 _ = &mut forward => {
                     if let Some(output) = result {
                         return output;

@@ -74,6 +74,9 @@ pub struct BuiltinCommand {
 pub(crate) struct CliCommands {
     pub extra: &'static [BuiltinCommand],
     pub fork: bool,
+    pub fast: bool,
+    pub workflow: bool,
+    pub mcp: bool,
     pub review: bool,
 }
 
@@ -91,12 +94,17 @@ impl CliCommands {
     fn unavailable(&self, name: &str) -> Option<&'static str> {
         match name {
             "/fork" if !self.fork => Some("This CLI session cannot fork its conversation"),
+            "/fast" if !self.fast => Some("This CLI model does not offer fast mode"),
             "/btw" if !self.fork => Some("This CLI cannot answer a side question without tools"),
             "/review" | "/apply" | "/discard" if !self.review => {
                 Some("This tab has no private workspace to review")
             }
-            "/mcp" => Some("CLI sessions cannot connect to Maki's configured MCP servers"),
-            "/workflow" => Some("Workflow mode needs Maki's task and tool dispatcher"),
+            "/mcp" if !self.mcp => {
+                Some("MCP needs a live Build tab with Maki project tools and code execution")
+            }
+            "/workflow" if !self.workflow => {
+                Some("Workflow mode needs a live Build tab with code execution and research")
+            }
             _ => None,
         }
     }
@@ -969,10 +977,15 @@ mod tests {
     #[test_case("/fork")]
     #[test_case("/btw")]
     #[test_case("/fast")]
+    #[test_case("/workflow")]
+    #[test_case("/mcp")]
     fn supported_cli_commands_are_suggested(name: &str) {
         let mut cli = CommandPalette::with_cli_commands(
             Some(CliCommands {
                 fork: true,
+                fast: true,
+                workflow: true,
+                mcp: true,
                 ..Default::default()
             }),
             Arc::from([]),
@@ -985,6 +998,7 @@ mod tests {
 
     #[test_case("/fork")]
     #[test_case("/btw")]
+    #[test_case("/fast")]
     #[test_case("/mcp")]
     #[test_case("/workflow")]
     fn unavailable_commands_remain_addressable_in_cli_tabs(name: &str) {

@@ -468,13 +468,15 @@ tab. Use `/btw QUESTION` to ask about it without changing the conversation.
 The side question runs without tools. Maki leaves it out of session history,
 but the CLI may keep its own transcript.
 
-Both commands require a live CLI session that supports forking. This works
-in Vibe Plan, Vibe Build with Maki project tools and Claude Plan with
-[session persistence](/docs/context/#cli-model-sessions) enabled.
+Both commands require a live Plan session or a Build session with
+[Maki project tools](#maki-project-tools). For Claude Code, enable
+[session persistence](/docs/context/#cli-model-sessions) for that mode
+before you start the conversation.
 
-The CLI manages its tool list, so `/mcp` and `/workflow` are unavailable
-in these tabs. `/fast` checks whether the selected model supports fast mode.
-Vibe and Claude Code don't offer it through this integration.
+Use `/fast` when Claude Code offers fast mode for the selected model.
+Maki waits for the CLI to confirm the change. Fast mode can cost extra.
+Maki leaves it off when you reopen or fork a tab. Vibe doesn't offer this
+switch.
 
 Use `/close` to close the current tab or `/exit` to quit Maki.
 Open the keybinding list with `/help` or Ctrl+H. Use `/theme` to preview
@@ -589,8 +591,20 @@ Keep `compact_tools` enabled. Leave `prepare`, `dependencies` and
 `deny_read` empty. Use a CLI version that supports
 [compact source tools](#compact-source-tools). The plugin disables the
 CLI's built-in file and shell tools in this mode. Maki's Python tool
-can call the enabled read and search tools. It cannot run Bash or write
-files through Python.
+can call the enabled read and search tools. It cannot call Maki's Bash,
+write or edit tools.
+
+With code execution enabled, use `/mcp` to connect this tab to your
+[MCP servers](/docs/mcp/). Opening the picker starts configured servers
+if needed. The CLI can call their tools through Python under your usual
+[MCP permissions](/docs/permissions/#mcp-tool-permissions). These tools
+can change files or external services. Server switches affect other
+tabs using the same servers. Run `/mcp` again in a new or reopened tab.
+
+With research enabled too, use `/workflow` to let a Python script ask
+the same model to run read-only tasks in parallel. Each task uses the
+usual research approval. You can ask for up to four tasks per turn,
+including any the CLI requests directly.
 
 Plan and delegated tasks keep their existing permissions. Folders listed
 in `inventory_dirs` still use [reviewed deletions](#review-changes).

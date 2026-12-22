@@ -2514,7 +2514,11 @@ impl<'t> EventLoop<'t> {
         });
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let (mcp_handle, mcp_config_errors) = mcp::start(&cwd, project_config).await;
+        let (mcp_handle, mcp_config_errors) = external
+            .mcp
+            .get_or_init(|| mcp::start(&cwd, project_config))
+            .await
+            .clone();
 
         let (startup_slot, selection_reply) = if let Some(prepared) = external.prepared.take() {
             let open = sessions

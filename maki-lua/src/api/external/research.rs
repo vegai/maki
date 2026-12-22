@@ -1,20 +1,22 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use futures::{StreamExt, channel::mpsc};
 use maki_agent::agent::tool_dispatch;
 use maki_agent::external::{Descriptor, Open, READ, RESEARCH, Research};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::tools::{
-    CallOrigin, Deadline, FileAccess, TASK_TOOL_NAME, ToolFilter, execution_ctx,
+    CallOrigin, Deadline, FileAccess, TASK_TOOL_NAME, ToolAudience, ToolContext, ToolFilter,
+    execution_ctx, local_tool,
 };
 use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender};
 use maki_config::{ToolKey, ToolOutputLines};
 use maki_storage::id::MakiId;
 use mlua::{Lua, LuaSerdeExt, Result as LuaResult, Table};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Mutex, mpsc::unbounded_channel};
+use tokio::sync::{Mutex, mpsc::unbounded_channel, oneshot};
 use tokio::time::{sleep, timeout};
 
 use super::{ACCESS_INTERVAL, Access, AccessScope, TurnPermissions, with_registration};
@@ -93,19 +95,15 @@ pub(super) fn install(
     lua: &Lua,
     turn: &Table,
     permissions: &Arc<TurnPermissions>,
-    model: String,
 ) -> LuaResult<()> {
     let permissions = Arc::clone(permissions);
-    let requests = AtomicUsize::new(0);
     turn.set(
         "research",
         lua.create_async_function(move |lua, (_, id, prompt): (Table, String, String)| {
             let permissions = Arc::clone(&permissions);
-            let model = model.clone();
-            let allowed = requests.fetch_add(1, Ordering::Relaxed) < MAX_REQUESTS;
             async move {
-                let result = if allowed {
-                    permissions.research(&lua, id, model, prompt).await
+                let result = if permissions.claim(&id).is_some() {
+                    permissions.research(&lua, id, prompt).await
                 } else {
                     Err(UNAVAILABLE)
                 };
@@ -116,15 +114,65 @@ pub(super) fn install(
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Task {
+    prompt: String,
+    subagent_type: Option<String>,
+    #[serde(rename = "description")]
+    _description: Option<String>,
+}
+
 impl TurnPermissions {
+    pub(super) fn workflow<'a>(
+        &'a self,
+        lua: &'a Lua,
+        ctx: &mut ToolContext,
+        id: &'a str,
+    ) -> impl Future<Output = ()> + use<'a> {
+        let (tasks, queue) = mpsc::unbounded();
+        let task = local_tool(
+            ToolAudience::MAIN | ToolAudience::WORKFLOW,
+            move |input, _| {
+                let tasks = tasks.clone();
+                Box::pin(async move {
+                    let task: Task = serde_json::from_value(input).map_err(|_| UNAVAILABLE)?;
+                    if task
+                        .subagent_type
+                        .as_deref()
+                        .is_some_and(|kind| kind != RESEARCH)
+                    {
+                        return Err(UNAVAILABLE.to_owned());
+                    }
+                    let (reply, result) = oneshot::channel();
+                    tasks
+                        .unbounded_send((task.prompt, reply))
+                        .map_err(|_| FAILED)?;
+                    result.await.map_err(|_| FAILED)?
+                })
+            },
+        );
+        ctx.workflow = true;
+        Arc::make_mut(&mut ctx.local_tools).insert(TASK_TOOL_NAME.to_owned(), task);
+        queue.for_each_concurrent(MAX_REQUESTS, move |(prompt, mut reply)| async move {
+            tokio::select! {
+                biased;
+                _ = reply.closed() => {}
+                answer = self.research(lua, id.to_owned(), prompt) => {
+                    let _ = reply.send(answer.map(|a| a.text).map_err(str::to_owned));
+                }
+            }
+        })
+    }
+
     async fn research(
         &self,
         lua: &Lua,
         id: String,
-        model: String,
         prompt: String,
     ) -> Result<Answer, &'static str> {
-        if self.claim(&id).is_none()
+        let model = self.research_model.as_ref().ok_or(UNAVAILABLE)?;
+        if self.research_requests.fetch_add(1, Ordering::Relaxed) >= MAX_REQUESTS
             || prompt.trim().is_empty()
             || prompt.len() > MAX_PROMPT
             || prompt.contains(char::is_control)
@@ -162,7 +210,7 @@ impl TurnPermissions {
         ctx.tool_filter = Arc::new(ToolFilter::Only(vec![TASK_TOOL_NAME.into(), tool.into()]));
         ctx.external_research = Some(Arc::new(Research {
             agent: agent.clone(),
-            model,
+            model: model.clone(),
             instructions: Arc::clone(&parent.instructions),
         }));
         let input = json!({"description": "Read-only research", "subagent_type": RESEARCH, "prompt": prompt});
