@@ -68,18 +68,21 @@ fn relative(path: &Path) -> bool {
             .all(|part| matches!(part, Component::Normal(_)))
 }
 
+pub(crate) fn valid_selection(paths: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    !paths.is_empty()
+        && paths.len() <= MAX_READY_FILES
+        && paths.iter().all(|path| {
+            path.len() <= MAX_PATH_BYTES
+                && !path.chars().any(char::is_control)
+                && relative(Path::new(path))
+                && seen.insert(Path::new(path))
+        })
+}
+
 impl ReviewResult {
     pub(crate) fn new(text: String, mut ready: Vec<String>) -> Self {
-        let mut seen = HashSet::new();
-        if text.trim().is_empty()
-            || ready.len() > MAX_READY_FILES
-            || !ready.iter().all(|path| {
-                path.len() <= MAX_PATH_BYTES
-                    && !path.chars().any(char::is_control)
-                    && relative(Path::new(path))
-                    && seen.insert(Path::new(path))
-            })
-        {
+        if text.trim().is_empty() || !valid_selection(&ready) {
             ready.clear();
         }
         Self { text, ready }

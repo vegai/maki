@@ -134,7 +134,7 @@ impl TurnPermissions {
         let label = agent.model_alias.as_deref().unwrap_or(&agent.name);
         let target =
             format!("{label} ({model}) · read-only checkout, excludes private edits · {prompt}");
-        if self.approve(lua, id, RESEARCH.into(), target).await != "allow_once" {
+        if self.approve(lua, id, RESEARCH.into(), target, false).await != "allow_once" {
             return Err(UNAVAILABLE);
         }
         let Target {

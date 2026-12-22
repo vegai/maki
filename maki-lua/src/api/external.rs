@@ -17,7 +17,9 @@ use maki_agent::tools::{
     ToolContext, ToolFilter, ToolRegistry,
 };
 use maki_agent::{AgentEvent, AgentSeed, CancelToken, EventSender};
-use maki_config::{DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_LINES, RawConfig, ToolKey};
+use maki_config::{
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_LINES, FILE_WRITE_TOOLS, RawConfig, ToolKey,
+};
 use maki_providers::catalog_provider_if_available;
 use maki_providers::plugin::is_valid_slug;
 use maki_providers::spec::Owner;
@@ -27,7 +29,7 @@ use maki_storage::sessions::NATIVE_AGENT;
 use mlua::AnyUserData;
 use mlua::{Error, Function, Lua, LuaSerdeExt, RegistryKey, Result, Table, Value};
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use shell_words::join as shell_join;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
@@ -43,7 +45,9 @@ use super::{
     workspace::source,
 };
 use crate::PluginPermissions;
-use crate::review::{Approval, ImportPlan, ReviewRequest, ReviewResult, Reviewer, Selection};
+use crate::review::{
+    Approval, ImportPlan, ReviewRequest, ReviewResult, Reviewer, Selection, valid_selection,
+};
 use crate::runtime::{ConfigScope, TaskCell, TaskScope, run_detached, run_scoped};
 
 const ACCESS_INTERVAL: Duration = Duration::from_secs(1);
@@ -480,6 +484,38 @@ impl Access {
         matches!(self.checks, Checks::Worker(_)) && self.background.chat().is_none()
     }
 
+    fn allows_scopes(&self, tools: &[&str], scopes: &[String], force_prompt: bool) -> bool {
+        let scopes: Vec<_> = scopes.iter().map(String::as_str).collect();
+        !scopes.is_empty()
+            && tools.iter().all(|tool| {
+                matches!(
+                    self.permissions.check_multi(
+                        &ToolKey::native(tool),
+                        &scopes,
+                        force_prompt,
+                        None
+                    ),
+                    PermissionCheck::Allowed
+                )
+            })
+    }
+
+    fn edit_allowed(&self, paths: Vec<String>) -> bool {
+        let mut scopes = Vec::with_capacity(paths.len());
+        for path in paths {
+            let path = self.cwd.join(path);
+            if self.permissions.boundary_block_reason(&path).is_some() {
+                return false;
+            }
+            let Ok(scope) = path.into_os_string().into_string() else {
+                return false;
+            };
+            scopes.push(scope);
+        }
+        // ACP groups writes and edits together. A standing grant must cover either operation.
+        self.allows_scopes(FILE_WRITE_TOOLS, &scopes, false)
+    }
+
     fn allows_bash(&self) -> bool {
         cfg!(target_os = "linux")
             && (matches!(self.checks, Checks::Tab) || self.worker_checks())
@@ -520,14 +556,12 @@ impl Access {
             return Ok(CANCELLED);
         };
         let id = request.get::<String>("id")?;
-        let Some(target) = SandboxCheck::parse(lua, &request, self) else {
+        let Some((_, target)) = SandboxCheck::parse(lua, &request, self) else {
             return Ok(CANCELLED);
         };
-        if id.trim().is_empty()
-            || !self.worker_checks()
-            || cancel.is_cancelled()
-            || self.check(lua).is_err()
-        {
+        let can_approve =
+            || self.worker_checks() && !cancel.is_cancelled() && self.check(lua).is_ok();
+        if id.trim().is_empty() || !can_approve() {
             return Ok(CANCELLED);
         }
         {
@@ -558,9 +592,7 @@ impl Access {
         let Ok(reply) = result else {
             return Ok(CANCELLED);
         };
-        Ok(permission_answer(reply.ok(), || {
-            self.worker_checks() && !cancel.is_cancelled() && self.check(lua).is_ok()
-        }))
+        Ok(permission_answer(reply.ok(), can_approve))
     }
 
     pub(crate) fn registered(&self) -> bool {
@@ -787,9 +819,30 @@ struct SandboxCheck {
 }
 
 impl SandboxCheck {
-    fn parse(lua: &Lua, request: &Table, access: &Access) -> Option<String> {
+    fn parse(lua: &Lua, request: &Table, access: &Access) -> Option<(Self, String)> {
         let check = lua.from_value::<Self>(request.get("check").ok()?).ok()?;
-        check.target(access.allows_bash())
+        let target = check.target(access.allows_bash())?;
+        Some((check, target))
+    }
+
+    async fn allowed(&self, access: &Access) -> bool {
+        if !access.allows_bash() {
+            return false;
+        }
+        let Some(bash) = access.registry.get(BASH_TOOL_NAME) else {
+            return false;
+        };
+        let command = match self.argv.split_last() {
+            Some((script, prefix)) if prefix == BASH_ARGV => script.clone(),
+            _ => self.argv.join(" "),
+        };
+        let Ok(call) = bash.tool.parse(&json!({"command": command})) else {
+            return false;
+        };
+        let Some(scopes) = call.permission_scopes().await else {
+            return false;
+        };
+        access.allows_scopes(&[BASH_TOOL_NAME], &scopes.scopes, scopes.force_prompt)
     }
 
     fn target(&self, allow_bash: bool) -> Option<String> {
@@ -867,6 +920,10 @@ struct TurnPermissions {
 }
 
 impl TurnPermissions {
+    fn cancelled(&self) -> bool {
+        self.expired.is_cancelled() || self.cancel.is_cancelled()
+    }
+
     fn emit(&self, lua: &Lua, event: Table) -> Result<bool> {
         if self.expired.is_cancelled() {
             return Err(Error::runtime(EXPIRED));
@@ -907,17 +964,29 @@ impl TurnPermissions {
             return Ok(CANCELLED);
         }
         let action = request.get::<String>("action")?;
-        let target = match action.as_str() {
-            EDIT => request.get::<String>("target")?,
+        let (target, allowed) = match action.as_str() {
+            EDIT => {
+                let target = request.get::<String>("target")?;
+                let allowed = if let Some(paths) = request.opt::<Vec<String>>("paths")? {
+                    if !valid_selection(&paths) {
+                        return Ok(CANCELLED);
+                    }
+                    self.access.edit_allowed(paths)
+                } else {
+                    false
+                };
+                (target, allowed)
+            }
             CHECK if matches!(self.access.checks, Checks::Tab) => {
-                let Some(target) = SandboxCheck::parse(&lua, &request, &self.access) else {
+                let Some((check, target)) = SandboxCheck::parse(&lua, &request, &self.access)
+                else {
                     return Ok(CANCELLED);
                 };
-                target
+                (target, check.allowed(&self.access).await)
             }
             _ => return Ok(CANCELLED),
         };
-        Ok(self.approve(&lua, tool_id, action, target).await)
+        Ok(self.approve(&lua, tool_id, action, target, allowed).await)
     }
 
     async fn approve(
@@ -926,36 +995,10 @@ impl TurnPermissions {
         tool_id: String,
         action: String,
         target: String,
+        allowed: bool,
     ) -> &'static str {
-        if self.expired.is_cancelled()
-            || self.cancel.is_cancelled()
-            || self.access.check(lua).is_err()
-        {
-            return CANCELLED;
-        }
-        let reply = if self.access.parent.is_some() && self.access.permissions.is_yolo() {
-            Some(Decision::AllowOnce)
-        } else {
-            let (reply, rx) = oneshot::channel();
-            let event = Event::Permission {
-                tool_id: tool_id.clone(),
-                action,
-                target,
-                reply,
-            };
-            if self.events.try_send(event).is_err() {
-                return CANCELLED;
-            }
-            tokio::select! {
-                biased;
-                _ = self.expired.cancelled() => return CANCELLED,
-                _ = self.cancel.cancelled() => return CANCELLED,
-                result = rx => result.ok(),
-            }
-        };
-        permission_answer(reply, || {
-            !self.expired.is_cancelled()
-                && !self.cancel.is_cancelled()
+        let can_approve = || {
+            !self.cancelled()
                 && self.access.check(lua).is_ok()
                 && self
                     .tools
@@ -963,7 +1006,32 @@ impl TurnPermissions {
                     .unwrap_or_else(PoisonError::into_inner)
                     .get(&tool_id)
                     == Some(&ToolState::Asked)
-        })
+        };
+        if !can_approve() {
+            return CANCELLED;
+        }
+        let reply =
+            if self.access.parent.is_some() && (allowed || self.access.permissions.is_yolo()) {
+                Some(Decision::AllowOnce)
+            } else {
+                let (reply, rx) = oneshot::channel();
+                let event = Event::Permission {
+                    tool_id: tool_id.clone(),
+                    action,
+                    target,
+                    reply,
+                };
+                if self.events.try_send(event).is_err() {
+                    return CANCELLED;
+                }
+                tokio::select! {
+                    biased;
+                    _ = self.expired.cancelled() => return CANCELLED,
+                    _ = self.cancel.cancelled() => return CANCELLED,
+                    result = rx => result.ok(),
+                }
+            };
+        permission_answer(reply, can_approve)
     }
 }
 
@@ -1016,9 +1084,7 @@ fn turn_table(
     turn.set(
         "external_code_execution",
         lua.create_function(move |lua, _: Table| {
-            Ok(!interpreter.expired.is_cancelled()
-                && !interpreter.cancel.is_cancelled()
-                && interpreter.access.code_execution(lua))
+            Ok(!interpreter.cancelled() && interpreter.access.code_execution(lua))
         })?,
     )?;
     turn.set(

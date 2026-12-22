@@ -10524,7 +10524,19 @@ maki.agent.register({
                 end
                 announce()
                 local request = {id="call", action=text, target="/project/file"}
-                if text == "check" or text == "invalid" or text == "extra" or text == "late" then
+                if text == "private" or text == "escape" or text == "config" then
+                    request.action = "edit"
+                    local second = {private="sub/file", escape="../other", config=".maki/init.lua"}
+                    request.paths = {"file", second[text]}
+                    request.target = table.concat(request.paths, ", ")
+                elseif text == "saved" or text == "partial" then
+                    request.action = "check"
+                    request.check = {
+                        argv = {"/usr/bin/bash", "--noprofile", "--norc", "-c",
+                            text == "saved" and "git status" or "git status && echo other"},
+                        cwd = "/project", revision = string.rep("a", 64),
+                    }
+                elseif text == "check" or text == "invalid" or text == "extra" or text == "late" then
                     request.action = "check"
                     request.check = {
                         argv = {"/usr/bin/cargo", "test"}, cwd = "/project",
@@ -10581,6 +10593,11 @@ fn revoke(permissions: &PermissionManager, tool: &str) {
 #[test_case::test_case("check", None, false; "revoked_command_during_approval")]
 #[test_case::test_case("edit", Some("allow_once"), false; "single_use_edit")]
 #[test_case::test_case("edit", None, false; "revoked_during_approval")]
+#[test_case::test_case("private", Some("allow_once"), false; "builtin_project_edits")]
+#[test_case::test_case("config", Some("reject_once"), false; "builtin_edits_exclude_project_config")]
+#[test_case::test_case("escape", Some("cancelled"), true; "yolo_rejects_bad_project_paths")]
+#[test_case::test_case("saved", Some("allow_once"), false; "saved_bash_rule")]
+#[test_case::test_case("partial", Some("reject_once"), false; "saved_rule_does_not_cover_second_command")]
 #[test_case::test_case("edit", Some("allow_once"), true; "yolo_private_edit")]
 #[test_case::test_case("check", Some("allow_once"), true; "yolo_checked_command")]
 #[test_case::test_case("invalid", Some("cancelled"), true; "yolo_requires_valid_arguments")]
@@ -10589,10 +10606,19 @@ fn revoke(permissions: &PermissionManager, tool: &str) {
 #[test_case::test_case("research", Some("cancelled"), true; "yolo_requires_scoped_research")]
 #[test_case::test_case("wait", None, true; "yolo_still_obeys_revocation")]
 fn external_turn_revalidates_access(text: &str, expected: Option<&str>, yolo: bool) {
-    let host = PluginHost::new(fresh_registry()).unwrap();
+    let (_, host) = if matches!(text, "saved" | "partial") {
+        builtins_host()
+    } else {
+        fresh_host()
+    };
     host.load_source(EXTERNAL_PLUGIN, LIVE_EXTERNAL).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let permissions = external_permissions(&host, dir.path());
+    permissions.add_session_rule(PermissionRule {
+        tool: ToolKey::native("bash"),
+        scope: Some("git status".into()),
+        effect: Effect::Allow,
+    });
     let handle = host.event_handle();
     runtime().block_on(async {
         let request = ExternalOpen {
@@ -10623,7 +10649,13 @@ fn external_turn_revalidates_access(text: &str, expected: Option<&str>, yolo: bo
                     }
                     ExternalEvent::Permission { action, target, reply, .. } => {
                         assert!(!yolo);
-                        if text == "late" {
+                        if text == "config" {
+                            assert_eq!(action, "edit");
+                            assert!(target.contains(".maki/init.lua"));
+                        } else if text == "partial" {
+                            assert_eq!(action, "check");
+                            assert!(target.contains("git status && echo other"));
+                        } else if text == "late" {
                             assert_eq!(action, "check");
                             assert!(matches!(
                                 turn.events.recv().await,
@@ -10632,7 +10664,7 @@ fn external_turn_revalidates_access(text: &str, expected: Option<&str>, yolo: bo
                         } else {
                             assert_eq!(action, text);
                         }
-                        if action == "check" {
+                        if action == "check" && text != "partial" {
                             assert_eq!(target, format!("/usr/bin/cargo test in /project (offline, read-only snapshot {})", "a".repeat(64)));
                         }
                         if expected.is_none() {

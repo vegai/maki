@@ -340,6 +340,12 @@ The native `acp` tool can delegate work when its plugin and tool permissions
 allow it. A scope such as `acp:vibe:read` controls dispatch. Review any
 returned artifact before approving a separate import.
 
+In an interactive Build tab, Maki checks the project paths reported by
+the ACP plugin against your file permissions. The built-in project rule
+usually allows edits to the private copy. If the plugin supplies only a
+description, Maki asks for approval unless YOLO is on. Applying changes
+to the checkout always requires a separate confirmation.
+
 An interactive CLI tab can ask for a read-only Maki research task.
 The model must support a read-only worker. Maki checks the built-in
 `task` tool and the worker scope. Unless [YOLO mode](#yolo-mode) is on,
@@ -371,8 +377,11 @@ tool interface. Neither receives the parent session's MCP configuration.
 ### Offline commands
 
 The ACP plugin offers [offline commands in Build](/docs/cli/#review-changes)
-by default. Each run needs approval unless [YOLO mode](#yolo-mode) is on
-in that tab. The sandbox requires Linux
+by default. Interactive tabs use the built-in Bash permission parser.
+For example, an allow rule for `git status` leaves `echo other` subject
+to approval in `git status && echo other`. [YOLO mode](#yolo-mode)
+can skip the prompt. Delegated commands still need separate approval.
+The sandbox requires Linux
 with Bash, Git, Python 3 and Bubblewrap in `/usr/bin`.
 The systemd user manager must support cgroup v2 memory, CPU and task
 limits. Enable the bundled Bash tool. Any command denial, even a scoped
