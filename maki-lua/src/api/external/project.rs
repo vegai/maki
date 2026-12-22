@@ -93,6 +93,13 @@ impl Access {
         ToolFilter::Only(allowed)
     }
 
+    fn project_tool_enabled(&self, lua: &Lua, name: &str) -> bool {
+        if name == CODE_EXECUTION_TOOL_NAME {
+            return self.code_execution(lua);
+        }
+        (READ_TOOLS.contains(&name) || BUILD_TOOLS.contains(&name)) && self.builtin(name)
+    }
+
     pub(super) fn project_tools(&self, lua: &Lua) -> Result<Table> {
         self.project_access(lua)?;
         let tools = lua.create_table()?;
@@ -103,8 +110,7 @@ impl Access {
             mcp: false,
         };
         for &name in READ_TOOLS.iter().chain(BUILD_TOOLS) {
-            if self.builtin(name)
-                && (name != CODE_EXECUTION_TOOL_NAME || self.code_execution(lua))
+            if self.project_tool_enabled(lua, name)
                 && let Some(entry) = self.registry.get(name)
             {
                 let spec = lua.create_table()?;
@@ -149,9 +155,7 @@ impl TurnPermissions {
             return err_pair(UNAVAILABLE);
         };
         if self.cancelled()
-            || !(READ_TOOLS.contains(&name.as_str()) || BUILD_TOOLS.contains(&name.as_str()))
-            || (name == CODE_EXECUTION_TOOL_NAME && !access.code_execution(lua))
-            || !access.builtin(&name)
+            || !access.project_tool_enabled(lua, &name)
             || access.project_access(lua).is_err()
         {
             return err_pair(UNAVAILABLE);
