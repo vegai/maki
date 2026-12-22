@@ -40,7 +40,7 @@ pub struct HelpModal {
 
 pub(crate) enum HelpScope {
     Native,
-    Cli { can_switch: bool },
+    Cli { can_switch: bool, shell: bool },
 }
 
 impl HelpScope {
@@ -53,7 +53,7 @@ impl HelpScope {
         KEYBINDS
             .iter()
             .filter(|kb| {
-                let Self::Cli { can_switch } = self else {
+                let Self::Cli { can_switch, .. } = self else {
                     return true;
                 };
                 match (kb.context, kb.label) {
@@ -344,7 +344,9 @@ impl HelpModal {
                 }
             }
 
-            if ctx == KeybindContext::Editing && matches!(scope, HelpScope::Native) {
+            if ctx == KeybindContext::Editing
+                && !matches!(scope, HelpScope::Cli { shell: false, .. })
+            {
                 lines.push(Line::default());
                 lines.push(Line::from(Span::styled(
                     "    Input Prefixes",
@@ -417,7 +419,10 @@ mod tests {
     #[test_case(true; "editing_available")]
     #[test_case(false; "read_only")]
     fn cli_keys_follow_the_available_actions(can_switch: bool) {
-        let scope = HelpScope::Cli { can_switch };
+        let scope = HelpScope::Cli {
+            can_switch,
+            shell: false,
+        };
         let shown = |context, label| {
             scope.bindings().any(|kb| {
                 kb.context == context && matches!(kb.label, KeyLabel::Single(key) if key == label)

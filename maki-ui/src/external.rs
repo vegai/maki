@@ -25,10 +25,10 @@ use maki_agent::external::{
     RESEARCH, Session, SessionError, SessionInfo, Status, Turn, Usage,
 };
 use maki_agent::{
-    CancelToken, Envelope, McpCommand, McpConfigErrors, McpHandle, McpSession, McpSnapshotReader,
-    ModelSlot, UiWaker, mcp,
+    AgentConfig, CancelToken, Envelope, McpCommand, McpConfigErrors, McpHandle, McpSession,
+    McpSnapshotReader, ModelSlot, UiWaker, mcp,
 };
-use maki_config::{InstructionsConfig, ModelPolicy, ToolKey, UiConfig};
+use maki_config::{ModelPolicy, ToolKey, UiConfig};
 use maki_lua::session_snapshot::STATUS_IDLE;
 use maki_lua::{InputMode, PackPlan, PluginHost, PluginReach, SessionEndReason, UiAction, UiReply};
 
@@ -54,6 +54,7 @@ use tracing::warn;
 
 use crate::OpenSession;
 use crate::app::session_state::rules_to_stored;
+use crate::app::shell::ShellEvents;
 use crate::app::{App, AppServices, Backend, Mode, SessionState};
 use crate::backend::Tui;
 use crate::components::btw_modal::BtwEvent;
@@ -134,7 +135,7 @@ pub struct Project<'a> {
     pub services: &'a AppServices,
     pub agents: Vec<Descriptor>,
     pub permissions: Arc<PermissionManager>,
-    pub instructions: &'a InstructionsConfig,
+    pub config: &'a AgentConfig,
     pub max_log_bytes: u64,
     pub timeouts: Timeouts,
     pub policy: &'a ModelPolicy,
@@ -534,7 +535,10 @@ impl Project<'_> {
                     profile: profile.into(),
                     cwd: PathBuf::from(&local.session.cwd),
                     permissions: Arc::clone(&permissions),
-                    instructions: load_instruction_text(&local.session.cwd, self.instructions),
+                    instructions: load_instruction_text(
+                        &local.session.cwd,
+                        &self.config.instructions,
+                    ),
                 })
                 .await?;
             Ok(Some(Connection { session, closed }))
@@ -892,6 +896,7 @@ impl Workspace for Direct<'_, '_> {
     fn ui(&mut self) -> Ui<'_> {
         Ui {
             services: self.project.services,
+            config: self.project.config,
             tabs: self.tabs,
             state: self.state,
             input: self.ui.input,
@@ -1007,6 +1012,7 @@ pub(crate) struct PreparedModel {
 pub(crate) struct ExternalRuntime {
     pub(crate) app: App,
     pub(crate) restores: UnboundedReceiver<Envelope>,
+    pub(crate) shell: ShellEvents,
 }
 
 pub(crate) enum Runtime {
@@ -1018,7 +1024,11 @@ impl Runtime {
     fn external(mut app: App) -> Self {
         let (tx, restores) = unbounded_channel();
         app.connect_tool_restores(tx);
-        Self::External(Box::new(ExternalRuntime { app, restores }))
+        Self::External(Box::new(ExternalRuntime {
+            app,
+            restores,
+            shell: ShellEvents::default(),
+        }))
     }
 
     pub(crate) fn app(&self) -> &App {
@@ -1971,6 +1981,18 @@ impl App {
         self.state.cli().alternate.is_some()
     }
 
+    pub(crate) fn supports_shell(&self) -> bool {
+        !self.is_cli()
+            || (self.profile() == CODE
+                && self
+                    .state
+                    .cli()
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.project_tools)
+                && self.live().is_ok_and(|session| !session.is_closed()))
+    }
+
     pub(crate) fn cli_needs_approval(&self) -> bool {
         self.state.as_cli().is_some_and(Cli::needs_approval)
     }
@@ -2016,9 +2038,10 @@ impl App {
     }
 
     pub(crate) fn cancel_cli(&mut self) {
+        self.shell.cancel_all();
         if let Some(turn) = &self.state.cli().turn {
             turn.cancel.cancel();
-        } else if self.pending_handoff().is_some() {
+        } else if self.shell.active_ids().is_empty() && self.pending_handoff().is_some() {
             self.clear_handoff();
         }
     }
@@ -2039,6 +2062,7 @@ impl App {
                 self.state.cli_mut().notice = "Use /review to return to the changes".into();
                 return Some(Vec::new());
             }
+            KeyCode::Tab if self.is_bash_input() => return None,
             KeyCode::Tab if !self.confirming() && self.cli_can_switch() => {
                 if self.cli_working() || !self.queue.is_empty() {
                     self.flash("Finish or cancel the current work before switching modes".into());
@@ -2077,16 +2101,16 @@ impl App {
     }
 
     pub(crate) fn cli_working(&self) -> bool {
-        self.state
-            .as_cli()
-            .is_some_and(|cli| cli.turn.is_some() || cli.review.busy())
+        self.state.as_cli().is_some_and(|cli| {
+            cli.turn.is_some() || cli.review.busy() || !self.shell.active_ids().is_empty()
+        })
     }
 
     fn status(&self) -> &'static str {
         SessionStatus::of(self).as_str()
     }
 
-    fn check_trust(&self) -> Result<&Descriptor> {
+    pub(crate) fn check_trust(&self) -> Result<&Descriptor> {
         let agent = self
             .state
             .cli()
@@ -2356,7 +2380,11 @@ impl App {
             workflow: self.state.workflow,
             mcp: self.state.cli().mcp.clone(),
         };
-        self.state.cli_mut().turn = Some(self.live()?.prompt_with_tools(prompt, tools)?);
+        let turn = self
+            .live()?
+            .prompt_with_tools(self.shell.cli_prompt(prompt), tools)?;
+        self.shell.drain_results();
+        self.state.cli_mut().turn = Some(turn);
         self.notifications.on_queue_item_consumed();
         self.state.cli_mut().allowance = None;
         self.status = UiStatus::Streaming;
@@ -2704,8 +2732,12 @@ impl App {
             "History only"
         } else if self.live().is_ok_and(Session::is_closed) {
             "Disconnected"
+        } else if !self.shell.active_ids().is_empty() {
+            "Running shell command   Esc cancel"
         } else if cli.turn.is_some() {
             "Working"
+        } else if self.shell.has_pending() {
+            "Ready   Shell output attached"
         } else if self.queue.is_empty() {
             let project = cli.agent.as_ref().is_some_and(|agent| agent.project_tools);
             match cli.alternate.as_ref().map(|mode| mode.profile) {
@@ -2819,6 +2851,7 @@ mod tests {
         CONTROL_BUSY, Command, ConnectionState, DISCONNECTED, EDIT_HINT, Project, Reopen,
         TOOL_LIMIT, Tabs, Usage, agent_picker, model_picker, usage_summary,
     };
+    use crate::app::shell::ShellEvent;
     use crate::components::permissions_picker::{PermissionEntry, RuleLayer};
     use crate::components::status_bar::StatusBar;
     use crate::components::{Action, DisplayRole, ExitRequest, ToolStatus};
@@ -2890,6 +2923,59 @@ maki.agent.register({
         fixture_tabs(&editable_echo(), &["code"]).await
     }
 
+    pub(super) async fn direct_tabs() -> (PluginHost, TempDir, Tabs) {
+        let source = editable_echo().replace("review =", "project_tools = true, review =");
+        fixture_tabs(&source, &["read", "code"]).await
+    }
+
+    #[test_case("! printf visible", true; "output_on_next_prompt_only")]
+    #[test_case("!! printf private", false; "local_output_only")]
+    #[tokio::test]
+    async fn shell_results_belong_to_one_project_tab(line: &str, visible: bool) {
+        const OUTPUT: &str = "command result";
+        const PROMPT: &str = "what happened?";
+        let (_host, _dir, mut tabs) = direct_tabs().await;
+        let build = tabs.entries[1].app_mut();
+        build.input_event(Event::Paste(line.into()), || None);
+        assert!(build.is_bash_input());
+        let (actions, _) = build.input_event(Event::Key(KeyCode::Enter.into()), || None);
+        let [
+            Action::ShellCommand {
+                id,
+                command,
+                visible: share,
+            },
+        ] = actions.as_slice()
+        else {
+            panic!("expected a local shell command");
+        };
+        assert_eq!(*share, visible);
+        assert!(build.cli_working());
+        assert!(build.state.cli().turn.is_none());
+        build.handle_shell_event(ShellEvent::Done {
+            id: id.clone(),
+            command: command.clone(),
+            output: OUTPUT.into(),
+            is_error: false,
+            visible,
+        });
+        assert!(!build.cli_working());
+        let plan = tabs.entries[0].app_mut();
+        assert!(!plan.supports_shell());
+        plan.send(PROMPT.into()).unwrap();
+        assert_eq!(plan.next().await.unwrap().unwrap().text, PROMPT);
+        let build = tabs.entries[1].app_mut();
+        build.send(PROMPT.into()).unwrap();
+        let answer = build.next().await.unwrap().unwrap().text;
+        assert_eq!(answer.contains(OUTPUT), visible);
+        assert_eq!(answer.contains(command), visible);
+        assert!(answer.ends_with(PROMPT));
+        assert_eq!(build.state.session.messages()[0].user_text(), Some(PROMPT));
+        build.send(PROMPT.into()).unwrap();
+        assert_eq!(build.next().await.unwrap().unwrap().text, PROMPT);
+        tabs.shutdown().await.unwrap();
+    }
+
     pub(super) async fn echo_tabs() -> (PluginHost, TempDir, Tabs) {
         fixture_tabs(ECHO, &["read"]).await
     }
@@ -2932,7 +3018,7 @@ maki.agent.register({
                 project::resolve_noninteractive(cwd, TrustMode::Session).project_config,
                 host.plugin_rules(),
             )),
-            instructions: &Default::default(),
+            config: &Default::default(),
             max_log_bytes: 0,
             timeouts: Default::default(),
             policy: &ModelPolicy::default(),
@@ -3685,7 +3771,7 @@ maki.agent.register({
                 Vec::new()
             },
             permissions: tab.permissions.clone(),
-            instructions: &Default::default(),
+            config: &Default::default(),
             max_log_bytes: 0,
             timeouts: Default::default(),
             policy: &ModelPolicy::default(),

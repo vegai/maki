@@ -14,7 +14,7 @@ use maki_config::ShellPreference;
 use maki_providers::{Message, shell_command, strip_provider_keys};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::timeout_at;
 
 use super::App;
@@ -72,9 +72,21 @@ pub(crate) enum ShellEvent {
     },
 }
 
+pub(crate) struct ShellEvents {
+    pub tx: UnboundedSender<ShellEvent>,
+    pub rx: UnboundedReceiver<ShellEvent>,
+}
+
+impl Default for ShellEvents {
+    fn default() -> Self {
+        let (tx, rx) = unbounded_channel();
+        Self { tx, rx }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ShellState {
-    cancel_triggers: Vec<CancelTrigger>,
+    cancel: Option<CancelTrigger>,
     pending_results: Vec<Message>,
     id_counter: u64,
     active_ids: HashSet<String>,
@@ -100,12 +112,14 @@ impl ShellState {
         self.active_ids.remove(id);
     }
 
-    pub fn add_trigger(&mut self, trigger: CancelTrigger) {
-        self.cancel_triggers.push(trigger);
+    pub fn cancel_token(&mut self) -> CancelToken {
+        self.cancel
+            .get_or_insert_with(|| CancelToken::new().0)
+            .token()
     }
 
     pub fn cancel_all(&mut self) {
-        for trigger in self.cancel_triggers.drain(..) {
+        if let Some(trigger) = self.cancel.take() {
             trigger.cancel();
         }
     }
@@ -116,6 +130,21 @@ impl ShellState {
 
     pub fn drain_results(&mut self) -> Vec<Message> {
         std::mem::take(&mut self.pending_results)
+    }
+
+    pub(crate) fn cli_prompt(&self, prompt: String) -> String {
+        if self.pending_results.is_empty() {
+            return prompt;
+        }
+        let mut text = String::new();
+        for result in &self.pending_results {
+            if let Some(output) = result.user_text() {
+                text.push_str(output);
+                text.push_str("\n\n");
+            }
+        }
+        text.push_str(&prompt);
+        text
     }
 }
 

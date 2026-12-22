@@ -1183,7 +1183,15 @@ impl App {
             }
         }
         if self.is_cli() && !matches!(sending, Sending::Nothing | Sending::Exit) {
-            return self.send_cli_input(caller);
+            if matches!(sending, Sending::Shell(_))
+                && caller.is_none()
+                && self.input_box.buffer.writers().is_empty()
+                && self.supports_shell()
+            {
+                self.check_trust().map_err(|error| error.to_string())?;
+            } else {
+                return self.send_cli_input(caller);
+            }
         }
         let sub = if matches!(sending, Sending::AuthRetry) {
             Submission::default()

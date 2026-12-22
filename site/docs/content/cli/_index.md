@@ -338,9 +338,12 @@ When both modes confirm the same model, Maki can attach the most recent
 completed exchange to your next prompt. Use `/handoff` to see the quote
 or `/handoff clear` to remove it. See [mode context](/docs/context/#cli-model-sessions).
 
-Press Ctrl+H to see the shortcuts available in this tab. The `!` and
-`!!` shell shortcuts are unavailable with CLI models. If you enter one,
-Maki keeps it in the editor without running it or sending it to the model.
+Press Ctrl+H to see the shortcuts available in this tab. In Build with
+[Maki project tools](#maki-project-tools), type `!git status` to run a
+command yourself. Maki runs it on the host immediately. The next prompt
+in this tab includes the command and its output once it finishes.
+Use `!!git status` to keep both local. In Plan, private copies and folders
+with reviewed deletions, Maki leaves shell commands in the editor.
 
 Choosing a model while in Plan keeps you in Plan. Selecting a different
 CLI model opens a new conversation. Use `/sessions` to return to a specific

@@ -209,7 +209,7 @@ mod tests {
     use crate::app::{INPUT_CHANGED_UNSENT, TYPE_IT_YOURSELF};
     use crate::components::command::USER_ONLY_SUFFIX;
     use crate::components::input::{INPUT_NOT_LIVE_ERR, STALE_VERSION_ERR, SUBMIT_NOT_LIVE_ERR};
-    use crate::external::tests::{echo_tabs, paste_and_enter};
+    use crate::external::tests::{code_tabs, direct_tabs, echo_tabs, paste_and_enter};
     use crate::external::{Command, ConnectionState};
     use crate::text_buffer::test_support::{mark_ranges, text_edit};
 
@@ -309,11 +309,15 @@ mod tests {
         tabs.shutdown().await.unwrap();
     }
 
-    #[test_case("!git diff"; "shared_shell")]
-    #[test_case("  !! echo private"; "private_shell")]
+    #[test_case("!git diff", true; "plan")]
+    #[test_case("  !! echo private", false; "private_build")]
     #[tokio::test]
-    async fn shell_input_stays_in_the_editor(text: &str) {
-        let (_host, _dir, mut tabs) = echo_tabs().await;
+    async fn shell_input_stays_in_the_editor(text: &str, plan: bool) {
+        let (_host, _dir, mut tabs) = if plan {
+            echo_tabs().await
+        } else {
+            code_tabs().await
+        };
         paste_and_enter(&mut tabs, text);
         let tab = tabs.entries[0].app();
         assert_eq!(tab.status_bar.flash_text(), Some(NO_SHELL));
@@ -342,7 +346,7 @@ mod tests {
     #[test_case("exit"; "exit")]
     #[tokio::test]
     async fn neither_submit_nor_typed_enter_runs_plugin_commands(text: &str) {
-        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let (_host, _dir, mut tabs) = direct_tabs().await;
         let err = tabs
             .focused_app()
             .prompt_cli(text.into(), &caller())
@@ -355,7 +359,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, PROMPTS_ONLY);
         tabs.input(Event::Key(KeyCode::Enter.into()));
-        let tab = tabs.entries[0].app();
+        let tab = tabs.entries[tabs.current_index()].app();
         let reason = tab.status_bar.flash_text().unwrap();
         assert!(reason.contains(PLUGIN), "{reason}");
         if text.trim().starts_with('/') {

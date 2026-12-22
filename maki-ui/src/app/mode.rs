@@ -201,7 +201,7 @@ impl App {
     }
 
     pub(crate) fn is_bash_input(&self) -> bool {
-        !self.is_cli() && self.input_box.buffer.value().starts_with('!')
+        self.input_box.buffer.value().starts_with('!') && self.supports_shell()
     }
 
     pub(super) fn effective_mode_color(&self) -> Color {

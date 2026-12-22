@@ -447,6 +447,7 @@ impl App {
         let scope = if self.is_cli() {
             HelpScope::Cli {
                 can_switch: self.cli_can_switch(),
+                shell: self.supports_shell(),
             }
         } else {
             HelpScope::Native

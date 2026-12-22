@@ -72,7 +72,7 @@ use crate::agent::{
     shared_queue::{Compaction, QueueItem, QueuedInput},
 };
 use crate::app::mode::Mode;
-use crate::app::shell::{ShellEvent, spawn_shell};
+use crate::app::shell::{ShellEvent, ShellEvents, spawn_shell};
 use crate::app::tasks::TaskWatch;
 use crate::app::{
     App, AppServices, Attention, Msg, Notification, QueuedMessage, SessionState, SubmitOutcome,
@@ -513,8 +513,7 @@ fn parse_mode(mode: &str) -> Result<Mode, String> {
 pub(crate) struct SessionRuntime {
     pub(crate) app: App,
     handles: AgentHandles,
-    shell_tx: UnboundedSender<ShellEvent>,
-    shell_rx: UnboundedReceiver<ShellEvent>,
+    shell: ShellEvents,
     last_tasks: TaskWatch,
     /// This session's model and provider, one cell per runtime and never
     /// shared. The agent loop reads it at the start of every turn, and a
@@ -688,7 +687,7 @@ impl SpawnCtx {
         ExternalProject {
             services: &self.services,
             permissions: Arc::clone(&self.permissions),
-            instructions: &self.config.instructions,
+            config: &self.config,
             agents,
             policy: &self.model_policy,
             timeouts: self.timeouts,
@@ -746,12 +745,10 @@ impl SpawnCtx {
         if resumed {
             app.restore_resumed_session();
         }
-        let (shell_tx, shell_rx) = unbounded_channel::<ShellEvent>();
         SessionRuntime {
             app,
             handles,
-            shell_tx,
-            shell_rx,
+            shell: ShellEvents::default(),
             last_tasks: TaskWatch::default(),
             slot: cell,
             base: slot,
@@ -1599,29 +1596,31 @@ async fn answered<T>(task: &mut Option<AbortOnDropHandle<T>>) -> Option<T> {
 async fn session_wake(sessions: &mut [Runtime]) -> Wake {
     let mut waits: Vec<LocalBoxFuture<'_, Wake>> = Vec::with_capacity(sessions.len() * 2);
     for (i, rt) in sessions.iter_mut().enumerate() {
-        match rt {
-            Runtime::External(rt) => waits.push(Box::pin(async move {
-                tokio::select! {
-                    result = rt.app.next_progress() => Wake::Progress(result),
-                    envelope = next_or_pending(&mut rt.restores) => {
-                        rt.app.update(Msg::Agent(Box::new(envelope)));
-                        Wake::Repaint
+        let shell = match rt {
+            Runtime::External(rt) => {
+                let (app, restores) = (&mut rt.app, &mut rt.restores);
+                waits.push(Box::pin(async move {
+                    tokio::select! {
+                        result = app.next_progress() => Wake::Progress(result),
+                        envelope = next_or_pending(restores) => {
+                            app.update(Msg::Agent(Box::new(envelope)));
+                            Wake::Repaint
+                        }
                     }
-                }
-            })),
+                }));
+                &mut rt.shell
+            }
             Runtime::Native(rt) => {
-                let (agent_rx, shell_rx) = (&mut rt.handles.agent_rx, &mut rt.shell_rx);
+                let agent_rx = &mut rt.handles.agent_rx;
                 waits.push(Box::pin(async move {
                     Wake::Agent(i, Box::new(next_or_pending(agent_rx).await))
                 }));
-                waits.push(Box::pin(async move {
-                    match shell_rx.recv().await {
-                        Some(event) => Wake::Shell(i, event),
-                        None => pending().await,
-                    }
-                }));
+                &mut rt.shell
             }
-        }
+        };
+        waits.push(Box::pin(async move {
+            Wake::Shell(i, next_or_pending(&mut shell.rx).await)
+        }));
     }
     if waits.is_empty() {
         return pending().await;
@@ -1681,6 +1680,7 @@ fn spawn_model_fetch(policy: Arc<ModelPolicy>) -> BackgroundModels {
 
 pub(crate) struct Ui<'a> {
     pub services: &'a AppServices,
+    pub config: &'a AgentConfig,
     pub tabs: &'a mut Tabs,
     pub state: &'a mut UiState,
     pub input: &'a mut InputReader,
@@ -1862,6 +1862,19 @@ pub(crate) trait Workspace {
         for action in actions {
             let mut ui = self.ui();
             match action {
+                Action::ShellCommand {
+                    id,
+                    command,
+                    visible,
+                } => {
+                    let rt = &mut ui.tabs.entries[index];
+                    let tx = match rt {
+                        Runtime::Native(rt) => rt.shell.tx.clone(),
+                        Runtime::External(rt) => rt.shell.tx.clone(),
+                    };
+                    let cancel = rt.app_mut().shell.cancel_token();
+                    spawn_shell(command, id, visible, tx, cancel, ui.config.clone());
+                }
                 Action::PreparePack(command) => ui.start_pack(index, command),
                 Action::ChangeDirectory(path) => {
                     ui.tabs.request(ExternalCommand::ChangeDirectory(path))
@@ -1926,6 +1939,7 @@ pub(crate) trait Workspace {
                 }
                 self.next_focus();
             }
+            Wake::Shell(i, event) => self.tabs().entries[i].app_mut().handle_shell_event(event),
             Wake::Progress(progress) => return Ok(!self.tabs().should_exit(progress)?),
             Wake::Repaint => {}
             other => return self.backend_wake(other),
@@ -2300,6 +2314,7 @@ impl Workspace for EventLoop<'_> {
     fn ui(&mut self) -> Ui<'_> {
         Ui {
             services: &self.ctx.services,
+            config: &self.ctx.config,
             state: &mut self.state,
             tabs: &mut self.tabs,
             input: &mut self.input,
@@ -2446,6 +2461,7 @@ impl Workspace for EventLoop<'_> {
             Wake::Input(None) => return Err(eyre!("terminal input reader stopped")),
             Wake::Action(action) => self.handle_ui_action(action),
             Wake::Repaint
+            | Wake::Shell(..)
             | Wake::Input(Some(_))
             | Wake::Pack(_)
             | Wake::Progress(_)
@@ -2453,10 +2469,6 @@ impl Workspace for EventLoop<'_> {
                 unreachable!("handled by dispatch_wake")
             }
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
-            Wake::Shell(i, event) => self.tabs.entries[i]
-                .native_mut()
-                .app
-                .handle_shell_event(event),
             Wake::Warn(warning) => self.tabs.focused_app().queue_flash(warning),
             Wake::ModelsDiscovered => self.rebuild_models(),
             Wake::SlotBuilt(landed) => self.land_slot(landed),
@@ -3140,23 +3152,6 @@ impl<'t> EventLoop<'t> {
                         enabled,
                     });
             }
-            Action::ShellCommand {
-                id,
-                command,
-                visible,
-            } => {
-                let rt = self.tabs.entries[idx].native_mut();
-                let (trigger, cancel) = CancelToken::new();
-                rt.app.shell.add_trigger(trigger);
-                spawn_shell(
-                    command,
-                    id,
-                    visible,
-                    rt.shell_tx.clone(),
-                    cancel,
-                    self.ctx.config.clone(),
-                );
-            }
             Action::Btw(question) => {
                 let rt = self.tabs.entries[idx].native_mut();
                 let slot = rt.slot.load_full();
@@ -3164,6 +3159,7 @@ impl<'t> EventLoop<'t> {
                     .start_btw(question, Arc::clone(&slot.provider), slot.model.clone());
             }
             Action::PreparePack(_)
+            | Action::ShellCommand { .. }
             | Action::EditInputInEditor
             | Action::Suspend
             | Action::OpenUrl(_)

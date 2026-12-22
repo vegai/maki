@@ -66,7 +66,7 @@ pub(super) async fn run(
         services: &services,
         permissions,
         agents,
-        instructions: &config.agent.instructions,
+        config: &config.agent,
         policy: &config.provider.model_policy,
         timeouts: Timeouts::from(&config.provider),
         max_log_bytes: config.storage.max_log_bytes,
