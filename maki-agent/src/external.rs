@@ -39,6 +39,7 @@ pub struct Descriptor {
     pub selectable: bool,
     pub unlisted: bool,
     pub sandbox_checks: bool,
+    pub project_tools: bool,
     pub inline_review: bool,
     pub model_alias: Option<String>,
     pub model_label: Option<String>,
@@ -66,7 +67,7 @@ impl Descriptor {
         permissions: &PermissionManager,
         profile: &str,
     ) -> Result<(), String> {
-        permissions.check_external_workspace(profile == CODE)?;
+        permissions.check_external_workspace(profile == CODE && !self.project_tools)?;
         self.check_profile_scope(permissions, profile)
     }
 
@@ -193,6 +194,13 @@ pub enum Decision {
 #[derive(Debug)]
 pub enum Event {
     Progress(Progress),
+    ToolPermission {
+        id: String,
+        tool: ToolKey,
+        scopes: Vec<String>,
+        reason: Option<String>,
+        reply: mpsc::UnboundedSender<String>,
+    },
     Permission {
         tool_id: String,
         action: String,

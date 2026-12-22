@@ -287,8 +287,9 @@ When both tabs confirm the same model, Maki attaches the latest
 completed exchange to your next message in the other mode. You can
 ask Plan for a fix, press Tab and type `Implement that fix`. The
 attachment quotes up to 1 KiB of your request and 3 KiB of the reply.
-It excludes tool rows and drafts. Plan reads the checkout, so it
-cannot see Build edits until you apply them.
+It excludes tool rows and drafts. Plan reads the checkout. It can see
+direct edits as soon as Maki writes them. Edits in a private copy become
+visible only after import.
 
 Use `/handoff` to preview the attachment. Press Esc to close the
 preview and Esc again to clear the attachment, or use `/handoff clear`.
@@ -337,7 +338,11 @@ uses ACP resume. Maki checks the plugin, project, profile, session ID and
 reported settings. Vibe does not confirm the billing account. If the agent
 cannot resume, open a fresh tab with `/model`. Imported history stays local.
 
-Build reconnects to the same private copy, including edits you have
+With [Maki project tools](/docs/cli/#maki-project-tools), Build reads the
+current project files when it reconnects. Switching between private edits
+and direct edits requires a new session.
+
+In private mode, Build reconnects to the same copy, including edits you have
 yet to apply. It keeps the original baseline. Changes you made in the
 checkout since then can cause conflicts at import. The plugin checks
 the copy, Git data and CLI conversation before reconnecting. A busy,

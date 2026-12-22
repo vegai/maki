@@ -993,6 +993,7 @@ mod tests {
             profiles: vec![identity.profile.clone()],
             selectable,
             sandbox_checks: false,
+            project_tools: false,
             display_name: String::new(),
             model_alias: None,
             inline_review: false,

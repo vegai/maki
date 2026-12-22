@@ -30,7 +30,7 @@ const UNAVAILABLE: &str = "Read-only research is unavailable or declined. Do not
 const FAILED: &str = "Research did not finish. Do not retry.";
 
 pub(super) struct Parent {
-    session: MakiId,
+    pub(super) session: MakiId,
     instructions: Arc<str>,
 }
 

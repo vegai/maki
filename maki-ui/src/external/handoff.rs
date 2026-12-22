@@ -79,7 +79,15 @@ impl App {
         {
             return None;
         }
-        let scope = if self.profile() == CODE {
+        let scope = if self
+            .state
+            .cli()
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.project_tools)
+        {
+            "Check the current project files before making changes."
+        } else if self.profile() == CODE {
             "Build worked on a private copy. Check which edits have reached the checkout."
         } else {
             "Plan read the checkout. The private copy may differ."

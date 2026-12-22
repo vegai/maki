@@ -1,3 +1,4 @@
+mod project;
 mod research;
 
 use std::collections::{HashMap, HashSet};
@@ -13,8 +14,8 @@ use maki_agent::external::{
 };
 use maki_agent::permissions::{PermissionCheck, PermissionManager};
 use maki_agent::tools::{
-    BASH_TOOL_NAME, BackgroundFor, CODE_EXECUTION_TOOL_NAME, GLOB_TOOL_NAME, GREP_TOOL_NAME,
-    ToolContext, ToolFilter, ToolRegistry,
+    BASH_TOOL_NAME, BackgroundFor, CODE_EXECUTION_TOOL_NAME, FileAccess, GLOB_TOOL_NAME,
+    GREP_TOOL_NAME, ToolContext, ToolFilter, ToolRegistry,
 };
 use maki_agent::{AgentEvent, AgentSeed, CancelToken, EventSender};
 use maki_config::{
@@ -248,6 +249,7 @@ pub(crate) fn register(
             model_alias,
             inline_review,
             sandbox_checks,
+            project_tools: coding && spec.opt_bool("project_tools").unwrap_or(false),
             task_tool: spec.opt("task_tool")?,
             profile_scopes: spec.opt("profile_scopes")?.unwrap_or_default(),
             name: name.clone(),
@@ -404,6 +406,7 @@ pub(crate) struct Access {
 enum Checks {
     Disabled,
     Tab,
+    Project(Arc<FileAccess>),
     Worker(Mutex<HashSet<String>>),
 }
 
@@ -634,10 +637,15 @@ impl Access {
         {
             return Err(Error::runtime(reason));
         }
+        // Native writes carry scopes. Reads have none, so a read restriction
+        // still needs to stop a provider before it sees the project.
         self.permissions
-            .check_external_tools(edit, &self.registry)
+            .check_external_tools(
+                edit && !matches!(self.checks, Checks::Project(_)),
+                &self.registry,
+            )
             .map_err(Error::runtime)?;
-        if !matches!(self.checks, Checks::Disabled)
+        if matches!(self.checks, Checks::Tab | Checks::Worker(_))
             && !self.permissions.allows_external_checks(&self.registry)
         {
             return Err(Error::runtime(CHECK_RESTRICTED));
@@ -765,6 +773,9 @@ async fn open(lua: &Lua, request: Open, access: &Access) -> Result<(Table, Cance
     ctx.set("cwd", request.cwd)?;
     ctx.set("trusted", true)?;
     ctx.set("interactive", request.interactive)?;
+    if matches!(access.checks, Checks::Project(_)) {
+        ctx.set("project_tools", access.project_tools(lua)?)?;
+    }
     let search = access.search_tools(lua)?;
     ctx.set("code_execution", search.is_some())?;
     ctx.set("search_tools", search)?;
@@ -1046,7 +1057,7 @@ fn turn_table(
     turn.set("tool_locations", true)?;
     turn.set("compaction_updates", true)?;
     #[cfg(target_os = "linux")]
-    {
+    if !matches!(access.checks, Checks::Project(_)) {
         let access = Arc::clone(access);
         let cancel = prompt.cancel.clone();
         let expired = expired.clone();
@@ -1074,6 +1085,9 @@ fn turn_table(
         expired,
         tools: Mutex::default(),
     });
+    if matches!(access.checks, Checks::Project(_)) {
+        project::install(lua, &turn, &permissions)?;
+    }
     if let Some(model) = model
         && access.research_target(lua).is_some()
     {
@@ -1123,7 +1137,9 @@ pub(crate) async fn drive(
     let access = Arc::new(Access {
         parent: request.interactive.then(|| Parent::new(&request)),
         tools: ToolFilter::All,
-        checks: if request.interactive
+        checks: if request.interactive && request.profile == CODE && request.agent.project_tools {
+            Checks::Project(FileAccess::fresh())
+        } else if request.interactive
             && request.profile == CODE
             && request.agent.sandbox_checks
             && request.permissions.allows_external_checks(&registry)

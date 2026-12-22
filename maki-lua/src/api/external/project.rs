@@ -1,0 +1,222 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use maki_agent::agent::tool_dispatch;
+use maki_agent::external::{CODE, Event};
+use maki_agent::tools::{
+    BASH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, CallOrigin, DescriptionContext, EDIT_TOOL_NAME,
+    GLOB_TOOL_NAME, GREP_TOOL_NAME, READ_TOOL_NAME, ToolAudience, ToolFilter, WRITE_TOOL_NAME,
+    execution_ctx,
+};
+use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender};
+use maki_config::Permission;
+use maki_storage::id::MakiId;
+use mlua::{Error, Lua, Result, Table, Value};
+use serde_json::Value as JsonValue;
+use tokio::sync::{Mutex, mpsc::unbounded_channel};
+use tokio::time::timeout;
+
+use super::{
+    Access, AccessScope, Checks, LaunchRestrictions, TurnPermissions, UNAVAILABLE,
+    with_registration,
+};
+use crate::api::util::convert::{json_to_lua, lua_to_json};
+use crate::api::util::pair::{Pair, err_pair};
+
+const READ_TOOLS: &[&str] = &[
+    "list",
+    READ_TOOL_NAME,
+    "index",
+    GLOB_TOOL_NAME,
+    GREP_TOOL_NAME,
+];
+const BUILD_TOOLS: &[&str] = &[
+    CODE_EXECUTION_TOOL_NAME,
+    WRITE_TOOL_NAME,
+    EDIT_TOOL_NAME,
+    BASH_TOOL_NAME,
+];
+const RUN_ID: u64 = 0;
+const STOP_GRACE: Duration = Duration::from_secs(2);
+
+impl Access {
+    fn project_access(&self, lua: &Lua) -> Result<()> {
+        let AccessScope::Registered(agent, profile) = &self.scope else {
+            return Err(Error::runtime(UNAVAILABLE));
+        };
+        if !matches!(self.checks, Checks::Project(_))
+            || profile != CODE
+            || self.parent.is_none()
+            || self.permissions.cwd().as_ref() != &self.cwd
+        {
+            return Err(Error::runtime(UNAVAILABLE));
+        }
+        self.check(lua)?;
+        with_registration(lua, agent, profile, |entry| {
+            if [Permission::FsRead, Permission::FsWrite, Permission::Run]
+                .iter()
+                .all(|p| entry.grants.is_allowed(*p))
+                && !entry.unload.is_cancelled()
+            {
+                Ok(())
+            } else {
+                Err(Error::runtime(UNAVAILABLE))
+            }
+        })
+    }
+
+    fn project_filter(&self, tool: &str) -> ToolFilter {
+        let mut allowed = vec![tool.to_owned()];
+        if tool == CODE_EXECUTION_TOOL_NAME {
+            allowed.extend(
+                READ_TOOLS
+                    .iter()
+                    .filter(|name| self.builtin(name))
+                    .map(|&name| name.to_owned()),
+            );
+        }
+        ToolFilter::Only(allowed)
+    }
+
+    pub(super) fn project_tools(&self, lua: &Lua) -> Result<Table> {
+        self.project_access(lua)?;
+        let tools = lua.create_table()?;
+        let description = DescriptionContext {
+            filter: &self.project_filter(CODE_EXECUTION_TOOL_NAME),
+            audience: ToolAudience::MAIN,
+            workflow: false,
+            mcp: false,
+        };
+        for &name in READ_TOOLS.iter().chain(BUILD_TOOLS) {
+            if self.builtin(name)
+                && (name != CODE_EXECUTION_TOOL_NAME || self.code_execution(lua))
+                && let Some(entry) = self.registry.get(name)
+            {
+                let spec = lua.create_table()?;
+                spec.set("name", name)?;
+                spec.set("description", entry.tool.description(&description).as_ref())?;
+                spec.set("inputSchema", json_to_lua(lua, &entry.tool.schema())?)?;
+                tools.set(name, spec)?;
+            }
+        }
+        Ok(tools)
+    }
+}
+
+pub(super) fn install(lua: &Lua, turn: &Table, permissions: &Arc<TurnPermissions>) -> Result<()> {
+    let owner = Arc::clone(permissions);
+    turn.set(
+        "project_tool",
+        lua.create_async_function(
+            move |lua, (_, id, name, args): (Table, String, String, Table)| {
+                let owner = Arc::clone(&owner);
+                async move {
+                    let input = lua_to_json(&lua, &Value::Table(args))?;
+                    Ok(owner.project_tool(&lua, id, name, input).await)
+                }
+            },
+        )?,
+    )
+}
+
+impl TurnPermissions {
+    async fn project_tool(
+        &self,
+        lua: &Lua,
+        id: String,
+        name: String,
+        input: JsonValue,
+    ) -> Pair<String> {
+        let access = &self.access;
+        let (Some(parent), Checks::Project(files)) = (&access.parent, &access.checks) else {
+            return err_pair(UNAVAILABLE);
+        };
+        if self.cancelled()
+            || !(READ_TOOLS.contains(&name.as_str()) || BUILD_TOOLS.contains(&name.as_str()))
+            || (name == CODE_EXECUTION_TOOL_NAME && !access.code_execution(lua))
+            || !access.builtin(&name)
+            || access.project_access(lua).is_err()
+            || !self.claim(&id)
+        {
+            return err_pair(UNAVAILABLE);
+        }
+        let (events, mut rx) = unbounded_channel();
+        let (respond, answers) = unbounded_channel();
+        let (stop, cancel) = CancelToken::new();
+        let mut ctx = execution_ctx(
+            &AgentMode::Build,
+            &EventSender::new(events, RUN_ID),
+            cancel,
+            Arc::clone(&access.permissions),
+            Arc::clone(files),
+            Some(Arc::new(Mutex::new(answers))),
+            Arc::clone(&access.registry),
+        );
+        ctx.session_id = Some(parent.session.into());
+        ctx.tool_filter = Arc::new(access.project_filter(&name));
+        if let Some(config) = lua.app_data_ref::<LaunchRestrictions>() {
+            ctx.config.rtk = !config.no_rtk;
+            ctx.config.max_output_lines =
+                config.max_output_lines.resolve(ctx.config.max_output_lines);
+            ctx.config.max_output_bytes =
+                config.max_output_bytes.resolve(ctx.config.max_output_bytes);
+        }
+        let call = tool_dispatch::run(
+            MakiId::generate().to_string(),
+            &name,
+            &input,
+            &ctx,
+            CallOrigin::Model,
+        );
+        tokio::pin!(call);
+        let revoked = access.revoked(lua);
+        tokio::pin!(revoked);
+        let forward = async {
+            while let Some(event) = rx.recv().await {
+                if let AgentEvent::PermissionRequest {
+                    id,
+                    tool,
+                    scopes,
+                    reason,
+                } = event.event
+                {
+                    let (reply, mut answers) = unbounded_channel();
+                    if self
+                        .events
+                        .send(Event::ToolPermission {
+                            id,
+                            tool,
+                            scopes,
+                            reason,
+                            reply,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let Some(answer) = answers.recv().await else {
+                        return;
+                    };
+                    if access.project_access(lua).is_err() || respond.send(answer).is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.expired.cancelled() => (),
+            _ = self.cancel.cancelled() => (),
+            _ = &mut revoked => (),
+            _ = forward => (),
+            done = &mut call => {
+                let output = done.output.as_text();
+                return if done.is_error { err_pair(output) } else { (Some(output), None) };
+            }
+        }
+        stop.cancel();
+        let _ = timeout(STOP_GRACE, call).await;
+        err_pair(UNAVAILABLE)
+    }
+}

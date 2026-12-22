@@ -2,6 +2,7 @@ mod common;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fs;
 use std::io::{Read, Write};
 use std::iter;
 use std::net::TcpListener;
@@ -10578,6 +10579,70 @@ fn revoke(permissions: &PermissionManager, tool: &str) {
         tool: ToolKey::native(tool),
         scope: None,
         effect: Effect::Deny,
+    });
+}
+
+#[test_case::test_case("code", true, true; "interactive_build")]
+#[test_case::test_case("read", true, false; "plan")]
+#[test_case::test_case("code", false, false; "headless")]
+fn external_project_tools_are_bound_to_the_turn(profile: &str, interactive: bool, enabled: bool) {
+    const PLUGIN: &str = r#"
+maki.agent.register({
+    name = "fixture", display_name = "Fixture", profiles = {"read", "code"},
+    project_tools = true, sandbox_checks = true, review = function() end,
+    open = function(ctx)
+        local session = {}
+        function session:prompt(turn, expected)
+            local tools = ctx.project_tools
+            assert((tools ~= nil) == (expected == "true"))
+            assert((turn.project_tool ~= nil) == (tools ~= nil))
+            if tools then
+                assert(not ctx.sandbox_checks and not turn.external_source)
+                assert(tools.read and tools.bash and not tools.task)
+                local args = {path = ctx.cwd .. "/visible.txt", limit = 1}
+                assert(not turn:project_tool("read", "read", args))
+                turn:emit({kind="tool", id="read", title="read", state="in_progress"})
+                assert(not turn:project_tool("read", "task", {}))
+                local text = assert(turn:project_tool("read", "read", args))
+                assert(text:find("marker", 1, true))
+                assert(not turn:project_tool("read", "read", args))
+            end
+            return {status="completed", text=expected}
+        end
+        function session:close() return true end
+        function session:cancel() return true end
+        return session
+    end,
+})
+"#;
+    let (_, host) = builtins_host();
+    host.load_source(EXTERNAL_PLUGIN, PLUGIN).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("visible.txt"), "marker").unwrap();
+    let permissions = external_permissions(&host, dir.path());
+    let handle = host.event_handle();
+    runtime().block_on(async {
+        let request = ExternalOpen {
+            stop: CancelToken::none(),
+            interactive,
+            resume_id: None,
+            agent: handle.external_agents().await.unwrap().pop().unwrap(),
+            cwd: permissions.cwd().as_ref().clone(),
+            session: MakiId::generate(),
+            profile: profile.into(),
+            permissions,
+            instructions: String::new(),
+        };
+        let (session, closed) = handle.open_external(request).await.unwrap();
+        let turn = session.prompt(enabled.to_string()).unwrap();
+        let outcome = tokio::time::timeout(ACCESS_TIMEOUT, turn.result)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.text, enabled.to_string());
+        session.close();
+        closed.await.unwrap();
     });
 }
 

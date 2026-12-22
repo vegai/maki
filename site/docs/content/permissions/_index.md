@@ -224,11 +224,11 @@ Toggle YOLO with `/yolo` in the current session. The status bar shows
 Explicit deny rules still apply. Tools without permission scopes run
 without prompting in either mode.
 
-In an interactive [CLI model tab](/docs/cli/#cli-models), YOLO approves
-eligible private edits, sandboxed commands, checks and read-only research
-requests. Each approval covers one request. Plan stays read-only. YOLO
-cannot enable a disabled tool or give the CLI a host shell. **Importing
-changes into your checkout always requires Ctrl+Y.** Commands and checks
+In an interactive [CLI model tab](/docs/cli/#cli-models) with
+[Maki project tools](/docs/cli/#maki-project-tools), YOLO allows eligible
+writes and Bash commands on the host. In a private copy, YOLO approves
+eligible private edits, sandboxed commands and checks. Importing those
+changes still requires Ctrl+Y. Plan stays read-only. Commands and checks
 in a CLI task delegated by a native model still require separate approval.
 Maki rejects `--print --yolo` with CLI models.
 
@@ -340,7 +340,13 @@ The native `acp` tool can delegate work when its plugin and tool permissions
 allow it. A scope such as `acp:vibe:read` controls dispatch. Review any
 returned artifact before approving a separate import.
 
-In an interactive Build tab, Maki checks the project paths reported by
+With [Maki project tools](/docs/cli/#maki-project-tools), each edit and
+Bash command uses Maki's permission checks, session grants and saved
+rules. A deny on a single write path or command leaves other operations
+available. Maki still blocks the session if a read restriction cannot
+be enforced. Built-in read tools do not declare permission scopes.
+
+For private edits, Maki checks the project paths reported by
 the ACP plugin against your file permissions. The built-in project rule
 usually allows edits to the private copy. If the plugin supplies only a
 description, Maki asks for approval unless YOLO is on. Applying changes

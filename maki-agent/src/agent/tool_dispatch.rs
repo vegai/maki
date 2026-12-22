@@ -142,7 +142,10 @@ pub async fn run(
         Some(hook) => hook.filter_input(&id, input).await,
         None => Verdict::Unchanged,
     };
-    if ctx.inference.is_none() && matches!(verdict, Verdict::Replaced(_) | Verdict::Ask { .. }) {
+    if !origin.is_model()
+        && ctx.inference.is_none()
+        && matches!(verdict, Verdict::Replaced(_) | Verdict::Ask { .. })
+    {
         return ToolDoneEvent::error(id, "input hook changed or escalated the reviewed command");
     }
     let (input, ask) = match verdict {

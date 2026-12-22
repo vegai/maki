@@ -329,8 +329,9 @@ controls billing and Vibe can use a configured API provider.
 
 A fresh interactive session opens in **Build** when the project is
 trusted, the plugin supports editing and your permissions allow it.
-Build edits a private copy. [Review the changes](#review-changes) before
-applying them to your checkout. **Plan** is read-only. Press Tab at an
+Build uses a [private copy](#review-changes) by default. You can enable
+[Maki project tools](#maki-project-tools) for direct edits and commands.
+**Plan** is read-only. Press Tab at an
 idle prompt to switch modes. Each mode has its own conversation and draft.
 Switching back returns to the previous one while it remains open.
 When both modes confirm the same model, Maki can attach the most recent
@@ -392,8 +393,8 @@ With [compact tools](#compact-source-tools) and the built-in `task` tool
 enabled, Maki asks you to approve the model and the complete question
 unless [YOLO mode](/docs/permissions/#yolo-mode) is on. Press `Ctrl+Y` to
 approve one request. The worker starts a fresh conversation
-on the same CLI model and reads the checkout. In Build it cannot see
-your private edits. Press `Esc` to cancel the parent and its worker.
+on the same CLI model and reads the checkout. It cannot see edits
+that are still in a private copy. Press `Esc` to cancel the parent and its worker.
 
 Research uses additional tokens. The task row shows the worker count
 when the CLI reports it. Workers cannot delegate again. Set
@@ -457,9 +458,9 @@ arrow keys to select a command and Tab to complete its name. For `/yolo`,
 partial name completes it first. Press Enter again to run it.
 
 Use `/permissions` to review the rules. Toggle [YOLO mode](/docs/permissions/#yolo-mode)
-with `/yolo` to let the CLI edit its private copy, run sandboxed commands
-and request read-only research without stopping for each approval.
-Importing changes into your checkout still requires Ctrl+Y.
+with `/yolo` to skip eligible prompts. With [Maki project tools](#maki-project-tools),
+this includes commands on the host. A private copy still requires Ctrl+Y
+to import changes.
 
 The palette hides `/fork`, `/btw`, `/mcp`, `/workflow` and `/fast` in CLI
 tabs. These commands need a native model. The CLI manages its own context
@@ -557,10 +558,35 @@ load the project's trust settings and plugins.
 See [session recovery](/docs/context/#cli-model-sessions) and
 [headless mode](/docs/headless/#cli-models) for one-shot prompts.
 
+### Maki project tools
+
+Set `native_tools = true` in the global `plugins.acp` options and open a
+new Build tab. Check for **Project files · Maki tools** before sending a
+prompt. Try this in a trusted directory, with or without Git.
+
+> List the files here. Read notes.txt and fix the typo on line 3.
+
+Maki lists, reads and edits the actual files, including untracked files.
+**Edits take effect immediately.** There is no import step. Bash runs on
+the host with your environment and [normal permissions](/docs/permissions/).
+Review commands in the usual prompt. With YOLO on, commands can run
+without prompting. The offline command limits do not apply.
+
+Keep `compact_tools` enabled. Leave `prepare`, `dependencies` and
+`deny_read` empty. Use a CLI version that supports
+[compact source tools](#compact-source-tools). The plugin disables the
+CLI's built-in file and shell tools in this mode. Maki's Python tool
+can call the enabled read and search tools. It cannot run Bash or write
+files through Python.
+
+Plan and delegated tasks keep their existing permissions. Folders listed
+in `inventory_dirs` still use [reviewed deletions](#review-changes).
+Set `native_tools = false` and start a new tab to go back to private copies.
+
 ### Compact source tools
 
 The ACP plugin offers outlines and numbered line reads by default in
-Plan and Build. They require Linux, a Maki build with
+Plan and private Build sessions. They require Linux, a Maki build with
 `maki.workspace.open_source` and a supported CLI. To turn them off, set
 `compact_tools = false` in the global `plugins.acp` options and start a
 new tab or task.
@@ -625,7 +651,7 @@ and [token use](/docs/token-economy/#cli-models).
 
 ### Review changes
 
-The ACP plugin copies files tracked by Git, including local changes. A
+With private edits enabled, the ACP plugin copies files tracked by Git, including local changes. A
 new repository can contain staged files before its first commit. Outside
 Git, a direct editing tab starts empty. It can create new files after
 review and cannot replace existing files. Maki leaves the directory
@@ -664,8 +690,8 @@ code_models = "vibe/*",
 Run `maki models | grep '^vibe/'` to see eligible models. Listing them
 does not start Vibe. If the catalog is missing or expired, open Vibe
 to refresh it and restart Maki. For example, if Flash appears, start it
-with `maki -m vibe/mistral-5-0-flash --yolo`. You still review changes
-before applying them to your checkout.
+with `maki -m vibe/mistral-5-0-flash --yolo`. Check the workspace mode
+first. [Maki project tools](#maki-project-tools) act on your files directly.
 
 To pin a model to its own configuration, set `vibe_read_config` to an
 absolute path outside the project. Create `<vibe_read_config>.d/NAME.toml`

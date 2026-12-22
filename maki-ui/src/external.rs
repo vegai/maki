@@ -495,7 +495,7 @@ impl Project<'_> {
         };
         if let Some(meta) = saved {
             if connection.is_some() {
-                notice = if profile == CODE {
+                notice = if profile == CODE && !agent.project_tools {
                     "Reconnected to private copy".into()
                 } else {
                     "Reconnected".into()
@@ -1999,22 +1999,27 @@ impl App {
     }
 
     pub(crate) fn save_cli_permissions(&mut self) -> Result<()> {
-        let yolo = self.permissions.persisted_yolo();
-        let rules = rules_to_stored(&self.permissions.session_rules_snapshot());
-        let meta = &self.state.session.meta;
-        if meta.yolo == yolo && meta.session_rules == rules {
-            return Ok(());
-        }
-        let meta = &mut self.state.session_mut().meta;
-        meta.yolo = yolo;
-        meta.session_rules = rules;
-        if !self.state.session.messages().is_empty() {
+        if self.sync_cli_permissions() && !self.state.session.messages().is_empty() {
             self.state.claim.persist(&self.state.session)?;
         }
         Ok(())
     }
 
+    fn sync_cli_permissions(&mut self) -> bool {
+        let yolo = self.permissions.persisted_yolo();
+        let rules = rules_to_stored(&self.permissions.session_rules_snapshot());
+        let meta = &self.state.session.meta;
+        if meta.yolo == yolo && meta.session_rules == rules {
+            return false;
+        }
+        let meta = &mut self.state.session_mut().meta;
+        meta.yolo = yolo;
+        meta.session_rules = rules;
+        true
+    }
+
     fn save(&mut self) -> Result<()> {
+        self.sync_cli_permissions();
         if let Some(connection) = self.state.cli().connection.connected() {
             let choices = connection.session.info().choices;
             if let Some(meta) = &mut self.state.session_mut().meta.external {
@@ -2222,6 +2227,19 @@ impl App {
 
     fn progress(&mut self, event: Event) {
         match event {
+            Event::ToolPermission {
+                id,
+                tool,
+                scopes,
+                reason,
+                reply,
+            } if self.profile() == CODE
+                && !reply.is_closed()
+                && !self.permission_prompt.is_open() =>
+            {
+                self.answer_tx = Some(reply);
+                self.ask_tool_permission(id, tool, scopes, None, reason);
+            }
             Event::Permission {
                 tool_id,
                 action,
@@ -2325,6 +2343,7 @@ impl App {
             }
         }
         self.permission_prompt.close();
+        self.answer_tx = None;
         for row in &mut self.state.cli_mut().tools {
             row.finish(&mut self.chats[0].messages_panel);
         }
@@ -2516,7 +2535,10 @@ impl App {
         } else if cli.turn.is_some() {
             "Working"
         } else if self.queue.is_empty() {
+            let project = cli.agent.as_ref().is_some_and(|agent| agent.project_tools);
             match cli.alternate.as_ref().map(|mode| mode.profile) {
+                Some(CODE) if project => "Ready   Tab for Build",
+                Some(READ) if project => "Ready   Tab for Plan",
                 Some(CODE) => EDIT_HINT,
                 Some(READ) => PLAN_HINT,
                 _ if self.profile() == READ => "Ready   Read only",
@@ -2546,7 +2568,11 @@ impl App {
             && meta.status == "idle"
         {
             let options = &meta.identity.options;
-            if cli.agent.as_ref().is_some_and(|agent| agent.sandbox_checks) {
+            if cli
+                .agent
+                .as_ref()
+                .is_some_and(|agent| agent.sandbox_checks && !agent.project_tools)
+            {
                 let approval = if self.permissions.is_yolo() {
                     ""
                 } else {

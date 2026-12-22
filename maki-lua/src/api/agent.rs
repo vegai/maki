@@ -1722,7 +1722,17 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 /// Use `turn:emit({kind="text", delta=text})` for progress. Return
 /// `{status="completed", text=answer}` for the final message.
 ///
-/// On Linux, pin the workspace with `maki.workspace.open_source`. During a
+/// Set `project_tools = true` only for an interactive Build driver that
+/// disables the provider's own file and command tools. Requires `fs_read`,
+/// `fs_write` and `run`. When `ctx.project_tools` is present, advertise only
+/// the supplied tool names, descriptions and schemas. Announce each tool
+/// with `turn:emit` before calling `turn:project_tool(id, name, args)` once.
+/// It returns text or `nil, error`. Maki runs the tool in the real project
+/// with the session's permissions, including YOLO. A write takes effect
+/// immediately. Keep this mode separate from private copies and checks.
+///
+/// For isolated tools on Linux, pin the workspace with
+/// `maki.workspace.open_source`. During a
 /// prompt, `turn:external_source(handle, {path=path})` returns the file outline
 /// or `nil, error`. Add both `offset` (first line, starting at 1) and `limit`
 /// (1 to 120) for numbered lines. Set `plain = true` on a range for

@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use maki_agent::{AgentEvent, Envelope, SubagentInfo, ToolDoneEvent};
+use maki_config::ToolKey;
 use maki_providers::{TokenUsage, add_cost};
 use maki_storage::sessions::StoredTokenUsage;
 
@@ -413,24 +414,27 @@ impl App {
                 tool,
                 scopes,
                 reason,
-            } => {
-                let project_answers =
-                    ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
-                self.open_prompt(|app| {
-                    app.permission_prompt.push(
-                        id,
-                        tool,
-                        scopes,
-                        subagent_id,
-                        project_answers,
-                        reason,
-                    );
-                });
-            }
+            } => self.ask_tool_permission(id, tool, scopes, subagent_id, reason),
             AgentEvent::AuthRequired => self.park_for_auth(chat_idx),
             event => return Some(event),
         }
         None
+    }
+
+    pub(crate) fn ask_tool_permission(
+        &mut self,
+        id: String,
+        tool: ToolKey,
+        scopes: Vec<String>,
+        subagent_id: Option<String>,
+        reason: Option<String>,
+    ) {
+        let project_answers =
+            ProjectAnswers::new(self.permissions.project_is_trusted(), &self.trust);
+        self.open_prompt(|app| {
+            app.permission_prompt
+                .push(id, tool, scopes, subagent_id, project_answers, reason);
+        });
     }
 
     fn park_for_auth(&mut self, chat_idx: usize) {
