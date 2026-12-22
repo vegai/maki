@@ -72,16 +72,19 @@ pub struct BuiltinCommand {
 
 pub(crate) type CliCommands = &'static [&'static [BuiltinCommand]];
 
+pub(crate) const AGENT_COMMAND: &str = "/agent";
+pub(crate) const COMPACT_COMMAND: &str = "/compact";
+pub(crate) const CONTEXT_COMMAND: &str = "/context";
+pub(crate) const EXIT_COMMAND: &str = "/exit";
+pub(crate) const HELP_COMMAND: &str = "/help";
+pub(crate) const MODEL_COMMAND: &str = "/model";
+pub(crate) const NEW_COMMAND: &str = "/new";
+pub(crate) const THEME_COMMAND: &str = "/theme";
+pub(crate) const USAGE_COMMAND: &str = "/usage";
+
 pub(crate) fn requires_native_model(name: &str) -> bool {
     matches!(name, "/fork" | "/btw" | "/mcp" | "/workflow" | "/fast")
 }
-
-pub(crate) const EXIT_COMMAND: &str = "/exit";
-pub(crate) const HELP_COMMAND: &str = "/help";
-pub(crate) const THEME_COMMAND: &str = "/theme";
-pub(crate) const EXIT: BuiltinCommand = view_command(EXIT_COMMAND, "Exit the application");
-pub(crate) const HELP: BuiltinCommand = view_command(HELP_COMMAND, "Show keybindings");
-pub(crate) const THEME: BuiltinCommand = view_command(THEME_COMMAND, "Switch color theme");
 
 const fn view_command(name: &'static str, description: &'static str) -> BuiltinCommand {
     BuiltinCommand {
@@ -93,33 +96,24 @@ const fn view_command(name: &'static str, description: &'static str) -> BuiltinC
     }
 }
 
-pub(crate) const LEGACY_AGENT: BuiltinCommand = BuiltinCommand {
-    name: "/agent",
+const LEGACY_AGENT: BuiltinCommand = BuiltinCommand {
+    name: AGENT_COMMAND,
     description: "Use /model to choose a model",
     max_args: 2,
     bang: false,
     plugin_access: PluginAccess::UserOnly,
 };
-pub(crate) const MODEL_PICKER: BuiltinCommand = BuiltinCommand {
-    name: "/model",
-    description: "Switch model",
-    max_args: 1,
-    bang: false,
-    plugin_access: CHANGES_SETTINGS,
-};
-pub(crate) const USAGE: BuiltinCommand = view_command("/usage", "Show token usage breakdown");
-pub(crate) const QUEUE: BuiltinCommand = view_command("/queue", "Remove items from queue");
 
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
-        name: "/compact",
+        name: COMPACT_COMMAND,
         description: COMPACT_DESCRIPTION,
         max_args: usize::MAX,
         bang: false,
         plugin_access: SUBMITS_PROMPT,
     },
     BuiltinCommand {
-        name: "/new",
+        name: NEW_COMMAND,
         description: "Start a new session (! stops background tasks)",
         max_args: 0,
         bang: true,
@@ -132,25 +126,19 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         bang: false,
         plugin_access: WRITES_SESSION,
     },
-    HELP,
-    USAGE,
-    QUEUE,
-    MODEL_PICKER,
-    THEME,
+    view_command(HELP_COMMAND, "Show keybindings"),
+    view_command(USAGE_COMMAND, "Show token usage breakdown"),
+    view_command("/queue", "Remove items from queue"),
     BuiltinCommand {
-        name: "/mcp",
-        description: "Configure MCP servers",
-        max_args: 0,
+        name: MODEL_COMMAND,
+        description: "Switch model",
+        max_args: 1,
         bang: false,
-        plugin_access: PluginAccess::Open,
+        plugin_access: CHANGES_SETTINGS,
     },
-    BuiltinCommand {
-        name: "/login",
-        description: "Authenticate with an LLM provider",
-        max_args: 0,
-        bang: false,
-        plugin_access: PluginAccess::Open,
-    },
+    view_command(THEME_COMMAND, "Switch color theme"),
+    view_command("/mcp", "Configure MCP servers"),
+    view_command("/login", "Authenticate with an LLM provider"),
     BuiltinCommand {
         name: "/cd",
         description: "Change working directory",
@@ -180,7 +168,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         plugin_access: CHANGES_SETTINGS,
     },
     BuiltinCommand {
-        name: "/context",
+        name: CONTEXT_COMMAND,
         description: "Show or cap the context window (N: this session, model N: this model, default: clear)",
         max_args: 2,
         bang: false,
@@ -193,7 +181,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         bang: false,
         plugin_access: CHANGES_SETTINGS,
     },
-    EXIT,
+    view_command(EXIT_COMMAND, "Exit the application"),
     BuiltinCommand {
         name: "/reload",
         description: "Reload plugins and config (! stops background tasks)",
@@ -413,10 +401,10 @@ impl CommandPalette {
                     if matches!(
                         cmd.name.as_str(),
                         "/yolo"
-                            | "/usage"
+                            | USAGE_COMMAND
                             | "/close"
                             | EXIT_COMMAND
-                            | "/compact"
+                            | COMPACT_COMMAND
                             | "/apply"
                             | "/discard"
                     ) && input.value().split_whitespace().next() != Some(&cmd.name)
@@ -573,7 +561,7 @@ impl CommandPalette {
             let cmd_item = &item.data;
             let col = &item.matcher_columns[0];
 
-            let exact_only = cmd_item.name == LEGACY_AGENT.name
+            let exact_only = cmd_item.name == AGENT_COMMAND
                 || (self.cli_commands.is_some() && requires_native_model(&cmd_item.name));
             if exact_only && !typed.eq_ignore_ascii_case(&cmd_item.name) {
                 continue;
@@ -671,8 +659,8 @@ impl CommandPalette {
     fn item_description(&self, m: &Match) -> &str {
         match m.command_type {
             CommandType::Builtin(cmd) if self.cli_commands.is_some() => match cmd.name {
-                "/context" => "Show context and token usage reported by the CLI",
-                "/new" => "Start a new session with this model",
+                CONTEXT_COMMAND => "Show context and token usage reported by the CLI",
+                NEW_COMMAND => "Start a new session with this model",
                 name if requires_native_model(name) => "Requires a native model",
                 _ => cmd.description,
             },

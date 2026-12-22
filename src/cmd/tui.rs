@@ -17,7 +17,7 @@ use maki_config::{
     Config, ProjectConfig, install_context_ceiling, load_env_files, load_permissions,
 };
 use maki_lua::{InitFiles, Interaction, PackPlan, PluginHost};
-use maki_providers::model::{EXTERNAL_PREFIX, ExecutionTarget, Model};
+use maki_providers::model::{EXTERNAL_PREFIX, Model};
 use maki_providers::provider::startup_model_specs;
 use maki_providers::spec::Owner;
 use maki_storage::StateDir;
@@ -421,20 +421,6 @@ async fn checked_agents(
     Ok(Some(agents))
 }
 
-fn take_external_model(cli: &mut Cli) -> Result<Option<String>> {
-    let Some(spec) = cli.model.as_deref() else {
-        return Ok(None);
-    };
-    let ExecutionTarget::External { agent, .. } = ExecutionTarget::parse(spec)? else {
-        return Ok(None);
-    };
-    if cli.agent.is_some() {
-        bail!("choose either --agent or --model");
-    }
-    cli.agent = Some(agent.to_owned());
-    Ok(cli.model.take())
-}
-
 pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     let storage = StateDir::resolve().context("resolve data directory")?;
 
@@ -443,9 +429,8 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     // Only the interactive UI can answer an install confirmation or a trust
     // prompt. The other modes refuse the install with its reason and skip
     // untrusted project config with a warning, terminal or not.
-    let headless = cli.print || cli.is_sdk_mode();
-    let can_ask = !headless && io::stdin().is_terminal() && io::stderr().is_terminal();
-    let interaction = if headless {
+    let can_ask = !cli.print && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let interaction = if cli.print {
         Interaction::None
     } else {
         Interaction::Tty
@@ -484,7 +469,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     } else {
         None
     };
-    let mut external_spec = take_external_model(&mut launch.cli)?;
+    let mut external_spec = launch.cli.take_external_model()?;
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut resolved = resume::resolve(&launch.cli, &cwd_str, &storage, external_spec.as_deref())?;
     let mut picked = None;
@@ -534,7 +519,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
             }
             loaded = Some(host);
         }
-        external_spec = take_external_model(&mut launch.cli)?;
+        external_spec = launch.cli.take_external_model()?;
     }
     let cli = &launch.cli;
     let mut external = Default::default();
@@ -699,7 +684,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     // no log to reach either. The TUI shows these in its first generation; a
     // mode that never opens the UI has to report them here or a broken
     // package fails in complete silence.
-    if cli.is_sdk_mode() || cli.print {
+    if cli.print {
         for warning in startup_warnings
             .iter()
             .chain(&provider_scripts::startup_warning())
@@ -790,7 +775,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     let mut handed_over = Vec::new();
     let mut reopen = Reopen::default();
     let mut warnings = startup_warnings;
-    let mut initial_prompt = if cli.agent.as_deref().is_some_and(|name| name != "native") {
+    let mut initial_prompt = if cli.selects_external() {
         None
     } else {
         read_initial_prompt(launch.cli.initial_prompt.take())?
@@ -979,7 +964,7 @@ mod tests {
     fn external_model_keeps_explicit_profile(profile: &str) {
         let mut cli =
             Cli::try_parse_from(["maki", "-m", EXTERNAL_SPEC, "--agent-profile", profile]).unwrap();
-        let selector = take_external_model(&mut cli).unwrap();
+        let selector = cli.take_external_model().unwrap();
         assert_eq!(selector.as_deref(), Some(EXTERNAL_SPEC));
         assert_eq!(cli.agent.as_deref(), Some("fake"));
         assert_eq!(cli.agent_profile.as_deref(), Some(profile));

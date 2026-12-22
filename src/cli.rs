@@ -8,11 +8,15 @@ use color_eyre::eyre::bail;
 use thiserror::Error;
 
 use maki_agent::HostPrompt;
+use maki_agent::external::{CODE, READ};
 use maki_agent::tools::{all_builtin_tool_names, is_builtin_tool};
 use maki_config::AgentConfig;
+use maki_providers::model::ExecutionTarget;
+use maki_storage::sessions::NATIVE_AGENT;
 
 use crate::print::OutputFormat;
 
+const AGENT_MODEL_CONFLICT: &str = "choose either --agent or --model";
 const DEFAULT_BACKGROUND_TIMEOUT_SECS: u64 = 600;
 /// A week. The deadline is an `Instant`, which panics on overflow.
 const MAX_BACKGROUND_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
@@ -108,7 +112,7 @@ pub struct Cli {
     #[arg(long, value_name = "NAME", hide = true)]
     pub agent: Option<String>,
 
-    #[arg(long, hide = true, requires = "driver", value_name = "PROFILE", hide_possible_values = true, value_parser = ["read", "code"])]
+    #[arg(long, hide = true, requires = "driver", value_name = "PROFILE", hide_possible_values = true, value_parser = [READ, CODE])]
     pub agent_profile: Option<String>,
 
     /// Model spec (provider/model-id). Defaults to last used model, then configured default_model, then auto-detected
@@ -271,12 +275,32 @@ fn parse_budget_usd(value: &str) -> Result<f64> {
 }
 
 impl Cli {
+    pub fn selects_external(&self) -> bool {
+        self.agent
+            .as_deref()
+            .is_some_and(|name| name != NATIVE_AGENT)
+    }
+
+    pub fn take_external_model(&mut self) -> Result<Option<String>> {
+        let Some(spec) = self.model.as_deref() else {
+            return Ok(None);
+        };
+        let ExecutionTarget::External { agent, .. } = ExecutionTarget::parse(spec)? else {
+            return Ok(None);
+        };
+        if self.agent.is_some() {
+            bail!(AGENT_MODEL_CONFLICT);
+        }
+        self.agent = Some(agent.to_owned());
+        Ok(self.model.take())
+    }
+
     pub fn check_external(&self) -> Result<()> {
-        if self.print && self.agent_profile.as_deref().is_some_and(|p| p != "read") {
+        if self.print && self.agent_profile.as_deref().is_some_and(|p| p != READ) {
             bail!("external coding requires a qualified sandbox and reviewed import");
         }
         if self.model.is_some() {
-            bail!("choose either --agent or --model");
+            bail!(AGENT_MODEL_CONFLICT);
         }
         self.check_external_switch()
     }

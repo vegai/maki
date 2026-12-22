@@ -10,7 +10,7 @@ use maki_agent::session::{Resumed, StoredSession};
 use maki_providers::model::ExecutionTarget;
 use maki_storage::StateDir;
 use maki_storage::id::{MakiId, SessionRef};
-use maki_storage::sessions::{SessionClaim, SessionError};
+use maki_storage::sessions::{NATIVE_AGENT, SessionClaim, SessionError};
 use maki_ui::OpenSession;
 
 use crate::cli::Cli;
@@ -65,7 +65,7 @@ impl Resolved {
                 .meta
                 .external
                 .as_ref()
-                .map_or("native", |e| e.identity.agent.as_str())
+                .map_or(NATIVE_AGENT, |e| e.identity.agent.as_str())
         });
         if let (Some(name), Some(previous)) = (selected, stored)
             && name != previous
@@ -75,10 +75,10 @@ impl Resolved {
             ));
         }
         match stored.or(selected) {
-            None | Some("native") if cli.agent_profile.is_some() => {
+            None | Some(NATIVE_AGENT) if cli.agent_profile.is_some() => {
                 Err(eyre!("--agent-profile requires an external agent"))
             }
-            None | Some("native") => Ok(None),
+            None | Some(NATIVE_AGENT) => Ok(None),
             Some(name) => {
                 cli.check_external()?;
                 Ok(Some(name.to_owned()))
@@ -265,7 +265,7 @@ pub fn resolve(
     let claim = claim_unused(&id, cli.fork_session, storage)?;
     let session = match StoredSession::read_only(source.reference().id(), storage) {
         Ok(session) => {
-            if cli.agent.as_deref().is_some_and(|name| name != "native") {
+            if cli.selects_external() {
                 return Err(eyre!("cannot copy a session into an external agent"));
             }
             Some(copy(session, &claim, cwd, storage)?)

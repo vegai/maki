@@ -169,20 +169,19 @@ impl App {
         let Some((mut draft, mut writers)) = pending.next() else {
             return;
         };
-        for (text, others) in pending {
+        let mut append = |text: &str, others: &Writers| {
             draft.push('\n');
-            draft.push_str(&text);
+            draft.push_str(text);
             for writer in others.iter() {
                 writers.add(writer);
             }
+        };
+        for (text, others) in pending {
+            append(&text, &others);
         }
         let (unsent, draft_writers) = self.input_box.draft();
         if !unsent.is_empty() {
-            draft.push('\n');
-            draft.push_str(unsent);
-            for writer in draft_writers.iter() {
-                writers.add(writer);
-            }
+            append(unsent, draft_writers);
         }
         self.input_box.discard();
         self.input_box.handle_paste(&draft);

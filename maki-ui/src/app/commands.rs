@@ -4,17 +4,22 @@ use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
+use maki_agent::McpPromptRef;
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::{BuiltinAction, PackCommand, PackPreparation, PluginReach};
 use maki_storage::input_history::InputHistory;
 use maki_storage::paths;
+use maki_storage::sessions::NATIVE_AGENT;
 
 use super::{
     AGENT_BUSY_MSG, App, BTW_USAGE_MSG, COMMAND_DEPTH_MSG, EXIT_COMMAND, FAST_OFF_MSG, FAST_ON_MSG,
     FAST_PENDING_MSG, MAIN_CHAT, MAX_COMMAND_DEPTH, QueuedMessage, UNKNOWN_COMMAND_PREFIX,
     WORKFLOW_OFF_MSG, WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
 };
-use crate::components::command::{HELP_COMMAND, ParsedCommand, THEME_COMMAND, USER_ONLY_SUFFIX};
+use crate::components::command::{
+    AGENT_COMMAND, COMPACT_COMMAND, CONTEXT_COMMAND, HELP_COMMAND, MODEL_COMMAND, NEW_COMMAND,
+    ParsedCommand, THEME_COMMAND, USAGE_COMMAND, USER_ONLY_SUFFIX,
+};
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::{Action, ExitRequest, Status};
 use crate::external::{Command as ExternalCommand, HISTORY_ONLY};
@@ -29,20 +34,21 @@ impl App {
         caller: &PluginReach,
     ) -> Result<String, String> {
         let resolved = self.command_palette.resolve_for_plugin(name, caller)?;
-        if self.is_cli() {
-            if matches!(
-                resolved.as_str(),
-                EXIT_COMMAND | "/usage" | "/compact" | "/new" | "/model"
-            ) {
-                return Err(format!("{resolved}{USER_ONLY_SUFFIX}"));
-            }
-            if self
-                .command_palette
-                .find_custom_command(&resolved)
-                .is_some()
-            {
-                self.check_cli_plugin_prompt()?;
-            }
+        if !self.is_cli() {
+            return Ok(resolved);
+        }
+        if matches!(
+            resolved.as_str(),
+            EXIT_COMMAND | USAGE_COMMAND | COMPACT_COMMAND | NEW_COMMAND | MODEL_COMMAND
+        ) {
+            return Err(format!("{resolved}{USER_ONLY_SUFFIX}"));
+        }
+        if self
+            .command_palette
+            .find_custom_command(&resolved)
+            .is_some()
+        {
+            self.check_cli_plugin_prompt()?;
         }
         Ok(resolved)
     }
@@ -101,11 +107,7 @@ impl App {
                 images: Vec::new(),
             }));
         }
-        let actions = if self.is_cli() {
-            self.cli_command(&cmd).map_err(|error| error.to_string())?
-        } else {
-            None
-        };
+        let actions = self.cli_command(&cmd).map_err(|error| error.to_string())?;
         if lua.is_none() {
             self.clear_command();
         }
@@ -122,8 +124,8 @@ impl App {
     /// handler so an alias cycle keeps counting. 0 when the user typed it.
     pub(super) fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
         match cmd.name.as_str() {
-            "/compact" => {
-                let instructions = (!cmd.args.is_empty()).then(|| cmd.args.clone());
+            COMPACT_COMMAND => {
+                let instructions = (!cmd.args.is_empty()).then_some(cmd.args);
                 if self.status == Status::Streaming {
                     self.queue_compact(instructions);
                     return vec![];
@@ -132,7 +134,7 @@ impl App {
                 vec![Action::Compact(instructions)]
             }
             HELP_COMMAND => self.run_builtin(BuiltinAction::Help),
-            "/usage" => {
+            USAGE_COMMAND => {
                 self.toggle_prompt(self.usage_modal.is_open(), |app| app.usage_modal.toggle());
                 if self.usage_modal.is_open() {
                     vec![Action::RefreshUsage]
@@ -149,24 +151,24 @@ impl App {
                     vec![Action::Btw(question)]
                 }
             }
-            "/new" => self.start_new_session(cmd.bang),
+            NEW_COMMAND => self.start_new_session(cmd.bang),
             "/fork" => self.fork_session(),
             "/queue" => {
                 self.queue.set_focus();
                 vec![]
             }
-            "/agent" if cmd.args.trim() == "native" => vec![],
-            "/agent" => match ExternalCommand::agent(&cmd.args) {
+            AGENT_COMMAND if cmd.args.trim() == NATIVE_AGENT => vec![],
+            AGENT_COMMAND => match ExternalCommand::agent(&cmd.args) {
                 Ok(command) => vec![Action::External(command)],
                 Err(error) => {
                     self.flash(error.to_string());
                     Vec::new()
                 }
             },
-            "/model" if cmd.args.trim().contains('/') => {
+            MODEL_COMMAND if cmd.args.trim().contains('/') => {
                 vec![Action::ChangeModel(cmd.args.trim().into())]
             }
-            "/model" => self.run_builtin(BuiltinAction::ModelPicker),
+            MODEL_COMMAND => self.run_builtin(BuiltinAction::ModelPicker),
             THEME_COMMAND => {
                 self.theme_picker.open();
                 vec![]
@@ -204,7 +206,7 @@ impl App {
                 }
                 vec![]
             }
-            "/context" => self.cmd_context(&cmd.args),
+            CONTEXT_COMMAND => self.cmd_context(&cmd.args),
             "/workflow" => {
                 self.state.workflow = !self.state.workflow;
                 self.flash(
@@ -231,27 +233,26 @@ impl App {
                     }
                 }
             }
-            name if self.command_palette.find_mcp_prompt(name).is_some() => {
-                self.execute_mcp_prompt(name, &cmd.args)
+            name if let Some(prompt) = self.command_palette.find_mcp_prompt(name) => {
+                match prompt.resolve(&cmd.args) {
+                    Ok(prompt) => self.execute_mcp_prompt(cmd, prompt),
+                    Err(usage) => {
+                        self.flash(usage);
+                        vec![]
+                    }
+                }
             }
-            name if self.command_palette.find_lua_command(name).is_some() => {
-                self.run_lua_command(name, cmd.args, depth);
+            name if let Some(lua) = self.command_palette.find_lua_command(name) => {
+                self.lua_event_handle.run_command(
+                    Arc::clone(&lua.plugin),
+                    Arc::clone(&lua.name),
+                    cmd.args,
+                    depth,
+                );
                 vec![]
             }
             _ => vec![],
         }
-    }
-
-    fn run_lua_command(&self, name: &str, args: String, depth: u8) {
-        let Some(lua_cmd) = self.command_palette.find_lua_command(name) else {
-            return;
-        };
-        self.lua_event_handle.run_command(
-            Arc::clone(&lua_cmd.plugin),
-            Arc::clone(&lua_cmd.name),
-            args,
-            depth,
-        );
     }
 
     pub(crate) fn handle_pack_preparation(&mut self, preparation: PackPreparation) -> Vec<Action> {
@@ -268,29 +269,17 @@ impl App {
         }
     }
 
-    fn execute_mcp_prompt(&mut self, name: &str, args: &str) -> Vec<Action> {
-        let resolved = self
-            .command_palette
-            .find_mcp_prompt(name)
-            .unwrap()
-            .resolve(args);
-        let prompt_ref = match resolved {
-            Ok(prompt_ref) => prompt_ref,
-            Err(usage) => {
-                self.flash(usage);
-                return vec![];
-            }
-        };
-        let display_text = if args.trim().is_empty() {
-            name.to_string()
+    fn execute_mcp_prompt(&mut self, cmd: ParsedCommand, prompt: McpPromptRef) -> Vec<Action> {
+        let display_text = if cmd.args.trim().is_empty() {
+            cmd.name
         } else {
-            format!("{name} {args}")
+            format!("{} {}", cmd.name, cmd.args)
         };
         let mut input = self.build_agent_input(&QueuedMessage {
             text: display_text.clone(),
             images: Vec::new(),
         });
-        input.prompt = Some(Box::new(prompt_ref));
+        input.prompt = Some(Box::new(prompt));
 
         if self.status == Status::Streaming {
             self.flash(AGENT_BUSY_MSG.into());

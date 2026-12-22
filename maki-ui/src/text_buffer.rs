@@ -286,9 +286,8 @@ impl Writers {
         {
             Some(index) if writer.first_missing(&self.0[index]).is_none() => {}
             Some(index) => {
-                let mut held = self.0.to_vec();
-                held[index] = held[index].intersect(writer);
-                self.0 = held.into();
+                let held = &mut Arc::make_mut(&mut self.0)[index];
+                *held = held.intersect(writer);
             }
             None => self.0 = self.0.iter().cloned().chain([writer.clone()]).collect(),
         }

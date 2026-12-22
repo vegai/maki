@@ -5,24 +5,22 @@ use color_eyre::eyre::{bail, eyre};
 use maki_lua::UiReply;
 use maki_providers::model::EXTERNAL_PREFIX;
 use maki_storage::id::MakiId;
+use maki_storage::sessions::NATIVE_AGENT;
 use shell_words::split;
 use tokio::sync::oneshot;
 
 use super::{App, CODE, HISTORY_ONLY, READ, ReviewMode, SessionState};
 use crate::components::Action;
 use crate::components::command::{
-    BuiltinCommand, CliCommands, LEGACY_AGENT, MODEL_PICKER, ParsedCommand, PluginAccess,
-    requires_native_model,
+    AGENT_COMMAND, BuiltinCommand, COMPACT_COMMAND, CONTEXT_COMMAND, CliCommands, MODEL_COMMAND,
+    NEW_COMMAND, ParsedCommand, PluginAccess, requires_native_model,
 };
 
-const NEW_SESSION: &str = "/new";
-const AGENT: &str = LEGACY_AGENT.name;
-const MODEL: &str = MODEL_PICKER.name;
+const AGENT_USAGE: &str = "Use /agent <name> [read|code]";
+const REVIEW_FIRST: &str = "Choose changes with /review first";
 const CLOSE: &str = "/close";
 const TOOLS: &str = "/tools";
-const CONTEXT: &str = "/context";
 const HANDOFF: &str = "/handoff";
-pub(super) const COMPACT: &str = "/compact";
 const REVIEW: &str = "/review";
 const CLI_COMMANDS: &[BuiltinCommand] = &[
     command(CLOSE, "Close this tab", 0),
@@ -96,19 +94,19 @@ impl Command {
         let words = split(args)?;
         match words.as_slice() {
             [] => Ok(Self::Agents),
-            [arg] if arg == "native" => Ok(Self::Native),
+            [arg] if arg == NATIVE_AGENT => Ok(Self::Native),
             [arg] if arg.starts_with(EXTERNAL_PREFIX) => Ok(Self::model(arg.clone())),
             [arg] if let Ok(number) = arg.parse() => Ok(Self::Number(number)),
-            [name, ..] if name.starts_with('/') => bail!("Use /agent <name> [read|code]"),
+            [name, ..] if name.starts_with('/') => bail!(AGENT_USAGE),
             [name] => Ok(Self::Open {
                 name: name.clone(),
                 profile: READ.into(),
             }),
-            [name, profile] if matches!(profile.as_str(), READ | "code") => Ok(Self::Open {
+            [name, profile] if matches!(profile.as_str(), READ | CODE) => Ok(Self::Open {
                 name: name.clone(),
                 profile: profile.clone(),
             }),
-            _ => bail!("Use /agent <name> [read|code]"),
+            _ => bail!(AGENT_USAGE),
         }
     }
 
@@ -139,21 +137,24 @@ impl SessionState {
 
 impl App {
     pub(crate) fn cli_command(&mut self, cmd: &ParsedCommand) -> Result<Option<Vec<Action>>> {
+        if !self.is_cli() {
+            return Ok(None);
+        }
         let external = |command| Ok(Some(vec![Action::External(command)]));
         let name = cmd.name.as_str();
         let args = &cmd.args;
         match name {
             TOOLS => self.show_tools(),
-            COMPACT => self.compact(args.clone())?,
+            COMPACT_COMMAND => self.compact(args.clone())?,
             HANDOFF => self.handoff(args)?,
-            CONTEXT if args.is_empty() => self.state.cli_mut().notice = self.cli_context(),
-            CONTEXT => bail!("The CLI manages its context window"),
+            CONTEXT_COMMAND if args.is_empty() => self.state.cli_mut().notice = self.cli_context(),
+            CONTEXT_COMMAND => bail!("The CLI manages its context window"),
             "/yolo" if self.is_cli_history() => bail!(HISTORY_ONLY),
             name if requires_native_model(name) => bail!("{name} needs a native model"),
-            NEW_SESSION => return external(Command::New),
+            NEW_COMMAND => return external(Command::New),
             CLOSE => return external(Command::Close),
-            AGENT => return external(Command::agent(args)?),
-            MODEL if !args.is_empty() && !args.contains('/') => {
+            AGENT_COMMAND => return external(Command::agent(args)?),
+            MODEL_COMMAND if !args.is_empty() && !args.contains('/') => {
                 return external(Command::Configure {
                     id: "model",
                     value: args.clone(),
@@ -180,10 +181,10 @@ impl App {
                 .review
                 .offer
                 .take()
-                .ok_or_else(|| eyre!("Choose changes with /review first"))?,
+                .ok_or_else(|| eyre!(REVIEW_FIRST))?,
             "/discard" if args.is_empty() => {
                 let Some(Command::Review { revision, .. }) = &self.state.cli().review.offer else {
-                    bail!("Choose changes with /review first");
+                    bail!(REVIEW_FIRST);
                 };
                 Command::Discard(revision.clone())
             }

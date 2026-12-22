@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::lock::{Lock, LockError};
 use crate::{StateDir, StorageError, atomic_write, now_epoch, plans};
 
+pub const NATIVE_AGENT: &str = "native";
 pub const EXTERNAL_PREFIX: char = '@';
 const SESSION_VERSION: u32 = 1;
 /// 3: messages write `kind` as a bare tag with `facts` beside it, records a
@@ -496,7 +497,7 @@ impl ExternalMeta {
             && meta.project == cwd
             && Path::new(cwd).is_absolute()
             && !meta.identity.agent.trim().is_empty()
-            && meta.identity.agent != "native"
+            && meta.identity.agent != NATIVE_AGENT
             && !meta.identity.plugin.trim().is_empty()
             && matches!(meta.identity.profile.as_str(), "read" | "code")
     }
@@ -2081,7 +2082,7 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     let (agent, plugin, profile) = match external {
         Some(owner) => (owner.agent, owner.plugin, Some(owner.profile)),
         None if header.v == EXTERNAL_LOG_FORMAT => return None,
-        None => ("native".into(), String::new(), None),
+        None => (NATIVE_AGENT.into(), String::new(), None),
     };
 
     Some(ScannedHeader {

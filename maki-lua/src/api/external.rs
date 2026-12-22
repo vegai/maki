@@ -22,6 +22,7 @@ use maki_providers::catalog_provider_if_available;
 use maki_providers::plugin::is_valid_slug;
 use maki_providers::spec::Owner;
 use maki_storage::id::MakiId;
+use maki_storage::sessions::NATIVE_AGENT;
 #[cfg(target_os = "linux")]
 use mlua::AnyUserData;
 use mlua::{Error, Function, Lua, LuaSerdeExt, RegistryKey, Result, Table, Value};
@@ -57,6 +58,8 @@ const CANCELLED: &str = "cancelled";
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
 const SESSION_CHANGED: &str = "external session changed unexpectedly";
+pub(crate) const EXTERNAL_DEFAULT_SCOPE: &str =
+    "Only global init.lua can select an external default model";
 pub(crate) const MODEL_RESTRICTED: &str =
     "External worker cannot confirm its model under this model policy";
 const UNCONFIRMED_MODEL: &str = "CLI did not confirm the selected model";
@@ -210,7 +213,7 @@ pub(crate) fn register(
     }
     if plugin == ConfigScope::Project.label()
         || !plugin_loading()
-        || name == "native"
+        || name == NATIVE_AGENT
         || !name.starts_with(|c: char| c.is_ascii_lowercase())
         || !name
             .bytes()
@@ -338,9 +341,7 @@ pub(crate) fn startup_alias(
             .app_data_ref::<LaunchRestrictions>()
             .is_some_and(|r| r.project_model)
     {
-        return Err(SessionError::Driver(
-            "Only global init.lua can select an external default model".into(),
-        ));
+        return Err(SessionError::Driver(EXTERNAL_DEFAULT_SCOPE.into()));
     }
     Ok(selector)
 }

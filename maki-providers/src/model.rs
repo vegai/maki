@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use maki_config::ModelPolicy;
 pub use maki_storage::sessions::EXTERNAL_PREFIX;
 use maki_storage::sessions::{
-    Effort, MIN_THINKING_BUDGET, StoredTokenUsage, THINKING_ADAPTIVE, THINKING_OFF,
+    Effort, MIN_THINKING_BUDGET, NATIVE_AGENT, StoredTokenUsage, THINKING_ADAPTIVE, THINKING_OFF,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -60,7 +60,7 @@ impl<'a> ExecutionTarget<'a> {
                 || !part
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-        }) || agent == "native"
+        }) || agent == NATIVE_AGENT
         {
             return Err(ModelError::InvalidFormat);
         }

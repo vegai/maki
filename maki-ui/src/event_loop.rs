@@ -106,7 +106,9 @@ const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const STORAGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DELETE_FOCUSED_ERR: &str = "cannot delete the focused session";
 const NOT_LIVE_ERR: &str = "session not live";
-const MODEL_PENDING_ERR: &str = "Another selection is pending";
+pub(crate) const MODEL_PENDING_ERR: &str = "Another selection is pending";
+pub(crate) const MODEL_BUSY_ERR: &str = "Wait for the current turn before changing models";
+pub(crate) const ACTION_UNAVAILABLE: &str = "Action unavailable for this model";
 const EXTERNAL_INHERIT_ERR: &str = "Cannot inherit an external model for a native session";
 const PACK_PREPARING: &str = "Checking packages...";
 const PACK_BUSY_ERR: &str = "a package command is already running";
@@ -2306,7 +2308,89 @@ impl Workspace for EventLoop<'_> {
     }
 
     async fn command(&mut self, command: &mut ExternalCommand) -> Result<()> {
-        self.external_command(command).await
+        if self.tabs.last_native_tab().is_none() && matches!(command, ExternalCommand::Native) {
+            *command = ExternalCommand::Models;
+        }
+        if self.tabs.run_local(command).await? {
+            return Ok(());
+        }
+        if matches!(
+            command,
+            ExternalCommand::Models | ExternalCommand::Model { .. }
+        ) {
+            if let Some(id) = self.tabs.current_id() {
+                if self.waiting.switching_from(id) {
+                    return Err(eyre!(MODEL_PENDING_ERR));
+                }
+            } else {
+                let app = self.last_native_app();
+                if app.picking.is_some() {
+                    return Err(eyre!(MODEL_PENDING_ERR));
+                }
+                if SessionStatus::of(app) != SessionStatus::Idle
+                    || !app.shell.active_ids().is_empty()
+                {
+                    return Err(eyre!(MODEL_BUSY_ERR));
+                }
+            }
+        }
+        if matches!(command, ExternalCommand::Models) {
+            if let Some(rt) = self.tabs.last_native_tab() {
+                self.ctx
+                    .picker_memory
+                    .record_recent(&rt.app.state.session.model, &self.ctx.model_policy);
+            }
+            let picker = ModelPicker::new(Arc::clone(&self.ctx.available_models))
+                .sharing(Arc::clone(&self.ctx.picker_memory));
+            return self.tabs.show_picker(picker);
+        }
+        command.resolve_alias(|spec| self.ctx.picker_memory.selector(spec).map(str::to_owned));
+        if let ExternalCommand::Model { spec, reply } = command
+            && !spec.starts_with(EXTERNAL_PREFIX)
+        {
+            let (id, _) = self.tabs.idle_session()?;
+            self.wait_for_slot(spec.to_owned(), Wanted::FromExternal(id, reply.take()));
+            return Ok(());
+        }
+        let cwd = self.ctx.permissions.cwd();
+        let same_project = self.ctx.in_launch_project(&cwd);
+        let cwd = cwd.to_string_lossy();
+        if !self.allow_external {
+            return Err(eyre!("CLI models cannot honor these command-line options"));
+        }
+        let navigation = matches!(command, ExternalCommand::Agents);
+        if !same_project && !navigation {
+            return Err(eyre!(
+                "Start Maki in the new project to open a CLI model, or return to the original project for review"
+            ));
+        }
+        if !matches!(self.ctx.trust, TrustState::Trusted) {
+            if same_project && self.ctx.trust.grantable().is_some() {
+                return Err(eyre!(
+                    "CLI models need a trusted folder. Review this project, run /trust and select the model again."
+                ));
+            }
+            return Err(eyre!("Open Maki in a trusted project to use CLI models"));
+        }
+        let agents = if same_project {
+            self.ctx.services.lua_event_handle.external_agents().await?
+        } else {
+            Vec::new()
+        };
+        let project = self.ctx.cli_project(agents);
+        self.tabs
+            .command(
+                &project,
+                &cwd,
+                command,
+                &mut Startup {
+                    terminal: self.terminal,
+                    input: &mut self.input,
+                    stop: &CancelToken::none(),
+                },
+                |spec| self.ctx.remember_pick(spec.to_owned(), spec.to_owned()),
+            )
+            .await
     }
 
     /// Terminal input first, then plugin UI actions, then the rest, so a
@@ -2525,92 +2609,6 @@ impl<'t> EventLoop<'t> {
             _model_fetch_task: bg.task,
             allow_external,
         })
-    }
-
-    async fn external_command(&mut self, command: &mut ExternalCommand) -> Result<()> {
-        if self.tabs.last_native_tab().is_none() && matches!(command, ExternalCommand::Native) {
-            *command = ExternalCommand::Models;
-        }
-        if self.tabs.run_local(command).await? {
-            return Ok(());
-        }
-        if matches!(
-            command,
-            ExternalCommand::Models | ExternalCommand::Model { .. }
-        ) {
-            if let Some(id) = self.tabs.current_id() {
-                if self.waiting.switching_from(id) {
-                    return Err(eyre!(MODEL_PENDING_ERR));
-                }
-            } else {
-                let app = self.last_native_app();
-                if app.picking.is_some() {
-                    return Err(eyre!(MODEL_PENDING_ERR));
-                }
-                if SessionStatus::of(app) != SessionStatus::Idle
-                    || !app.shell.active_ids().is_empty()
-                {
-                    return Err(eyre!("Wait for the current turn before changing models"));
-                }
-            }
-        }
-        if matches!(command, ExternalCommand::Models) {
-            if let Some(rt) = self.tabs.last_native_tab() {
-                self.ctx
-                    .picker_memory
-                    .record_recent(&rt.app.state.session.model, &self.ctx.model_policy);
-            }
-            let picker = ModelPicker::new(Arc::clone(&self.ctx.available_models))
-                .sharing(Arc::clone(&self.ctx.picker_memory));
-            return self.tabs.show_picker(picker);
-        }
-        command.resolve_alias(|spec| self.ctx.picker_memory.selector(spec).map(str::to_owned));
-        if let ExternalCommand::Model { spec, reply } = command
-            && !spec.starts_with(EXTERNAL_PREFIX)
-        {
-            let (id, _) = self.tabs.idle_session()?;
-            self.wait_for_slot(spec.to_owned(), Wanted::FromExternal(id, reply.take()));
-            return Ok(());
-        }
-        let cwd = self.ctx.permissions.cwd();
-        let same_project = self.ctx.in_launch_project(&cwd);
-        let cwd = cwd.to_string_lossy();
-        if !self.allow_external {
-            return Err(eyre!("CLI models cannot honor these command-line options"));
-        }
-        let navigation = matches!(command, ExternalCommand::Agents);
-        if !same_project && !navigation {
-            return Err(eyre!(
-                "Start Maki in the new project to open a CLI model, or return to the original project for review"
-            ));
-        }
-        if !matches!(self.ctx.trust, TrustState::Trusted) {
-            if same_project && self.ctx.trust.grantable().is_some() {
-                return Err(eyre!(
-                    "CLI models need a trusted folder. Review this project, run /trust and select the model again."
-                ));
-            }
-            return Err(eyre!("Open Maki in a trusted project to use CLI models"));
-        }
-        let agents = if same_project {
-            self.ctx.services.lua_event_handle.external_agents().await?
-        } else {
-            Vec::new()
-        };
-        let project = self.ctx.cli_project(agents);
-        self.tabs
-            .command(
-                &project,
-                &cwd,
-                command,
-                &mut Startup {
-                    terminal: self.terminal,
-                    input: &mut self.input,
-                    stop: &CancelToken::none(),
-                },
-                |spec| self.ctx.remember_pick(spec.to_owned(), spec.to_owned()),
-            )
-            .await
     }
 
     fn last_native_app(&mut self) -> &mut App {
@@ -3525,7 +3523,7 @@ impl Ui<'_> {
                 terminal::suspend(self.terminal);
                 self.state.focus.on_resume();
             }
-            _ => app.flash("Action unavailable for this model".into()),
+            _ => app.flash(ACTION_UNAVAILABLE.into()),
         }
     }
 

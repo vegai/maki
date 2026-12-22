@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::time::{timeout, timeout_at};
 
 use crate::agent_autocmd::HostEvent;
+use crate::api::external::EXTERNAL_DEFAULT_SCOPE;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
@@ -506,9 +507,7 @@ impl PluginHost {
                 {
                     return Err(PluginError::Lua {
                         plugin: owner,
-                        source: mlua::Error::runtime(
-                            "Only global init.lua can select an external default model",
-                        ),
+                        source: mlua::Error::runtime(EXTERNAL_DEFAULT_SCOPE),
                     });
                 }
                 if std::mem::take(&mut raw.trust).is_set() {

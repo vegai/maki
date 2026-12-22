@@ -39,7 +39,7 @@ use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::{read_expanded_providers, read_recents};
-use maki_storage::sessions::{ExternalIdentity, ExternalMeta, StoredMode};
+use maki_storage::sessions::{ExternalIdentity, ExternalMeta, NATIVE_AGENT, StoredMode};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
@@ -53,6 +53,7 @@ use crate::OpenSession;
 use crate::app::session_state::rules_to_stored;
 use crate::app::{App, AppServices, Backend, Mode, SessionState};
 use crate::backend::Tui;
+use crate::components::command::{COMPACT_COMMAND, USAGE_COMMAND};
 use crate::components::input::{COMMAND_PREFIX, InputBox, Placeholder, sent_text};
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
@@ -61,8 +62,8 @@ use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Status as UiStatus,
 };
 use crate::event_loop::{
-    PendingFocus, SessionRuntime, SessionStatus, Ui, UiDriver, UiState, Wake, Workspace, drive,
-    persist_pick,
+    ACTION_UNAVAILABLE, MODEL_BUSY_ERR, PendingFocus, SessionRuntime, SessionStatus, Ui, UiDriver,
+    UiState, Wake, Workspace, drive, persist_pick,
 };
 use crate::input::InputReader;
 use crate::present::{Caret, present};
@@ -77,6 +78,8 @@ const ALLOWANCE_UNAVAILABLE: &str = "Allowance unavailable";
 const COMPACT_UNAVAILABLE: &str = "Compaction unavailable for this session";
 const COMPACTING: &str = "Compacting context   Esc cancel";
 const COMPACTED: &str = "Context compacted";
+const MODEL_UNAVAILABLE: &str = "External model unavailable or blocked by policy";
+const MODEL_CANCELLED: &str = "External model selection cancelled";
 const CONTROL_BUSY: &str = "Wait for the current command or press Esc to cancel";
 const PREVIEW_LIMIT: usize = 65536;
 const QUEUE_LIMIT: usize = 16;
@@ -1129,7 +1132,7 @@ impl Tabs {
     fn idle_tab(&self) -> Result<&App> {
         let tab = self.entries[self.focused_index()?].app();
         if tab.cli_working() || tab.state.cli().discard.is_some() || !tab.queue.is_empty() {
-            bail!("Wait for the current turn before changing models");
+            bail!(MODEL_BUSY_ERR);
         }
         Ok(tab)
     }
@@ -1287,7 +1290,7 @@ impl Tabs {
             _ if !app.is_cli() => return Some(action),
             Action::RefreshUsage => app.show_usage(),
             Action::ChangeModel(spec) => self.request(Command::model(spec)),
-            _ => app.flash("Action unavailable for this model".into()),
+            _ => app.flash(ACTION_UNAVAILABLE.into()),
         }
         None
     }
@@ -1338,7 +1341,7 @@ impl Tabs {
                         .is_some_and(|state| state.session.model == expected),
                     _ => state[field] == expected,
                 })
-                .ok_or_else(|| "External model selection cancelled".to_owned())
+                .ok_or_else(|| MODEL_CANCELLED.to_owned())
         }));
         Ok(())
     }
@@ -1404,7 +1407,7 @@ impl Tabs {
                     && a.matches_model(project.policy, &tab.state.session.model)
             })
         {
-            bail!("External model unavailable or blocked by policy");
+            bail!(MODEL_UNAVAILABLE);
         }
         let mut local = tab.open_session();
         local.session.meta.external = None;
@@ -1431,7 +1434,7 @@ impl Tabs {
             })
             .collect::<Vec<_>>();
         names.push(AgentChoice {
-            label: "native".into(),
+            label: NATIVE_AGENT.into(),
             command: Command::Native,
         });
         names.extend(
@@ -1557,7 +1560,7 @@ impl Tabs {
                     .agents
                     .iter()
                     .find(|agent| agent.matches_model(project.policy, spec))
-                    .ok_or_else(|| eyre!("External model unavailable or blocked by policy"))?;
+                    .ok_or_else(|| eyre!(MODEL_UNAVAILABLE))?;
                 let profile = if planning {
                     READ
                 } else {
@@ -1569,7 +1572,7 @@ impl Tabs {
                 {
                     remember(spec);
                 } else if reply.is_some() {
-                    bail!("External model selection cancelled");
+                    bail!(MODEL_CANCELLED);
                 }
             }
             _ => bail!("Unexpected external session command"),
@@ -2141,7 +2144,7 @@ impl App {
 
     fn send_as(&mut self, text: String, writers: Writers) -> Result<()> {
         if let Some(first) = text.split_whitespace().next()
-            && let Some(control) = ["/usage", commands::COMPACT]
+            && let Some(control) = [USAGE_COMMAND, COMPACT_COMMAND]
                 .into_iter()
                 .find(|cmd| first.eq_ignore_ascii_case(cmd))
         {

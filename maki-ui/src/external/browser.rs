@@ -16,7 +16,7 @@ use serde_json::json;
 use super::{App, Command, ConnectionState, HISTORY_ONLY, Project, Tabs};
 use crate::OpenSession;
 use crate::app::AppServices;
-use crate::event_loop::DELETE_FOCUSED_ERR;
+use crate::event_loop::{DELETE_FOCUSED_ERR, MODEL_PENDING_ERR};
 
 impl Tabs {
     pub(crate) async fn run_local(&mut self, command: &Command) -> Result<bool> {
@@ -111,7 +111,7 @@ impl Tabs {
                         "External model switches do not support thinking, fast or context window overrides".into(),
                     ));
                 } else if self.command_pending() || self.overlay_open() {
-                    let _ = reply_tx.send(Err("Another selection is pending".into()));
+                    let _ = reply_tx.send(Err(MODEL_PENDING_ERR.into()));
                 } else {
                     self.request(Command::Model {
                         spec,
@@ -130,7 +130,7 @@ impl Tabs {
                 reply_tx,
             } if self.focus.is_some() => {
                 if self.command_pending() || self.overlay_open() {
-                    let _ = reply_tx.send(Err("Another selection is pending".into()));
+                    let _ = reply_tx.send(Err(MODEL_PENDING_ERR.into()));
                 } else if !self.focused_app().cli_thinking_levels().contains(&value) {
                     let _ = reply_tx.send(Err("Thinking level unavailable for this model".into()));
                 } else {
