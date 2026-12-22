@@ -5,8 +5,8 @@ use maki_agent::agent::tool_dispatch;
 use maki_agent::external::{CODE, Event};
 use maki_agent::tools::{
     BASH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, CallOrigin, DescriptionContext, EDIT_TOOL_NAME,
-    GLOB_TOOL_NAME, GREP_TOOL_NAME, READ_TOOL_NAME, ToolAudience, ToolFilter, WRITE_TOOL_NAME,
-    execution_ctx,
+    GLOB_TOOL_NAME, GREP_TOOL_NAME, READ_TOOL_NAME, ToolAudience, ToolFilter, ToolOutputMode,
+    WRITE_TOOL_NAME, execution_ctx,
 };
 use maki_agent::{AgentEvent, AgentMode, CancelToken, EventSender};
 use maki_config::Permission;
@@ -154,6 +154,7 @@ impl TurnPermissions {
         );
         ctx.session_id = Some(parent.session.into());
         ctx.tool_filter = Arc::new(access.project_filter(&name));
+        ctx.output_mode = ToolOutputMode::Compact;
         if let Some(config) = lua.app_data_ref::<LaunchRestrictions>() {
             ctx.config.rtk = !config.no_rtk;
             ctx.config.max_output_lines =
