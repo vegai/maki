@@ -1267,12 +1267,23 @@ impl Connection<'_> {
         })
     }
 
-    fn validate(&self, expected: &SessionInfo) -> Result<()> {
+    fn validate(&self, driver: &Driver, confirmed: Option<SessionInfo>) -> Result<()> {
         self.access.check(self.lua)?;
-        if (self.resume_id.is_some() && self.resume_id != expected.remote_id)
-            || self.info()? != *expected
+        let current = self.info()?;
+        let mut expected = confirmed.unwrap_or_else(|| driver.info.borrow().clone());
+        // The CLI can revoke fast mode after the SDK checks account eligibility.
+        if current.fast() == Some(false)
+            && expected.fast() == Some(true)
+            && let Some(choice) = expected.choices.get_mut("fast")
+        {
+            choice.current = "off".into();
+        }
+        if (self.resume_id.is_some() && self.resume_id != current.remote_id) || current != expected
         {
             return Err(Error::runtime(SESSION_CHANGED));
+        }
+        if *driver.info.borrow() != current {
+            driver.info.send_replace(current);
         }
         Ok(())
     }
@@ -1285,11 +1296,11 @@ impl Connection<'_> {
                 _ = self.unload.cancelled() => break,
                 _ = self.access.revoked(self.lua) => break,
                 Some(change) = driver.config.recv() => {
-                    let mut expected = driver.info.borrow().clone();
-                    if let Err(err) = self.validate(&expected) {
+                    if let Err(err) = self.validate(driver, None) {
                         let _ = change.reply.send(Err(driver_error(err)));
                         break;
                     }
+                    let mut expected = driver.info.borrow().clone();
                     let result = tokio::select! {
                         biased;
                         _ = driver.close.cancelled() => break,
@@ -1298,11 +1309,10 @@ impl Connection<'_> {
                         result = run_detached(self.lua, self.configure(&change, &expected)) => result,
                     };
                     let result = result.map(|choices| expected.choices = choices);
-                    if let Err(err) = self.validate(&expected) {
+                    if let Err(err) = self.validate(driver, Some(expected)) {
                         let _ = change.reply.send(Err(driver_error(err)));
                         break;
                     }
-                    driver.info.send_replace(expected);
                     let _ = change.reply.send(result.map_err(driver_error));
                     continue;
                 }
@@ -1315,15 +1325,14 @@ impl Connection<'_> {
                 let _ = prompt.result.send(Ok(empty_outcome(Status::Cancelled)));
                 continue;
             }
-            if let Err(err) = self.validate(&driver.info.borrow()) {
+            if let Err(err) = self.validate(driver, None) {
                 let _ = prompt.result.send(Err(driver_error(err)));
                 break;
             }
             let expired = CancellationToken::new();
             let result = run_detached(self.lua, self.prompt_once(&prompt, expired.clone())).await;
             expired.cancel();
-            let result =
-                result.and_then(|outcome| self.validate(&driver.info.borrow()).map(|()| outcome));
+            let result = result.and_then(|outcome| self.validate(driver, None).map(|()| outcome));
             let failed = result.is_err();
             let _ = prompt.result.send(result.map_err(driver_error));
             if failed {

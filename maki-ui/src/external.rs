@@ -2530,6 +2530,10 @@ impl App {
             }
         };
         let advance = outcome.status == Status::Completed && !cancelled;
+        if self.state.fast && self.cli_fast() == Some(false) {
+            self.state.fast = false;
+            self.flash_fast();
+        }
         let preview = self.record_outcome(&outcome, advance);
         if let Err(err) = self.save() {
             self.stop();

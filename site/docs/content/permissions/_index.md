@@ -346,6 +346,12 @@ rules. A deny on a single write path or command leaves other operations
 available. Maki still blocks the session if a read restriction cannot
 be enforced. Built-in read tools do not declare permission scopes.
 
+Open `/mcp` to let this Build tab call configured MCP tools through
+Maki's Python interpreter. Each call follows your
+[MCP tool permissions](#mcp-tool-permissions). A server can access
+files and services outside the project. Its credentials stay with Maki.
+The CLI receives tool names, argument names and results.
+
 For private edits, Maki checks the project paths reported by
 the ACP plugin against your file permissions. The built-in project rule
 usually allows edits to the private copy. If the plugin supplies only a
@@ -357,8 +363,10 @@ The model must support a read-only worker. Maki checks the built-in
 `task` tool and the worker scope. Unless [YOLO mode](#yolo-mode) is on,
 you approve the exact question once, even with a saved tool grant.
 The worker starts on the same CLI model in the trusted checkout. It
-cannot run commands, edit files or delegate again. Plan and Build
-sessions keep their own conversations.
+cannot run commands, edit files or delegate again. In Build with Maki
+project tools, `/workflow` lets Python request the same research tasks
+under the same approval rules. Plan and Build sessions keep their own
+conversations.
 
 ### Compact source tools
 
@@ -372,8 +380,8 @@ The ACP plugin offers Python only when Maki's built-in `code_execution`
 tool is enabled and permitted. Scripts run in the Monty interpreter.
 They can call the checked `read`, `index`, `grep` and `glob` tools,
 including from `gather()`. Each function requires its own built-in tool.
-Scripts cannot open files directly, edit files, run commands or
-access the network. A denied call in `gather()` returns an `[ERROR]`
+In Plan and private Build, scripts cannot open files directly, edit files,
+run commands or access the network. A denied call in `gather()` returns an `[ERROR]`
 string in its own position. Other results stay available.
 
 Claude uses one session-local MCP server over ACP. The adapter opens an
