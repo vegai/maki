@@ -143,6 +143,12 @@ fn fresh_registry() -> Arc<ToolRegistry> {
     Arc::new(ToolRegistry::new())
 }
 
+fn fresh_host() -> (Arc<ToolRegistry>, PluginHost) {
+    let registry = fresh_registry();
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    (registry, host)
+}
+
 fn builtins_host() -> (Arc<ToolRegistry>, PluginHost) {
     builtins_host_with(&PluginsConfig::from_plugins(HashMap::new()))
 }
@@ -2215,8 +2221,7 @@ fn jobwait_and_reattached_callbacks_preserve_timeout_status(
     timeout: &str,
     timed_out: bool,
 ) {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let (reg, host) = fresh_host();
     let session = MakiId::generate();
     let _mailbox = SessionMailbox::register(session);
     let source = format!(
@@ -2280,8 +2285,7 @@ fn jobwait_fires_callbacks_while_waiting() {
 }
 
 fn stdin_probe(name: &str, body: &str) -> String {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let (reg, host) = fresh_host();
     let src = format!(
         r#"maki.api.register_tool({{
             name = "{name}",
@@ -2371,8 +2375,7 @@ fn jobstart_rejects_an_invalid_stdin_value(value: &str) {
 #[cfg(unix)]
 #[test]
 fn chansend_feeds_a_plugin_job_from_a_later_call() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let (reg, host) = fresh_host();
     let src = format!(
         r#"local job
 local seen = {{}}
@@ -7068,8 +7071,7 @@ const SESSION_CLOSED_ERR: &str = "session closed";
 #[test_case::test_case("print('é')", "é"; "stdout_exactly_at_limit")]
 #[test_case::test_case("print('abc')", "stdout byte limit exceeded"; "stdout_counts_newline")]
 fn interpreter_without_a_file_host(python: &str, expected: &str) {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
+    let (reg, host) = fresh_host();
     let src = format!(
         r#"maki.api.register_tool({{
             name = "isolated",
@@ -10264,8 +10266,7 @@ fn external_build_resume_requires_a_dedicated_callback(
     interactive: bool,
     allowed: bool,
 ) {
-    let registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let (registry, host) = fresh_host();
     let dir = tempfile::tempdir().unwrap();
     let mut request = policy_request(&host, dir.path(), fault, true);
     request.profile = "code".into();
@@ -10314,8 +10315,7 @@ fn model_alias_cannot_shadow_another_route(alias: &str) {
 #[test_case::test_case(false; "direct")]
 #[test_case::test_case(true; "resume")]
 fn external_policy_blocks_cached_routes_before_setup(resume: bool) {
-    let registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let (registry, host) = fresh_host();
     let dir = tempfile::tempdir().unwrap();
     let request = policy_request(&host, dir.path(), "", resume);
     let mut ctx = stub_ctx(&AgentMode::Build);
@@ -10352,8 +10352,7 @@ fn external_policy_blocks_cached_routes_before_setup(resume: bool) {
 #[test_case::test_case("cancel", false; "confirmed")]
 #[test_case::test_case("cancel_unclosed", true; "unconfirmed")]
 fn cancelled_setup_closes_late_session(fault: &str, unconfirmed: bool) {
-    let registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let (registry, host) = fresh_host();
     let dir = tempfile::tempdir().unwrap();
     let mut request = policy_request(&host, dir.path(), fault, false);
     let (cancel, stop) = CancelToken::new();
@@ -10412,8 +10411,7 @@ fn rejected_setup_requires_confirmed_shutdown() {
 #[test_case::test_case("switch", false ; "thinking_changed_model")]
 #[test_case::test_case("switch", true ; "thinking_changed_model_after_resume")]
 fn external_identity_failure_stops_before_prompt(fault: &str, resume: bool) {
-    let registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let (registry, host) = fresh_host();
     let dir = tempfile::tempdir().unwrap();
     let request = policy_request(&host, dir.path(), fault, resume);
     let opened = runtime().block_on(host.event_handle().open_external(request));
@@ -10669,8 +10667,7 @@ fn external_turn_revalidates_access(text: &str, expected: Option<&str>, yolo: bo
 #[test_case::test_case(EXTERNAL_WORKER, true; "default_profile_scope")]
 #[test_case::test_case(CUSTOM_READER, true; "default_profile_workspace")]
 fn external_worker_stops_on_revocation(tool: &str, defaulted: bool) {
-    let registry = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+    let (registry, host) = fresh_host();
     let source = if defaulted {
         LIVE_EXTERNAL.split_once("maki.agent.register").unwrap().0
     } else {

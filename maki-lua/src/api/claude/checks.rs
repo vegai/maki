@@ -353,16 +353,20 @@ mod tests {
         );
     }
 
+    fn create_nonregular(path: &Path, device: bool) {
+        if device {
+            symlink("/dev/zero", path).unwrap();
+        } else {
+            mkfifoat(AT_CWD, path, Mode::RUSR | Mode::WUSR).unwrap();
+        }
+    }
+
     #[test_case(false ; "fifo")]
     #[test_case(true ; "device_symlink")]
     fn nonregular_settings_fail_without_waiting(device: bool) {
         let dir = tempdir().unwrap();
         let path = dir.path().join(SETTINGS_FIXTURE);
-        if device {
-            symlink("/dev/zero", &path).unwrap();
-        } else {
-            mkfifoat(AT_CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
-        }
+        create_nonregular(&path, device);
         assert!(file_conflicts(&[path])[0].contains(NOT_A_FILE));
     }
 
@@ -468,11 +472,7 @@ mod tests {
     fn nonregular_git_paths_fail_without_waiting(common: bool, device: bool) {
         let (_dir, tree, path) = worktree_pointer(common);
         fs::remove_file(&path).unwrap();
-        if device {
-            symlink("/dev/zero", &path).unwrap();
-        } else {
-            mkfifoat(AT_CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
-        }
+        create_nonregular(&path, device);
         let error = local_settings_dirs(&tree).unwrap_err();
         assert!(matches!(error, Error::Path { source, .. } if source.to_string() == NOT_A_FILE));
     }

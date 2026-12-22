@@ -124,6 +124,11 @@ impl Query {
         } else {
             return Err(UNAVAILABLE);
         };
+        let flags = if regex.is_some() {
+            READ_FLAGS
+        } else {
+            OFlags::PATH
+        };
         let mut remaining = SCAN_BYTES + 1;
         let mut hits = Hits::default();
         walk(source, &prefix, check, |path, name| {
@@ -135,11 +140,6 @@ impl Query {
             if files.as_ref().is_some_and(|set| !set.is_match(candidate)) {
                 return Ok(false);
             }
-            let flags = if regex.is_some() {
-                READ_FLAGS
-            } else {
-                OFlags::PATH
-            };
             let Ok(file) = source_file(&source.dir, path, flags) else {
                 return Ok(false);
             };
@@ -153,13 +153,14 @@ impl Query {
             let Ok(text) = text else { return Ok(false) };
             for (i, line) in text.lines().enumerate() {
                 check()?;
-                if regex.is_match(line) {
-                    if line.len() > LINE_BYTES as usize {
-                        return Err(TOO_BROAD);
-                    }
-                    if hits.push(format_args!("{path}:{}:{line}", i + 1), self.limit)? {
-                        return Ok(true);
-                    }
+                if !regex.is_match(line) {
+                    continue;
+                }
+                if line.len() > LINE_BYTES as usize {
+                    return Err(TOO_BROAD);
+                }
+                if hits.push(format_args!("{path}:{}:{line}", i + 1), self.limit)? {
+                    return Ok(true);
                 }
             }
             Ok(false)
