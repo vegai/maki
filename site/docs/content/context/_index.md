@@ -334,8 +334,10 @@ the billing account. If the CLI cannot resume, open a fresh tab with
 without reconnecting, run `maki -r ID </dev/null`.
 
 With [Maki project tools](/docs/cli/#maki-project-tools), Build reads the
-current project files when it reconnects. Switching between private edits
-and direct edits requires a new session.
+current project files when it reconnects. New direct Build sessions keep
+their recovery records until you delete the Maki session. Reconnecting
+also requires the matching transcript in the CLI's own storage. Switching
+between private edits and direct edits requires a new session.
 
 In private mode, Build reconnects to the same copy, including edits you have
 yet to apply. It keeps the original baseline. Changes you made in the
