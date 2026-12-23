@@ -521,8 +521,10 @@ If the CLI cannot reconnect, you can still read the saved history.
 Maki rejects a piped prompt in a history-only session.
 
 From an idle Plan or Build tab, use `/new` or press Ctrl+N in the browser
-to start a blank conversation with the same model and mode. The CLI
-starts when you send the first prompt.
+to start a blank conversation with the same model, mode and thinking
+level. Press Up to recall an earlier prompt in the same directory.
+The CLI starts when you send the first prompt. If it rejects the selected
+level, Maki keeps the prompt in the editor. Use `/thinking` to change it.
 
 Plugin keybindings can edit the focused draft, undo and redo changes,
 recall input history and submit plain messages in a connected tab.

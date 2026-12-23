@@ -21,8 +21,8 @@ use color_eyre::eyre::{bail, eyre};
 use color_eyre::{Report, Result};
 use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use maki_agent::external::{
-    CODE, Choices, Descriptor, Event, Fork, Open, Operation, Outcome, Progress, ProjectTools, READ,
-    RESEARCH, Session, SessionError, SessionInfo, Status, Turn, Usage,
+    CODE, Choice, Choices, Descriptor, Event, Fork, Open, Operation, Outcome, Progress,
+    ProjectTools, READ, RESEARCH, Session, SessionError, SessionInfo, Status, Turn, Usage,
 };
 use maki_agent::{
     AgentConfig, CancelToken, Envelope, McpCommand, McpConfigErrors, McpHandle, McpSession,
@@ -150,7 +150,7 @@ fn shutdown_unconfirmed(error: &Report) -> bool {
 
 enum Launch {
     Print,
-    Interactive,
+    Interactive(Option<String>),
     Fork {
         request: Fork,
         original: SessionInfo,
@@ -163,6 +163,10 @@ struct Connection {
 }
 
 impl Connection {
+    fn thinking(&self) -> Option<Choice> {
+        self.session.info().choices.remove("thinking")
+    }
+
     async fn shutdown(self) -> Result<()> {
         self.session.close();
         self.closed
@@ -217,7 +221,7 @@ impl Connection {
 }
 
 enum ConnectionState {
-    Blank,
+    Blank(Option<Choice>),
     Connected(Connection),
     History,
 }
@@ -481,9 +485,10 @@ impl Project<'_> {
         launch: Launch,
     ) -> Result<App> {
         let interactive = !matches!(launch, Launch::Print);
-        let (fork, original) = match launch {
-            Launch::Fork { request, original } => (Some(request), Some(original)),
-            _ => (None, None),
+        let (fork, original, thinking) = match launch {
+            Launch::Fork { request, original } => (Some(request), Some(original), None),
+            Launch::Interactive(thinking) => (None, None, thinking),
+            Launch::Print => (None, None, None),
         };
         let agent = self.agents.iter().find(|a| a.name == name).ok_or_else(|| {
             eyre!("CLI model {name:?} unavailable. Check the plugin and its run permission")
@@ -564,7 +569,20 @@ impl Project<'_> {
                     notice = format!("Forked, {} to switch back", key::SESSIONS.label);
                     Some(connection)
                 }
-                None => Some(connection),
+                None => {
+                    if let Some(level) = thinking
+                        && connection
+                            .thinking()
+                            .is_none_or(|choice| choice.current != level)
+                        && let Err(err) = connection.session.configure("thinking", &level).await
+                    {
+                        connection.shutdown().await?;
+                        bail!(
+                            "Could not set thinking to {level}: {err}. Choose a level with /thinking"
+                        );
+                    }
+                    Some(connection)
+                }
             },
             Ok(None) => None,
             Err(err) if shutdown_unconfirmed(&err) => return Err(err),
@@ -646,13 +664,13 @@ impl Project<'_> {
         Ok(())
     }
 
-    fn blank_tab(&self, open: OpenSession, agent: &Descriptor) -> App {
+    fn blank_tab(&self, open: OpenSession, agent: &Descriptor, thinking: Option<Choice>) -> App {
         App::for_cli(
             open,
             self.services,
             Arc::new(self.permissions.fork()),
             Some(agent.clone()),
-            ConnectionState::Blank,
+            ConnectionState::Blank(thinking),
             "New session".into(),
         )
     }
@@ -797,7 +815,7 @@ impl Project<'_> {
                         stop: &stop,
                     };
                     let Some(first) = self
-                        .open_interactive(*tab, &name, profile, Launch::Interactive, &mut ui)
+                        .open_interactive(*tab, &name, profile, Launch::Interactive(None), &mut ui)
                         .await?
                     else {
                         return Ok(false);
@@ -1494,7 +1512,12 @@ impl Tabs {
             cwd,
             SessionInfo::default(),
         ));
-        Ok(project.blank_tab(local, agent))
+        let mut tab = project.blank_tab(local, agent, source.cli_thinking_choice());
+        if source.state.session.cwd == cwd {
+            tab.input_box
+                .set_history(source.input_box.history().clone());
+        }
+        Ok(tab)
     }
 
     async fn enter_directory(&mut self, project: &Project<'_>, path: &Path) -> Result<()> {
@@ -1521,7 +1544,7 @@ impl Tabs {
         let tab = self.entries[index].app();
         let agent = tab.check_trust()?;
         if sent_text(tab.input_box.buffer.value()).is_empty()
-            || !matches!(tab.state.cli().connection, ConnectionState::Blank)
+            || !matches!(tab.state.cli().connection, ConnectionState::Blank(_))
             || tab.state.session.cwd != cwd
             || !project.agents.iter().any(|a| {
                 same_registration(a, agent)
@@ -1537,7 +1560,7 @@ impl Tabs {
                 local,
                 &tab.state.cli().name,
                 tab.profile(),
-                Launch::Interactive,
+                Launch::Interactive(tab.cli_thinking_choice().map(|choice| choice.current)),
                 ui,
             )
             .await?
@@ -1618,7 +1641,10 @@ impl Tabs {
                 return Ok(());
             }
         }
-        if self.open_selected(project, cwd, &name, profile, ui).await?
+        let thinking = source.cli_thinking_choice().map(|choice| choice.current);
+        if self
+            .open_selected(project, cwd, &name, profile, thinking, ui)
+            .await?
             && let Some(partner) = self.focus
         {
             self.link_modes(index, partner)?;
@@ -1705,7 +1731,8 @@ impl Tabs {
             }
             Command::SwitchMode(id) => return self.switch_mode(project, cwd, *id, ui).await,
             Command::Open { name, profile } => {
-                self.open_selected(project, cwd, name, profile, ui).await?;
+                self.open_selected(project, cwd, name, profile, None, ui)
+                    .await?;
             }
             Command::Model { spec, reply } => {
                 let planning = if self.focus.is_some() {
@@ -1725,7 +1752,7 @@ impl Tabs {
                     agent.default_profile(&project.permissions).unwrap_or(READ)
                 };
                 if self
-                    .open_selected(project, cwd, &agent.name, profile, ui)
+                    .open_selected(project, cwd, &agent.name, profile, None, ui)
                     .await?
                 {
                     remember(spec);
@@ -1744,6 +1771,7 @@ impl Tabs {
         cwd: &str,
         name: &str,
         profile: &str,
+        thinking: Option<String>,
         ui: &mut Startup<'_>,
     ) -> Result<bool> {
         let Some(tab) = project
@@ -1751,7 +1779,7 @@ impl Tabs {
                 OpenSession::fresh("", cwd, &project.services.storage),
                 name,
                 profile,
-                Launch::Interactive,
+                Launch::Interactive(thinking),
                 ui,
             )
             .await?
@@ -2149,6 +2177,15 @@ impl App {
     async fn configure(&mut self, id: &str, value: &str) -> Result<()> {
         if self.cli_working() {
             bail!("Wait for the current turn before changing options");
+        }
+        if id == "thinking"
+            && let ConnectionState::Blank(Some(choice)) = &mut self.state.cli_mut().connection
+        {
+            if !choice.values.iter().any(|level| level == value) {
+                bail!("Thinking level unavailable for this model");
+            }
+            value.clone_into(&mut choice.current);
+            return Ok(());
         }
 
         let session = self.live()?;
@@ -2676,14 +2713,26 @@ impl App {
         self.live().ok()?.info().fast()
     }
 
-    fn cli_thinking_levels(&self) -> Vec<String> {
-        self.live()
-            .ok()
-            .filter(|session| !session.is_closed())
-            .and_then(|session| session.info().choices.remove("thinking"))
-            .filter(|choice| choice.values.contains(&choice.current))
-            .map(|choice| choice.values)
-            .unwrap_or_default()
+    fn cli_thinking_choice(&self) -> Option<Choice> {
+        match &self.state.cli().connection {
+            ConnectionState::Blank(choice) => choice.clone(),
+            ConnectionState::Connected(c) if !c.session.is_closed() => c
+                .thinking()
+                .filter(|choice| choice.values.contains(&choice.current)),
+            _ => None,
+        }
+    }
+
+    fn cli_thinking_value(&self) -> Option<&str> {
+        match &self.state.cli().connection {
+            ConnectionState::Blank(choice) => choice.as_ref().map(|c| c.current.as_str()),
+            _ => self
+                .state
+                .cli_identity()?
+                .options
+                .get("thinking")
+                .map(String::as_str),
+        }
     }
 
     pub(crate) fn cli_model_state(&self) -> Option<Value> {
@@ -2693,8 +2742,9 @@ impl App {
             .and_then(|s| s.split_once('/'))
             .unwrap_or((&identity.plugin, &identity.agent));
         let options: Vec<_> = self
-            .cli_thinking_levels()
+            .cli_thinking_choice()
             .into_iter()
+            .flat_map(|choice| choice.values)
             .map(|name| json!({"name": name, "sends": name}))
             .collect();
         Some(json!({
@@ -2702,8 +2752,8 @@ impl App {
             "provider": provider,
             "id": id,
             "external": true,
-            "thinking": identity.options.get("thinking"),
-            "thinking_shown": identity.options.get("thinking"),
+            "thinking": self.cli_thinking_value(),
+            "thinking_shown": self.cli_thinking_value(),
             "resolved_model": identity.model,
             "context_window": self.usage().and_then(|usage| usage.size),
             "profile": identity.profile,
@@ -2830,11 +2880,7 @@ impl App {
     }
 
     pub(crate) fn cli_thinking_label(&self) -> Option<String> {
-        self.state
-            .cli_identity()?
-            .options
-            .get("thinking")
-            .map(|value| visible(value))
+        self.cli_thinking_value().map(visible)
     }
 
     pub(crate) fn render_cli(
@@ -3043,7 +3089,7 @@ maki.agent.register({
                     "echo",
                     profile,
                     CancelToken::none(),
-                    super::Launch::Interactive,
+                    super::Launch::Interactive(None),
                 )
                 .await
                 .unwrap();
@@ -3078,7 +3124,7 @@ maki.agent.register({
             &AppServices::from_host(&host, &tab.storage, &UiConfig::default(), 100, Vec::new()),
             tab.permissions.clone(),
             tab.state.cli().agent.clone(),
-            ConnectionState::Blank,
+            ConnectionState::Blank(None),
             String::new(),
         );
         let started = mem::replace(tab, blank);

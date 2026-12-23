@@ -71,7 +71,7 @@ impl App {
         if self.pending_handoff().is_some() {
             return Err("Send or clear the pending mode context before plugin submission".into());
         }
-        if matches!(self.state.cli().connection, ConnectionState::Blank) {
+        if matches!(self.state.cli().connection, ConnectionState::Blank(_)) {
             return Err(FIRST_PROMPT.into());
         }
         Ok(())
@@ -114,7 +114,7 @@ impl App {
         writers: Writers,
     ) -> Result<Vec<Action>> {
         check_prompt(&text, &writers)?;
-        if matches!(self.state.cli().connection, ConnectionState::Blank) {
+        if matches!(self.state.cli().connection, ConnectionState::Blank(_)) {
             self.input_box.rewrite_input(&text);
             return Ok(self.first_prompt());
         }
@@ -130,7 +130,7 @@ impl App {
         if text.starts_with(COMMAND_PREFIX) {
             return Err("Command unavailable for this model".into());
         }
-        if matches!(self.state.cli().connection, ConnectionState::Blank) {
+        if matches!(self.state.cli().connection, ConnectionState::Blank(_)) {
             self.check_writers().map_err(|error| error.to_string())?;
             return Ok(self.first_prompt());
         }
@@ -378,7 +378,7 @@ mod tests {
     async fn starting_a_worker_requires_the_prompt_seen_at_enter(switch: bool) {
         let (_host, _dir, mut tabs) = echo_tabs().await;
         tabs.disconnect().await.unwrap();
-        tabs.entries[0].app_mut().state.cli_mut().connection = ConnectionState::Blank;
+        tabs.entries[0].app_mut().state.cli_mut().connection = ConnectionState::Blank(None);
         tabs.input(Event::Paste(PROMPT.into()));
         assert_eq!(
             tabs.input_request(submit(&snapshot(&tabs)), AREA)

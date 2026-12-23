@@ -135,7 +135,11 @@ impl Tabs {
             } if self.focus.is_some() => {
                 if self.command_pending() || self.overlay_open() {
                     let _ = reply_tx.send(Err(MODEL_PENDING_ERR.into()));
-                } else if !self.focused_app().cli_thinking_levels().contains(&value) {
+                } else if !self
+                    .focused_app()
+                    .cli_thinking_choice()
+                    .is_some_and(|choice| choice.values.contains(&value))
+                {
                     let _ = reply_tx.send(Err("Thinking level unavailable for this model".into()));
                 } else {
                     self.request(Command::Configure {
@@ -151,11 +155,6 @@ impl Tabs {
             } if self.focused() => {
                 let _ = reply_tx.send(Err(
                     "Return to a native tab before changing native settings".into(),
-                ));
-            }
-            UiAction::Task { reply_tx, .. } if self.focused() => {
-                let _ = reply_tx.send(Err(
-                    "Native tasks are unavailable in external sessions".into()
                 ));
             }
             other => return Some(other),
@@ -178,7 +177,7 @@ impl Tabs {
         {
             let profile = meta.identity.profile.clone();
             let tab = project
-                .open_interactive(open, &agent.name, &profile, Launch::Interactive, ui)
+                .open_interactive(open, &agent.name, &profile, Launch::Interactive(None), ui)
                 .await
                 .inspect_err(|err| self.shutdown_failed |= shutdown_unconfirmed(err))?
                 .ok_or_else(|| eyre!(MODEL_CANCELLED))?;

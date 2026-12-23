@@ -12,7 +12,7 @@ fn history_path(dir: &StateDir, cwd: &Path) -> PathBuf {
     project_dir(dir, cwd).join(HISTORY_FILE)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct InputHistory {
     entries: VecDeque<String>,
     max_entries: usize,

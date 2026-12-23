@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use color_eyre::Result;
 use maki_agent::CancelToken;
-use maki_agent::external::Descriptor;
+use maki_agent::external::{Choice, Descriptor};
 use maki_config::ModelPolicy;
 use maki_providers::model::EXTERNAL_PREFIX;
 use maki_storage::id::MakiId;
@@ -50,7 +50,7 @@ struct SavedTab {
 }
 
 enum Restore {
-    Live,
+    Live(Option<Choice>),
     Review,
     History,
 }
@@ -89,8 +89,10 @@ impl Reopen {
                     open: app.open_session(),
                     draft: app.reload_draft().unwrap_or_default().to_owned(),
                     restore: match &cli.connection {
-                        ConnectionState::Blank => Restore::Live,
-                        ConnectionState::Connected(c) if !c.session.is_closed() => Restore::Live,
+                        ConnectionState::Blank(choice) => Restore::Live(choice.clone()),
+                        ConnectionState::Connected(c) if !c.session.is_closed() => {
+                            Restore::Live(app.cli_thinking_choice())
+                        }
                         _ if cli.agent.is_some() && app.profile() == CODE => Restore::Review,
                         _ => Restore::History,
                     },
@@ -172,9 +174,11 @@ impl Project<'_> {
             && let Some(meta) = &open.session.meta.external
         {
             let cwd = Path::new(&open.session.cwd);
-            if matches!(restore, Restore::Live) && self.permissions.project_still_trusted(cwd) {
+            if let Restore::Live(thinking) = restore
+                && self.permissions.project_still_trusted(cwd)
+            {
                 if open.session.messages().is_empty() {
-                    return Ok(self.blank_tab(open, agent));
+                    return Ok(self.blank_tab(open, agent, thinking));
                 }
                 let profile = meta.identity.profile.clone();
                 return self
@@ -183,7 +187,7 @@ impl Project<'_> {
                         &agent.name,
                         &profile,
                         stop.clone(),
-                        Launch::Interactive,
+                        Launch::Interactive(None),
                     )
                     .await;
             }
