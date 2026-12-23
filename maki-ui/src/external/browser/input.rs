@@ -68,9 +68,7 @@ impl Tabs {
 
 impl App {
     pub(crate) fn check_cli_plugin_prompt(&self) -> Result<(), String> {
-        if self.pending_handoff().is_some() {
-            return Err("Send or clear the pending mode context before plugin submission".into());
-        }
+        self.check_plugin_handoff()?;
         if matches!(self.state.cli().connection, ConnectionState::Blank(_)) {
             return Err(FIRST_PROMPT.into());
         }

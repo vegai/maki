@@ -17,8 +17,8 @@ use super::{
     WORKFLOW_OFF_MSG, WORKFLOW_ON_MSG, YOLO_OFF_MSG, YOLO_ON_MSG,
 };
 use crate::components::command::{
-    AGENT_COMMAND, COMPACT_COMMAND, CONTEXT_COMMAND, HELP_COMMAND, MODEL_COMMAND, NEW_COMMAND,
-    ParsedCommand, THEME_COMMAND, USAGE_COMMAND, USER_ONLY_SUFFIX,
+    AGENT_COMMAND, COMPACT_COMMAND, CONTEXT_COMMAND, HANDOFF_COMMAND, HELP_COMMAND, MODEL_COMMAND,
+    NEW_COMMAND, ParsedCommand, THEME_COMMAND, USAGE_COMMAND, USER_ONLY_SUFFIX,
 };
 use crate::components::permissions_picker::{PermissionEntry, PermissionsPickerAction, RuleLayer};
 use crate::components::{Action, ExitRequest, Status};
@@ -104,6 +104,11 @@ impl App {
         cmd: ParsedCommand,
         lua: Option<(u8, &PluginReach)>,
     ) -> Result<Vec<Action>, String> {
+        if cmd.name == HANDOFF_COMMAND {
+            self.handoff(&cmd.args).map_err(|error| error.to_string())?;
+            self.clear_command();
+            return Ok(Vec::new());
+        }
         if cmd.name.starts_with("/project:") || cmd.name.starts_with("/user:") {
             let Some(template) = self.command_palette.find_custom_command(&cmd.name) else {
                 return Err(format!("{UNKNOWN_COMMAND_PREFIX} {}", cmd.name));
@@ -341,6 +346,7 @@ impl App {
             bail!("The target directory changed. Select it again.");
         }
         let path = current.context("cd: resolve new directory")?;
+        self.state.handoff = None;
         if !self.is_cli() {
             let max_entries = self.input_box.history().max_entries();
             self.input_box

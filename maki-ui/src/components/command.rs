@@ -84,6 +84,7 @@ pub(crate) const AGENT_COMMAND: &str = "/agent";
 pub(crate) const COMPACT_COMMAND: &str = "/compact";
 pub(crate) const CONTEXT_COMMAND: &str = "/context";
 pub(crate) const EXIT_COMMAND: &str = "/exit";
+pub(crate) const HANDOFF_COMMAND: &str = "/handoff";
 pub(crate) const HELP_COMMAND: &str = "/help";
 pub(crate) const MODEL_COMMAND: &str = "/model";
 pub(crate) const NEW_COMMAND: &str = "/new";
@@ -161,6 +162,13 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         plugin_access: CHANGES_SETTINGS,
     },
     view_command(THEME_COMMAND, "Switch color theme"),
+    BuiltinCommand {
+        name: HANDOFF_COMMAND,
+        description: "Preview attached context or clear it with /handoff clear",
+        max_args: 1,
+        bang: false,
+        plugin_access: PluginAccess::UserOnly,
+    },
     view_command("/mcp", "Configure MCP servers"),
     view_command("/login", "Authenticate with an LLM provider"),
     BuiltinCommand {

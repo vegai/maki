@@ -26,16 +26,10 @@ const AGENT_USAGE: &str = "Use /agent <name> [read|code]";
 const REVIEW_FIRST: &str = "Choose changes with /review first";
 const CLOSE: &str = "/close";
 const TOOLS: &str = "/tools";
-const HANDOFF: &str = "/handoff";
 const REVIEW: &str = "/review";
 const CLI_COMMANDS: &[BuiltinCommand] = &[
     command(CLOSE, "Close this tab", 0),
     command(TOOLS, "Jump to the latest turn’s tools", 0),
-    command(
-        HANDOFF,
-        "Preview mode context or clear it with /handoff clear",
-        1,
-    ),
     command(
         REVIEW,
         "Browse revisions or review selected files",
@@ -249,7 +243,6 @@ impl App {
             }
             TOOLS => self.show_tools(),
             COMPACT_COMMAND => self.compact(args.clone())?,
-            HANDOFF => self.handoff(args)?,
             CONTEXT_COMMAND if args.is_empty() => self.state.cli_mut().notice = self.cli_context(),
             CONTEXT_COMMAND => bail!("The CLI manages its context window"),
             "/yolo" if self.is_cli_history() => bail!(HISTORY_ONLY),

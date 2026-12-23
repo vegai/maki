@@ -240,8 +240,9 @@ impl App {
             .or_else(|| self.lua_hint_line());
         let mut msg_area = msg_area;
         let mut notice = None;
-        if self.is_cli() && self.is_main_chat() {
-            let hint = self.cli_notice();
+        if self.is_main_chat()
+            && let Some(hint) = self.input_notice()
+        {
             let style = theme::current().tool_dim;
             let line = Line::styled(format!(" {hint} "), style);
             if !bottom_takeover

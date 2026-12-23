@@ -1,6 +1,7 @@
 mod browser;
 mod commands;
 mod handoff;
+pub(crate) use handoff::ConversationExcerpt;
 mod reload;
 mod review;
 pub use self::reload::{Reopen, session_owner};
@@ -328,7 +329,6 @@ struct AlternateMode {
     profile: &'static str,
     session: Option<MakiId>,
     seen: usize,
-    pending: Option<String>,
 }
 
 impl AlternateMode {
@@ -358,7 +358,6 @@ impl AlternateMode {
             profile,
             session: None,
             seen: 0,
-            pending: None,
         })
     }
 }
@@ -956,6 +955,7 @@ impl Workspace for Direct<'_, '_> {
             self.tabs.prepared = Some(PreparedModel {
                 slot,
                 mode,
+                handoff: self.tabs.model_handoff(reply.is_none()),
                 reply: reply.take(),
             });
             self.tabs.focus_native();
@@ -1028,6 +1028,7 @@ fn agent_picker(names: Vec<AgentChoice>) -> ListPicker<AgentChoice> {
 pub(crate) struct PreparedModel {
     pub slot: Arc<ModelSlot>,
     pub mode: Mode,
+    pub handoff: Option<ConversationExcerpt>,
     pub reply: Option<oneshot::Sender<UiReply>>,
 }
 
@@ -1751,10 +1752,12 @@ impl Tabs {
                 } else {
                     agent.default_profile(&project.permissions).unwrap_or(READ)
                 };
+                let handoff = self.model_handoff(reply.is_none());
                 if self
                     .open_selected(project, cwd, &agent.name, profile, None, ui)
                     .await?
                 {
+                    self.focused_app().state.handoff = handoff;
                     remember(spec);
                 } else if reply.is_some() {
                     bail!(MODEL_CANCELLED);
@@ -1816,6 +1819,11 @@ impl Tabs {
             && mode.session == Some(closing.state.session.id)
         {
             mode.pair(None);
+            self.entries[other]
+                .app_mut()
+                .state
+                .handoff
+                .take_if(|context| context.is_mode_handoff());
         }
         if focused && !self.entries.is_empty() {
             let next = self
@@ -1889,6 +1897,7 @@ impl Tabs {
 
 impl App {
     fn activate(&mut self, mut started: App) -> Result<()> {
+        started.state.handoff = self.state.handoff.take();
         if let Some(mode) = &mut started.state.cli_mut().alternate {
             mode.pair(self.state.cli().partner());
         }
@@ -2429,9 +2438,7 @@ impl App {
         self.notifications.on_queue_item_consumed();
         self.state.cli_mut().allowance = None;
         self.status = UiStatus::Streaming;
-        if let Some(mode) = &mut self.state.cli_mut().alternate {
-            mode.pending = None;
-        }
+        self.state.handoff = None;
         self.state.cli_mut().notice.clear();
         Ok(())
     }
@@ -2764,8 +2771,10 @@ impl App {
         }))
     }
 
-    pub(crate) fn cli_notice(&self) -> String {
-        let cli = self.state.cli();
+    pub(crate) fn input_notice(&self) -> Option<String> {
+        let Some(cli) = self.state.as_cli() else {
+            return self.state.handoff.as_ref().map(ConversationExcerpt::hint);
+        };
         let history = self.is_cli_history();
         let reviewing = cli.review.busy();
         let activity = if cli.review.preparing() {
@@ -2806,13 +2815,9 @@ impl App {
             "Ready"
         };
         let mut notice = activity.to_owned();
-        if self.pending_handoff().is_some() {
-            notice.push_str(if self.profile() == CODE {
-                "   Plan context attached"
-            } else {
-                "   Build context attached"
-            });
-            notice.push_str(" · /handoff to preview · Esc to clear");
+        if let Some(handoff) = &self.state.handoff {
+            notice.push_str("   ");
+            notice.push_str(&handoff.hint());
         }
         if !self.queue.is_empty() {
             notice.push_str(&format!("   {} queued", self.queue.len()));
@@ -2852,7 +2857,7 @@ impl App {
                 notice.push_str(&visible(workspace));
             }
         }
-        notice
+        Some(notice)
     }
 
     pub(crate) fn cli_label(&self) -> String {
@@ -3167,7 +3172,8 @@ maki.agent.register({
         }
         if matches!(action, "clear" | "send") {
             assert!(!paste_and_enter(&mut tabs, "/handoff"));
-            let preview = &tabs.entries[1].app().state.cli().review.text;
+            let preview = tabs.entries[1].app().pending_handoff().unwrap();
+            assert!(tabs.entries[1].app().alert_modal.is_open());
             assert!(preview.contains(REQUEST));
             assert!(!preview.contains(DRAFT));
             tabs.input(Event::Key(KeyCode::Esc.into()));

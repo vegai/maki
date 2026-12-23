@@ -1173,7 +1173,8 @@ async fn new(
 /// Sends {text} as a regular user prompt to a live session. A streaming
 /// session queues it. Native models receive the text verbatim. Connected
 /// CLI models accept plain prompts only. They refuse slash commands,
-/// `exit`, shell prefixes and prompts with pending mode context.
+/// `exit` and shell prefixes. If a mode or model switch attached context,
+/// the user must send or clear it before a plugin can submit a prompt.
 ///
 /// @param text string The prompt to send. Must not be blank.
 /// @param opts table? Optional fields: session (string) id of a live

@@ -6,7 +6,7 @@ use maki_providers::{Model, RequestOptions, ThinkingConfig, TokenUsage, settle_s
 use maki_storage::StateDir;
 use maki_storage::sessions::{SessionClaim, StoredEffect, StoredMode, StoredRule};
 
-use crate::external::Cli;
+use crate::external::{Cli, ConversationExcerpt};
 use crate::{AppSession, OpenSession};
 
 use super::mode::{Mode, PlanState};
@@ -24,6 +24,7 @@ pub(crate) struct SessionState {
     /// snapshot lands.
     pub claim: SessionClaim,
     pub backend: Backend,
+    pub handoff: Option<ConversationExcerpt>,
     pub token_usage: TokenUsage,
     /// What the session has billed so far: the restored total plus every turn
     /// since. Kept running, because re-deriving it from the counters would
@@ -147,6 +148,7 @@ impl SessionState {
             session: Arc::new(session),
             claim,
             backend: Backend::Native(Box::new(model)),
+            handoff: None,
             context_window,
             catalog_context_window,
             token_usage,
@@ -164,6 +166,7 @@ impl SessionState {
             session: Arc::new(open.session),
             claim: open.claim,
             backend: Backend::Cli(Box::new(cli)),
+            handoff: None,
             mode,
             plan: PlanState::None,
             token_usage: TokenUsage::default(),

@@ -635,6 +635,7 @@ impl App {
 
     pub(super) fn reset_session(&mut self) -> Vec<Action> {
         self.checkpoint_now();
+        self.state.handoff = None;
         self.state.token_usage = TokenUsage::default();
         self.state.cost = None;
         self.state.context_size = 0;

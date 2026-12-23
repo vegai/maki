@@ -21,6 +21,7 @@ Type `/` in the input box to open the command palette.
 | `/queue` | Remove items from queue |
 | `/model` | Switch model |
 | `/theme` | Switch color theme |
+| `/handoff` | Preview attached context or clear it with /handoff clear |
 | `/mcp` | Configure MCP servers |
 | `/login` | Authenticate with an LLM provider |
 | `/cd` | Change working directory |
@@ -129,7 +130,7 @@ Aliasing adds a name, so both stay in the palette. Any command works as a target
 - Needs `session_write`, `session_settings`: `/rename`, `/sessions`.
 - Needs `session_settings`: `/model`, `/cd`, `/fast`, `/context`, `/workflow`, `/thinking`.
 - Needs what its owner holds: every other plugin command, as described below.
-- Only when you type it: `/yolo`, `/trust`, `/permissions`, `/packupdate`, `/packdel`. These change permissions, folder trust, or installed packages.
+- Only when you type it: `/handoff`, `/yolo`, `/trust`, `/permissions`, `/packupdate`, `/packdel`. These control attached context, permissions, folder trust or installed packages.
 
 A plugin command's handler runs with the grants of the plugin that registered it. The caller picks the arguments, so it must hold at least the same reach:
 

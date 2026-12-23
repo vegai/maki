@@ -278,6 +278,20 @@ Related: [Token Economy](/docs/token-economy/) for why all this frugality exists
 ## CLI model sessions
 
 Each Claude Code or Vibe tab uses one CLI process for follow-ups.
+Use `/model` or Ctrl+L to switch between CLI models or between a CLI
+model and an API model. The new tab shows which model the attached
+context comes from. Your next message sends the new provider a quote
+of up to three recent exchanges from the previous tab. Maki takes
+the newest first, with a total of 4 KiB of source text and at most
+1 KiB per request and 3 KiB per reply. The preview marks clipped text.
+
+Use `/handoff` to preview exactly what will be shared. Press Esc to close
+the preview and Esc again to clear the attachment, or use `/handoff clear`.
+Switching alone sends no prompt. The attachment excludes tool rows,
+hidden reasoning, drafts and queued messages. Permissions, pending
+reviews and the original history stay in the source tab. Use `/sessions`
+to return to that tab. Use `/new` to start with an empty conversation.
+
 Press Tab in an idle conversation to switch between Plan and Build
 when both are available. Maki keeps the two histories separate.
 Switching back restores the original conversation, draft and pending
@@ -291,10 +305,8 @@ It excludes tool rows and drafts. Plan reads the checkout. It can see
 direct edits as soon as Maki writes them. Edits in a private copy become
 visible only after import.
 
-Use `/handoff` to preview the attachment. Press Esc to close the
-preview and Esc again to clear the attachment, or use `/handoff clear`.
-Switching modes alone sends no prompt. A new exchange replaces any
-unsent attachment on the next switch.
+The same preview and clear controls work for mode changes. A new exchange
+replaces any unsent attachment on the next mode switch.
 
 Use `/context` to see the last turn's token counts, cache reads and writes,
 and how much of the context window is in use. It reads local data, even

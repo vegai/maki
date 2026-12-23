@@ -321,6 +321,7 @@ impl SessionStatus {
 /// the live editor too, including attachments that aren't part of the log.
 fn reusable_native_tab(app: &App, mode: Mode) -> bool {
     app.is_blank_in(mode)
+        && app.state.handoff.is_none()
         && app.picking.is_none()
         && app.input_box.is_empty()
         && !app.shell.has_pending()
@@ -2041,6 +2042,7 @@ pub(crate) trait Workspace {
                     if app.is_cli() {
                         app.prompt_cli(text, &caller)
                     } else {
+                        app.check_plugin_handoff()?;
                         self.submit_text(idx, text)
                     }
                 });
@@ -2547,22 +2549,23 @@ impl<'t> EventLoop<'t> {
             .await
             .clone();
 
-        let (startup_slot, selection_reply) = if let Some(prepared) = external.prepared.take() {
-            let open = sessions
-                .get_mut(focused)
-                .ok_or_else(|| eyre!("Missing session for the selected model"))?;
-            open.session.meta.mode = Some(prepared.mode.into());
-            (prepared.slot, prepared.reply)
-        } else {
-            let provider: Arc<dyn Provider> = if needs_login {
-                Arc::from(maki_providers::provider::from_model_fallback(
-                    &mut model, timeouts,
-                ))
+        let (startup_slot, selection_reply, handoff) =
+            if let Some(prepared) = external.prepared.take() {
+                let open = sessions
+                    .get_mut(focused)
+                    .ok_or_else(|| eyre!("Missing session for the selected model"))?;
+                open.session.meta.mode = Some(prepared.mode.into());
+                (prepared.slot, prepared.reply, prepared.handoff)
             } else {
-                Arc::from(from_model(&mut model, timeouts).context("create provider")?)
+                let provider: Arc<dyn Provider> = if needs_login {
+                    Arc::from(maki_providers::provider::from_model_fallback(
+                        &mut model, timeouts,
+                    ))
+                } else {
+                    Arc::from(from_model(&mut model, timeouts).context("create provider")?)
+                };
+                (Arc::new(ModelSlot { model, provider }), None, None)
             };
-            (Arc::new(ModelSlot { model, provider }), None)
-        };
         let mut slots = ModelSlots::new(startup_slot, Arc::clone(&model_policy), timeouts);
         let bg = spawn_model_fetch(Arc::clone(&model_policy));
         let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
@@ -2626,6 +2629,9 @@ impl<'t> EventLoop<'t> {
         }
         let exit_on_done = exit_on_done && !external.exit_after_cli;
         let app = external.focused_app();
+        if let Some(handoff) = handoff {
+            app.state.handoff = Some(handoff);
+        }
         if let Some(reply) = selection_reply {
             let _ = reply.send(Ok(app.model_state()));
         }
@@ -3203,6 +3209,7 @@ impl<'t> EventLoop<'t> {
                 return;
             }
         };
+        let handoff = self.tabs.model_handoff(reply.is_none());
         let picked = slot.model.spec();
         if self.tabs.last_native_tab().is_none_or(|rt| {
             rt.app.state.session.model != picked || !reusable_native_tab(&rt.app, mode)
@@ -3214,6 +3221,7 @@ impl<'t> EventLoop<'t> {
             self.start_native(open, slot);
         }
         self.tabs.focus_native();
+        self.tabs.focused_app().state.handoff = handoff;
         self.ctx.remember_pick(spec, picked);
         if let Some(reply) = reply {
             let _ = reply.send(Ok(self.last_native_app().model_state()));

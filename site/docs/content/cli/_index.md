@@ -372,10 +372,12 @@ in this tab includes the command and its output once it finishes.
 Use `!!git status` to keep both local. In Plan, private copies and folders
 with reviewed deletions, Maki leaves shell commands in the editor.
 
-Choosing a model while in Plan keeps you in Plan. Selecting a different
-CLI model opens a new conversation. Use `/sessions` to return to a specific
-one. To start in Plan explicitly, add `--agent-profile read`. Print mode
-always uses Plan.
+Choosing a model while in Plan keeps you in Plan. Switching to or from
+a CLI model opens a separate tab and attaches
+[recent conversation context](/docs/context/#cli-model-sessions) to your
+next message. Use `/handoff` to preview it or Esc to start fresh.
+Use `/sessions` to return to the original conversation. To start in Plan
+explicitly, add `--agent-profile read`. Print mode always uses Plan.
 
 The picker saves your choice for future runs. Maki stores the owning
 plugin and its original selector so another plugin cannot take over a
@@ -529,7 +531,7 @@ level, Maki keeps the prompt in the editor. Use `/thinking` to change it.
 Plugin keybindings can edit the focused draft, undo and redo changes,
 recall input history and submit plain messages in a connected tab.
 Press Enter yourself to send the first prompt in a
-blank tab or a prompt with [mode context](/docs/context/#cli-model-sessions)
+blank tab or a prompt with [attached context](/docs/context/#cli-model-sessions)
 attached. Maki checks plugin permissions again before sending queued
 text. If a plugin loses access, the unsent text returns to the editor.
 

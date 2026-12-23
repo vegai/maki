@@ -1182,6 +1182,9 @@ impl App {
                 return Err(refusal);
             }
         }
+        if caller.is_some() && matches!(sending, Sending::Message) {
+            self.check_plugin_handoff()?;
+        }
         if self.is_cli() && !matches!(sending, Sending::Nothing | Sending::Exit) {
             if matches!(sending, Sending::Shell(_))
                 && caller.is_none()
@@ -1198,7 +1201,13 @@ impl App {
         } else {
             self.input_box.submit().unwrap_or_default()
         };
-        Ok(self.handle_submit(sub))
+        let mut actions = self.handle_submit(sub);
+        if let [Action::SendMessage(input)] = &mut actions[..]
+            && let Some(handoff) = self.state.handoff.take()
+        {
+            input.preamble.push(Message::observation(handoff.text));
+        }
+        Ok(actions)
     }
 
     /// One event per frame at most, and only when the version, the caret or
@@ -1385,6 +1394,10 @@ impl App {
     }
 
     fn scroll_at(&mut self, column: u16, row: u16, delta: i32) -> Option<SelectionZone> {
+        if self.alert_modal.is_open() {
+            self.alert_modal.scroll(delta);
+            return None;
+        }
         if self.btw_modal.is_open() {
             self.btw_modal.scroll(delta);
             return None;
@@ -2268,6 +2281,10 @@ impl App {
     fn handle_esc(&mut self, working: bool) -> Vec<Action> {
         if self.is_cli() {
             self.cancel_cli();
+            return vec![];
+        }
+        if !working && self.is_main_chat() && self.state.handoff.is_some() {
+            self.clear_handoff();
             return vec![];
         }
         let in_subagent = !self.is_main_chat();

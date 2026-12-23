@@ -1,6 +1,6 @@
 use crate::components::keybindings::key;
 use crate::components::modal::{BORDER, Modal, inset};
-use crate::components::{Overlay, hint_line};
+use crate::components::{ModalScroll, Overlay, hint_line};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
@@ -17,14 +17,26 @@ const MAX_HEIGHT_PERCENT: u16 = 80;
 /// A message too important for a flash: it stays up until dismissed.
 pub struct AlertModal {
     message: Option<String>,
+    title: &'static str,
+    scroll: ModalScroll,
 }
 
 impl AlertModal {
     pub fn new() -> Self {
-        Self { message: None }
+        Self {
+            message: None,
+            title: TITLE,
+            scroll: ModalScroll::new_top(),
+        }
     }
 
     pub fn open(&mut self, message: String) {
+        self.open_titled(TITLE, message);
+    }
+
+    pub(crate) fn open_titled(&mut self, title: &'static str, message: String) {
+        self.title = title;
+        self.scroll = ModalScroll::new_top();
         self.message = Some(message);
     }
 
@@ -39,10 +51,16 @@ impl AlertModal {
     pub fn handle_key(&mut self, key_event: KeyEvent) {
         if matches!(key_event.code, KeyCode::Esc | KeyCode::Enter) || key::QUIT.matches(key_event) {
             self.close();
+        } else {
+            self.scroll.handle_key(key_event);
         }
     }
 
-    pub fn view(&self, frame: &mut Frame, area: Rect) -> Rect {
+    pub fn scroll(&mut self, delta: i32) {
+        self.scroll.scroll(delta);
+    }
+
+    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         let Some(message) = &self.message else {
             return Rect::default();
         };
@@ -53,15 +71,17 @@ impl AlertModal {
             .collect();
         let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
         let modal = Modal {
-            title: TITLE,
+            title: self.title,
             width_percent: WIDTH_PERCENT,
             min_width: 0,
             max_height_percent: MAX_HEIGHT_PERCENT,
         };
         let padded_width = modal.width(area.width).saturating_sub(BORDER + H_PAD * 2);
-        let (popup, inner) = modal.render(frame, area, paragraph.line_count(padded_width) as u16);
+        let rows = u16::try_from(paragraph.line_count(padded_width)).unwrap_or(u16::MAX);
+        let (popup, inner) = modal.render(frame, area, rows);
         let padded = inset(inner, H_PAD);
-        frame.render_widget(paragraph, padded);
+        self.scroll.update_dimensions(rows, padded.height);
+        frame.render_widget(paragraph.scroll((self.scroll.offset(), 0)), padded);
         popup
     }
 }
