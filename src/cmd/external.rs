@@ -62,7 +62,7 @@ pub(super) async fn run(
         config.storage.input_history_size,
         discover_commands(cli.no_commands || cli.print, &permissions.cwd()),
     );
-    let project = Project {
+    let mut project = Project {
         services: &services,
         permissions,
         agents,

@@ -10878,6 +10878,51 @@ fn external_session_is_owned_by_its_plugin_generation(cancel: bool) {
     });
 }
 
+#[test_case::test_case("return {next, next}"; "duplicate_name")]
+#[test_case::test_case("return {[2] = next}"; "sparse_list")]
+#[test_case::test_case("old.task_tool = 'other' return {next, old}"; "authority_change")]
+#[test_case::test_case("next.name = 'fake' return {next}"; "other_owner")]
+#[test_case::test_case("error('offline')"; "failed_refresh")]
+fn external_catalog_publication_is_atomic(failure: &str) {
+    let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source("other", FAKE_EXTERNAL).unwrap();
+    let source = r#"
+        local function model(name)
+            return {name=name, display_name=name, profiles={"read"}, selectable=true, open=function() end}
+        end
+        local old, next = model("old"), model("next")
+        maki.agent.register(old)
+        local attempt = 0
+        maki.model.on_refresh(function() attempt += 1 end)
+        maki.agent.on_refresh(function()
+            if attempt == 1 then FAILURE end
+            if attempt == 2 then
+                old.task_tool = nil
+                old.model_hint = "updated"
+                return {old}
+            end
+            return {}
+        end)
+    "#.replace("FAILURE", failure);
+    host.load_source(EXTERNAL_PLUGIN, &source).unwrap();
+    let handle = host.event_handle();
+    runtime().block_on(async {
+        let before = handle.external_agents().await.unwrap();
+        let (unchanged, warnings) = handle.refresh_model_catalogs().await.unwrap();
+        assert_eq!(warnings, [EXTERNAL_PLUGIN]);
+        assert_eq!(unchanged, before);
+        let (updated, warnings) = handle.refresh_model_catalogs().await.unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(updated[1].generation, before[1].generation);
+        assert_eq!(updated[1].model_hint.as_deref(), Some("updated"));
+        let (remaining, warnings) = handle.refresh_model_catalogs().await.unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(remaining, before[..1]);
+        host.load_source(EXTERNAL_PLUGIN, "").unwrap();
+        assert_eq!(handle.refresh_model_catalogs().await.unwrap().0, remaining);
+    });
+}
+
 #[test]
 fn external_registration_requires_run_and_unique_name() {
     let host = PluginHost::new(Arc::new(ToolRegistry::new())).unwrap();

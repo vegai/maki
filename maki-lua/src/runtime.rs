@@ -446,6 +446,7 @@ pub enum MoveOutcome {
 pub enum Request {
     ReviewExternal(Box<ReviewRequest>),
     ExternalAgents(oneshot::Sender<Vec<Descriptor>>),
+    RefreshCatalogs(oneshot::Sender<(Vec<Descriptor>, Vec<String>)>),
     ModelAlias {
         spec: String,
         default: bool,
@@ -4039,6 +4040,7 @@ impl LuaRuntime {
 
     fn drop_plugin_keys(&mut self, name: &str) -> Option<Arc<maki_pack::lock::Lock>> {
         external::clear(&self.lua, Some(name));
+        crate::api::model::clear_refresh_hooks(&self.lua, name);
         self.warm_tools.borrow_mut().clear();
         with_jobs(&self.lua, |store| {
             store.kill_owner(&self.lua, &JobOwner::Plugin(Arc::from(name)));
@@ -6111,6 +6113,18 @@ pub fn spawn(
                         }
                         Request::ExternalAgents(reply) => {
                             let _ = reply.send(external::list(&rt.lua));
+                        }
+                        Request::RefreshCatalogs(mut reply) => {
+                            let lua = rt.lua.clone();
+                            spawn_local(async move {
+                                tokio::select! {
+                                    biased;
+                                    _ = reply.closed() => {}
+                                    warnings = crate::api::model::refresh_catalogs(&lua) => {
+                                        let _ = reply.send((external::list(&lua), warnings));
+                                    }
+                                }
+                            });
                         }
                         Request::ModelAlias { spec, default, reply } => {
                             let _ = reply.send(external::startup_alias(&rt.lua, &spec, default));

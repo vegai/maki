@@ -1886,6 +1886,26 @@ fn register(
     super::external::register(lua, &plugin, grants, spec)
 }
 
+/// Publish the plugin's selectable models after a picker refresh. Register
+/// this after the cache callbacks in `maki.model.on_refresh`. Return an array
+/// of `maki.agent.register` specs and optionally a function to update local
+/// routing after publication. A bad list leaves the previous list in
+/// place. Existing sessions keep their original callbacks and permissions.
+///
+/// @param callback function Build the complete list from the plugin cache.
+/// @example
+/// maki.agent.on_refresh(function() return models_from_cache() end)
+#[lua_fn(guard = Run)]
+fn on_refresh(
+    lua: &Lua,
+    #[ctx] plugin: Arc<str>,
+    #[ctx] grants: PluginPermissions,
+    callback: Function,
+) -> LuaResult<()> {
+    super::external::require_global_options(lua, &plugin)?;
+    super::model::watch_catalog(lua, plugin, callback, Some(grants))
+}
+
 lua_table! {
     /// Subagent primitives for plugins that need to talk to an LLM.
     ///
@@ -1957,7 +1977,7 @@ lua_table! {
     /// })
     /// ```
     "maki.agent" => fn create_agent_fns(plugin: Arc<str>, perms: PluginPermissions), DOCS [
-        manual register, resolve_model, manual cwd, manual instructions, system_prompt(perms), tools, callable_tools,
+        manual register, manual on_refresh, resolve_model, manual cwd, manual instructions, system_prompt(perms), tools, callable_tools,
         call_tool, session(plugin, perms), list, load_checkpoint(perms),
     ]
 }
@@ -1968,7 +1988,8 @@ pub(crate) fn create_agent_table(
     perms: PluginPermissions,
 ) -> LuaResult<Table> {
     let tbl = create_agent_fns(lua, Arc::clone(&plugin), perms.clone())?;
-    register__register(&tbl, lua, &perms, plugin, perms.clone())?;
+    register__register(&tbl, lua, &perms, Arc::clone(&plugin), perms.clone())?;
+    on_refresh__register(&tbl, lua, &perms, plugin, perms.clone())?;
     cwd__register(&tbl, lua, &perms)?;
     instructions__register(&tbl, lua, &perms)?;
     Ok(tbl)

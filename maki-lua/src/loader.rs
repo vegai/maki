@@ -1137,6 +1137,12 @@ impl EventHandle {
         self.external_request(Request::ExternalAgents).await
     }
 
+    pub async fn refresh_model_catalogs(
+        &self,
+    ) -> Result<(Vec<Descriptor>, Vec<String>), SessionError> {
+        self.external_request(Request::RefreshCatalogs).await
+    }
+
     /// Pin aliases to their plugin before checking policy or looking up a provider.
     pub async fn model_alias(
         &self,

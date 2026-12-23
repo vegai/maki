@@ -32,7 +32,7 @@ type Hints = &'static [(&'static str, &'static str)];
 
 pub trait PickerItem {
     fn label(&self) -> &str;
-    fn alternate_label(&self) -> Option<&str> {
+    fn alternate_label(&self, _query: &str) -> Option<&str> {
         None
     }
     fn suffix(&self) -> Option<&str> {
@@ -148,7 +148,7 @@ impl<T: PickerItem> State<T> {
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| {
-                    matches(item.label()) || item.alternate_label().is_some_and(&mut matches)
+                    matches(item.label()) || item.alternate_label(query).is_some_and(&mut matches)
                 })
                 .map(|(idx, _)| idx)
                 .collect();

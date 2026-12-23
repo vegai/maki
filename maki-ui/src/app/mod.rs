@@ -1617,6 +1617,7 @@ impl App {
             }),
             KeyboardOwner::ModelPicker => Some(match self.model_picker.handle_key(key) {
                 ModelPickerAction::Consumed => vec![],
+                ModelPickerAction::Refresh => vec![Action::RefreshCatalogs],
                 ModelPickerAction::Select(spec) => {
                     vec![Action::ChangeModel(spec)]
                 }

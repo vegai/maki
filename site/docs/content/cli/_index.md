@@ -334,9 +334,11 @@ read_models = "claude-code/*,vibe/*",
 code_models = "claude-code/*,vibe/*",
 ```
 
-Run `maki models --refresh`, then open a new Maki session or run
-`/reload` in an idle session. The refresh reads the signed-in CLI catalogs
-without sending a prompt. An ordinary launch uses the saved lists.
+Open the model picker with **Ctrl+L** and press **Ctrl+R** to refresh
+the list in place. Your search and open tabs stay active. From a shell,
+run `maki models --refresh` to update the saved lists for future sessions.
+Both actions read the signed-in CLI catalogs without sending a prompt.
+An ordinary launch uses the saved lists.
 In the picker, a family name shows the version reported at last refresh.
 For example, `claude-code/opus` follows the CLI default. Select
 `claude-code/opus-5.5` to keep that version when the default changes.

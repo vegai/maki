@@ -324,6 +324,7 @@ pub enum Action {
     AssignTier(String, ModelTier),
     UnassignTier(String, ModelTier),
     RefreshModels,
+    RefreshCatalogs,
     RefreshUsage,
     Compact(Option<String>),
     ToggleMcp(String, bool),

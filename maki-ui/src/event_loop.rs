@@ -1176,8 +1176,11 @@ impl UiDriver {
     }
 }
 
+pub(crate) type Catalogs = Option<(Vec<Descriptor>, Vec<String>)>;
+
 #[derive(Default)]
 pub(crate) struct UiState {
+    catalogs: Option<AbortOnDropHandle<Catalogs>>,
     /// Whether the cwd was gone last frame, so the flash shows once per loss.
     cwd_lost: bool,
     /// One package command at a time. The work runs as its own task, so a
@@ -1204,6 +1207,21 @@ pub(crate) struct UiState {
 }
 
 impl UiState {
+    pub(crate) fn refresh_catalogs(&mut self, host: &EventHandle) -> bool {
+        if self.catalogs.is_some() {
+            return false;
+        }
+        let host = host.clone();
+        self.catalogs = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            host.refresh_model_catalogs().await.ok()
+        })));
+        true
+    }
+
+    pub(crate) async fn refreshed_catalogs(&mut self) -> Catalogs {
+        answered(&mut self.catalogs).await.flatten()
+    }
+
     fn emit_notifications(&mut self, tabs: &mut Tabs) {
         let Some(notifier) = &self.notifier else {
             return;
@@ -1327,6 +1345,7 @@ impl UiState {
     pub(crate) async fn activity(&mut self, tabs: &mut Tabs) -> Wake {
         tokio::select! {
             biased;
+            catalogs = answered(&mut self.catalogs) => Wake::Catalogs(catalogs.flatten()),
             preparation = pack_done(&mut self.pack) => Wake::Pack(Box::new(preparation)),
             answer = answered(&mut self.opening) => Wake::Opened(answer),
             wake = session_wake(&mut tabs.entries) => wake,
@@ -1530,6 +1549,7 @@ pub(crate) enum Wake {
     Warn(String),
     Pack(Box<PackPreparation>),
     ModelsDiscovered,
+    Catalogs(Catalogs),
     SlotBuilt(Landed),
     Opened(Option<Box<OpenedSession>>),
     Progress(Result<bool>),
@@ -1828,6 +1848,7 @@ pub(crate) trait Workspace {
     async fn command(&mut self, command: &mut ExternalCommand) -> Result<()>;
     fn backend_action(&mut self, index: usize, action: Action);
     fn backend_wake(&mut self, event: Wake) -> Result<bool>;
+    fn update_catalog(&mut self, agents: Vec<Descriptor>);
     async fn open_external(&mut self, open: OpenSession) -> Result<()>;
     fn open_native(&mut self, focus: PendingFocus, open: OpenSession) -> bool;
 
@@ -1897,6 +1918,15 @@ pub(crate) trait Workspace {
 
     async fn dispatch_wake(&mut self, event: Wake) -> Result<bool> {
         match event {
+            Wake::Catalogs(result) => {
+                let success = result.is_some_and(|(agents, warnings)| {
+                    self.update_catalog(agents);
+                    warnings.is_empty()
+                });
+                for tab in &mut self.tabs().entries {
+                    tab.app_mut().model_picker.finish_refresh(success);
+                }
+            }
             Wake::Input(Some(event)) => {
                 let mut ui = self.ui();
                 let index = ui.tabs.current_index();
@@ -2328,6 +2358,12 @@ pub(crate) async fn drive(workspace: &mut impl Workspace) -> Result<()> {
 }
 
 impl Workspace for EventLoop<'_> {
+    fn update_catalog(&mut self, agents: Vec<Descriptor>) {
+        self.ctx
+            .picker_memory
+            .set_external(&agents, &self.ctx.model_policy, &self.ctx.permissions);
+    }
+
     fn ui(&mut self) -> Ui<'_> {
         Ui {
             services: &self.ctx.services,
@@ -2384,7 +2420,7 @@ impl Workspace for EventLoop<'_> {
                 .sharing(Arc::clone(&self.ctx.picker_memory));
             return self.tabs.show_picker(picker);
         }
-        command.resolve_alias(|spec| self.ctx.picker_memory.selector(spec).map(str::to_owned));
+        command.resolve_alias(|spec| self.ctx.picker_memory.selector(spec));
         if let ExternalCommand::Model { spec, reply } = command
             && !spec.starts_with(EXTERNAL_PREFIX)
         {
@@ -2478,6 +2514,7 @@ impl Workspace for EventLoop<'_> {
             Wake::Input(None) => return Err(eyre!("terminal input reader stopped")),
             Wake::Action(action) => self.handle_ui_action(action),
             Wake::Repaint
+            | Wake::Catalogs(_)
             | Wake::Shell(..)
             | Wake::Input(Some(_))
             | Wake::Pack(_)
@@ -2574,7 +2611,7 @@ impl<'t> EventLoop<'t> {
             .into_iter()
             .filter(|spec| model_policy.allows(spec))
             .collect();
-        let mut picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
+        let picker_memory = PickerMemory::new(recent_models, read_expanded_providers(&storage));
         let agents = if allow_external {
             lua_event_handle.external_agents().await.unwrap_or_default()
         } else {
@@ -2640,7 +2677,7 @@ impl<'t> EventLoop<'t> {
                 app.exit_when_done(background_wait);
             }
             if needs_login {
-                if ctx.picker_memory.external_models().next().is_none() || exit_on_done {
+                if ctx.picker_memory.external_models().is_empty() || exit_on_done {
                     app.login_picker.open(app.storage.clone());
                 } else {
                     app.model_picker.open(&app.state.session.model);
@@ -2825,7 +2862,7 @@ impl<'t> EventLoop<'t> {
                 Ok(json!(
                     native
                         .iter()
-                        .map(String::as_str)
+                        .cloned()
                         .chain(self.ctx.picker_memory.external_models())
                         .collect::<Vec<_>>()
                 ))
@@ -3121,9 +3158,7 @@ impl<'t> EventLoop<'t> {
                 self.tabs.request(ExternalCommand::model(spec))
             }
             Action::ChangeModel(spec) => match self.ctx.picker_memory.selector(&spec) {
-                Some(selector) => self
-                    .tabs
-                    .request(ExternalCommand::model(selector.to_owned())),
+                Some(selector) => self.tabs.request(ExternalCommand::model(selector)),
                 None => self.change_model(spec, PickOrigin::Picker),
             },
             Action::ReapplyModel => {
@@ -3157,6 +3192,20 @@ impl<'t> EventLoop<'t> {
                 let slot = rt.slot.load_full();
                 rt.app
                     .start_btw(question, Arc::clone(&slot.provider), slot.model.clone());
+            }
+            Action::RefreshCatalogs => {
+                if !self.allow_external {
+                    self.tabs.entries[idx]
+                        .app_mut()
+                        .model_picker
+                        .finish_refresh(true);
+                    self.refresh_models();
+                } else if self
+                    .state
+                    .refresh_catalogs(&self.ctx.services.lua_event_handle)
+                {
+                    self.refresh_models();
+                }
             }
             Action::PreparePack(_)
             | Action::ShellCommand { .. }

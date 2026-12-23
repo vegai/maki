@@ -384,6 +384,7 @@ async fn startup_model(
         return Ok(StartupModel::Native(None));
     }
     let picked = choose_initial_model(
+        &host.event_handle(),
         &agents,
         policy,
         &session_permissions(host, config, launch.cwd, project),

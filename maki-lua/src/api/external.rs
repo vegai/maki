@@ -155,6 +155,7 @@ pub(super) fn require_global_options(lua: &Lua, plugin: &str) -> Result<()> {
 
 struct Registered {
     agent: Descriptor,
+    withdrawn: bool,
     task_args: HashMap<String, String>,
     task_edit_args: Option<HashMap<String, String>>,
     open: RegistryKey,
@@ -189,6 +190,25 @@ pub(crate) fn register(
     grants: PluginPermissions,
     spec: Table,
 ) -> Result<()> {
+    if !plugin_loading() {
+        return Err(Error::runtime(INVALID));
+    }
+    let entry = registration(lua, plugin, grants, spec)?;
+    if lua.app_data_ref::<Registry>().is_none() {
+        lua.set_app_data(Registry::new());
+    }
+    let mut registry = lua
+        .app_data_mut::<Registry>()
+        .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
+    insert(&mut registry, entry)
+}
+
+fn registration(
+    lua: &Lua,
+    plugin: &str,
+    grants: PluginPermissions,
+    spec: Table,
+) -> Result<Registered> {
     require_global_options(lua, plugin)?;
     let name = spec.get::<String>("name")?;
     let model_alias = spec.opt::<String>("model_alias")?;
@@ -229,7 +249,6 @@ pub(crate) fn register(
         return Err(Error::runtime("resume_build requires the code profile"));
     }
     if plugin == ConfigScope::Project.label()
-        || !plugin_loading()
         || name == NATIVE_AGENT
         || !name.starts_with(|c: char| c.is_ascii_lowercase())
         || !name
@@ -254,7 +273,8 @@ pub(crate) fn register(
     if task_edit_args.is_some() && !coding {
         return Err(Error::runtime("task_edit_args requires the code profile"));
     }
-    let entry = Registered {
+    Ok(Registered {
+        withdrawn: false,
         task_edit_args,
         agent: Descriptor {
             selectable,
@@ -267,7 +287,7 @@ pub(crate) fn register(
             project_tools: coding && spec.opt_bool("project_tools").unwrap_or(false),
             task_tool: spec.opt("task_tool")?,
             profile_scopes: spec.opt("profile_scopes")?.unwrap_or_default(),
-            name: name.clone(),
+            name,
             display_name,
             model_label,
             plugin: plugin.into(),
@@ -286,13 +306,11 @@ pub(crate) fn register(
         review: review.map(|f| lua.create_registry_value(f)).transpose()?,
         grants,
         unload: CancellationToken::new(),
-    };
-    if lua.app_data_ref::<Registry>().is_none() {
-        lua.set_app_data(Registry::new());
-    }
-    let mut registry = lua
-        .app_data_mut::<Registry>()
-        .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
+    })
+}
+
+fn insert(registry: &mut Registry, entry: Registered) -> Result<()> {
+    let name = entry.agent.name.clone();
     if registry.contains_key(&name) {
         return Err(Error::runtime(format!("duplicate external agent {name}")));
     }
@@ -306,6 +324,76 @@ pub(crate) fn register(
         }
     }
     registry.insert(name, entry);
+    Ok(())
+}
+
+fn same_registration(before: &Descriptor, after: &Descriptor) -> bool {
+    if before == after {
+        return true;
+    }
+    let mut expected = before.clone();
+    expected.model_hint.clone_from(&after.model_hint);
+    expected.unlisted = after.unlisted;
+    expected.model_alias.clone_from(&after.model_alias);
+    expected.alternate_alias.clone_from(&after.alternate_alias);
+    expected == *after
+}
+
+pub(super) fn replace_models(
+    lua: &Lua,
+    plugin: &str,
+    grants: &PluginPermissions,
+    specs: Table,
+) -> Result<()> {
+    let mut batch = Registry::new();
+    for spec in specs.clone().sequence_values::<Table>() {
+        let entry = registration(lua, plugin, grants.clone(), spec?)?;
+        if !entry.agent.selectable {
+            return Err(Error::runtime(INVALID));
+        }
+        insert(&mut batch, entry)?;
+    }
+    if batch.len() != specs.pairs::<Value, Value>().count() {
+        return Err(Error::runtime(INVALID));
+    }
+    if lua.app_data_ref::<Registry>().is_none() {
+        lua.set_app_data(Registry::new());
+    }
+    let mut registry = lua
+        .app_data_mut::<Registry>()
+        .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
+    let owned = |entry: &Registered| entry.agent.plugin == plugin && entry.agent.selectable;
+    for old in registry.values() {
+        if owned(old) {
+            if let Some(new) = batch.get_mut(&old.agent.name) {
+                new.agent.generation = old.agent.generation;
+                if !same_registration(&old.agent, &new.agent)
+                    || new.task_args != old.task_args
+                    || new.task_edit_args != old.task_edit_args
+                {
+                    return Err(Error::runtime(INVALID));
+                }
+            }
+        } else if batch.contains_key(&old.agent.name)
+            || old.agent.aliases().any(|alias| {
+                batch
+                    .values()
+                    .any(|entry| entry.agent.aliases().any(|name| name == alias))
+            })
+        {
+            return Err(Error::runtime(INVALID));
+        }
+    }
+    // Keep callbacks for live forks and outstanding reviews. A refresh
+    // changes discovery, never the identity or authority of an open tab.
+    for old in registry.values_mut().filter(|entry| owned(entry)) {
+        let next = batch.remove(&old.agent.name);
+        old.withdrawn = next.is_none();
+        if let Some(next) = next {
+            old.agent = next.agent;
+        }
+    }
+    registry.extend(batch);
     Ok(())
 }
 
@@ -327,7 +415,12 @@ pub(crate) fn list(lua: &Lua) -> Vec<Descriptor> {
     }
     let mut agents = lua
         .app_data_ref::<Registry>()
-        .map(|r| r.values().map(|e| e.agent.clone()).collect::<Vec<_>>())
+        .map(|r| {
+            r.values()
+                .filter(|e| !e.withdrawn)
+                .map(|e| e.agent.clone())
+                .collect::<Vec<_>>()
+        })
         .unwrap_or_default();
     agents.sort_by(|a, b| a.name.cmp(&b.name));
     agents
@@ -338,14 +431,17 @@ pub(super) fn model(lua: &Lua, plugin: &str, name: &str) -> Option<Descriptor> {
         return None;
     }
     let registry = lua.app_data_ref::<Registry>()?;
-    let agent = &registry.get(name)?.agent;
+    let agent = &registry.get(name).filter(|entry| !entry.withdrawn)?.agent;
     (agent.selectable && agent.plugin == plugin && agent.supports_profile(READ))
         .then(|| agent.clone())
 }
 
 pub(super) fn resolve_alias(lua: &Lua, spec: &str) -> Option<String> {
     let registry = lua.app_data_ref::<Registry>()?;
-    Descriptor::resolve_alias(registry.values().map(|r| &r.agent), spec)
+    Descriptor::resolve_alias(
+        registry.values().filter(|r| !r.withdrawn).map(|r| &r.agent),
+        spec,
+    )
 }
 
 pub(super) fn resolve_spec(lua: &Lua, spec: String) -> String {
@@ -375,7 +471,7 @@ pub(super) fn worker_model(lua: &Lua, ctx: &ToolContext, spec: &str, agent: &str
         .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
     let entry = entries
         .get(agent)
-        .filter(|entry| entry.agent.matches_model(&ctx.model_policy, spec))
+        .filter(|entry| !entry.withdrawn && entry.agent.matches_model(&ctx.model_policy, spec))
         .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
     let tool = entry
         .agent
@@ -388,7 +484,7 @@ pub(super) fn worker_model(lua: &Lua, ctx: &ToolContext, spec: &str, agent: &str
         || ctx
             .external_research
             .as_ref()
-            .is_some_and(|target| target.agent != entry.agent)
+            .is_some_and(|target| !same_registration(&target.agent, &entry.agent))
         || model_restricted(lua)
         || ctx.task_id.is_some()
         || !resolves_to_plugin(ctx, tool, &entry.agent.plugin)
@@ -709,7 +805,10 @@ pub(crate) fn worker_access(
         .iter()
         .flat_map(|entries| entries.values())
         .find_map(|entry| {
-            if entry.agent.plugin != plugin || entry.agent.task_tool.as_deref() != Some(tool) {
+            if entry.withdrawn
+                || entry.agent.plugin != plugin
+                || entry.agent.task_tool.as_deref() != Some(tool)
+            {
                 return None;
             }
             let profile = if entry.task_edit_args.as_ref().is_some_and(matches) {
@@ -768,13 +867,18 @@ fn with_registration<T>(
         .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
     let entry = registry
         .get(&agent.name)
-        .filter(|entry| entry.agent == *agent && agent.supports_profile(profile))
+        .filter(|entry| {
+            same_registration(&entry.agent, agent) && entry.agent.supports_profile(profile)
+        })
         .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
     read(entry)
 }
 
 async fn open(lua: &Lua, request: Open, access: &Access) -> Result<(Table, CancellationToken)> {
     let (callback, unload) = with_registration(lua, &request.agent, &request.profile, |entry| {
+        if entry.withdrawn {
+            return Err(Error::runtime(UNAVAILABLE));
+        }
         let key = match (&request.resume_id, request.profile.as_str()) {
             (None, _) => Some(&entry.open),
             (Some(_), READ) => entry.resume.as_ref(),

@@ -393,6 +393,11 @@ pub const KEYBINDS: &[Keybind] = &[
         Ctx::ModelPicker,
     ),
     single("%", "Fold or unfold provider", Ctx::ModelPicker),
+    single(
+        key::REFRESH.label,
+        "Refresh model catalogs",
+        Ctx::ModelPicker,
+    ),
     single("*", "Fold or unfold all providers", Ctx::ModelPicker),
 ];
 

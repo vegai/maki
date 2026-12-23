@@ -4,22 +4,27 @@
 
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::Duration;
 
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::model::{EXTERNAL_PREFIX, ExecutionTarget};
 use maki_providers::provider::adjust_model;
 use maki_providers::{Model, ModelTier, Timeouts, model_registry};
-use mlua::{Error as LuaError, Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
+use mlua::{
+    Error as LuaError, Function, Lua, LuaSerdeExt, RegistryKey, Result as LuaResult, Table, Value,
+};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::timeout;
 
 use crate::api::external;
-use crate::api::util::command::{ModelRequest, UiAction, ui_json_roundtrip};
+use crate::api::util::command::{ModelRequest, UiAction, plugin_loading, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::strip_traceback;
 
 const SET_ARG_ERR: &str = "expected a model spec string or an options table";
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
 const CONTEXT_WINDOW_ARG_ERR: &str =
     "context_window_override must be a whole token count, 0 or false";
 
@@ -43,9 +48,86 @@ async fn roundtrip(
 
 pub(crate) struct ModelRefresh(pub UnboundedSender<String>);
 
-/// Run a callback immediately during `maki models --refresh`. Other launches
-/// skip it. Call this before registering models from the plugin cache.
-/// A callback error prints a warning and lets the plugin use its last list.
+struct RefreshHook {
+    plugin: Arc<str>,
+    callback: RegistryKey,
+    catalog: Option<PluginPermissions>,
+}
+
+type RefreshHooks = Vec<Arc<RefreshHook>>;
+
+pub(super) fn watch_catalog(
+    lua: &Lua,
+    plugin: Arc<str>,
+    callback: Function,
+    catalog: Option<PluginPermissions>,
+) -> LuaResult<()> {
+    if !plugin_loading() {
+        return Err(LuaError::runtime(
+            "Register model refresh callbacks during plugin setup",
+        ));
+    }
+    let hook = RefreshHook {
+        plugin,
+        callback: lua.create_registry_value(callback)?,
+        catalog,
+    };
+    if lua.app_data_ref::<RefreshHooks>().is_none() {
+        lua.set_app_data(RefreshHooks::new());
+    }
+    if let Some(mut hooks) = lua.app_data_mut::<RefreshHooks>() {
+        hooks.push(Arc::new(hook));
+    }
+    Ok(())
+}
+
+pub(crate) fn clear_refresh_hooks(lua: &Lua, plugin: &str) {
+    if let Some(mut hooks) = lua.app_data_mut::<RefreshHooks>() {
+        hooks.retain(|hook| &*hook.plugin != plugin);
+    }
+}
+
+pub(crate) async fn refresh_catalogs(lua: &Lua) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let hooks = lua
+        .app_data_ref::<RefreshHooks>()
+        .map(|hooks| hooks.clone())
+        .unwrap_or_default();
+    for hook in hooks {
+        let current = || {
+            lua.app_data_ref::<RefreshHooks>()
+                .is_some_and(|hooks| hooks.iter().any(|h| Arc::ptr_eq(h, &hook)))
+        };
+        if !current() || external::model_restricted(lua) {
+            continue;
+        }
+        let run = async {
+            let callback = lua.registry_value::<Function>(&hook.callback)?;
+            if let Some(grants) = &hook.catalog {
+                let (specs, published) =
+                    callback.call_async::<(Table, Option<Function>)>(()).await?;
+                if current() {
+                    external::replace_models(lua, &hook.plugin, grants, specs)?;
+                    if let Some(published) = published {
+                        published.call_async::<()>(()).await?;
+                    }
+                }
+            } else {
+                callback.call_async::<()>(()).await?;
+            }
+            LuaResult::Ok(())
+        };
+        if !matches!(timeout(REFRESH_TIMEOUT, run).await, Ok(Ok(()))) {
+            warnings.push(hook.plugin.to_string());
+        }
+    }
+    warnings
+}
+
+/// Refresh the plugin cache during `maki models --refresh` and when the
+/// user presses Ctrl+R in the picker. Register this during setup, before
+/// reading the cache. Only the command runs the callback immediately.
+/// Use `maki.agent.on_refresh` to publish the updated list in a running UI.
 ///
 /// @param callback function Refresh the plugin's cached model list.
 /// @example
@@ -53,6 +135,9 @@ pub(crate) struct ModelRefresh(pub UnboundedSender<String>);
 #[lua_fn]
 async fn on_refresh(lua: Lua, #[ctx] plugin: Arc<str>, callback: Function) -> LuaResult<()> {
     let Some(warnings) = lua.app_data_ref::<ModelRefresh>().map(|r| r.0.clone()) else {
+        if plugin_loading() {
+            watch_catalog(&lua, plugin, callback, None)?;
+        }
         return Ok(());
     };
     if let Err(error) = callback.call_async::<()>(()).await {

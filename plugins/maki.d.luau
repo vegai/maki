@@ -11,6 +11,7 @@ declare maki: {
   NIL: any,
   agent: {
     register: @checked (spec: any) -> (),
+    on_refresh: @checked (callback: any) -> (),
     resolve_model: @checked (ctx: any, opts: any) -> (any, string?),
     cwd: @checked (ctx: any) -> (string?, string?),
     instructions: @checked (ctx: any) -> (string?, string?),

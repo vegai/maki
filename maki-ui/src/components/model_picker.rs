@@ -19,6 +19,7 @@ use maki_providers::spec::{Build, ProviderRegistry};
 use maki_storage::model::with_recent;
 
 use crate::components::Overlay;
+use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::repaint::{Cadence, Dirty, Watch};
 
@@ -29,12 +30,16 @@ const FREE_PREFIX: &str = "Free · ";
 const PRICE_SEPARATOR: &str = " · ";
 const PRICE_WIDTH: usize = 7;
 const LOADING_NOTICE: &str = "loading models...";
+const REFRESHING: &str = "Refreshing model catalogs…";
+const REFRESH_FAILED: &str = "Some catalogs could not refresh. Check the CLI and sign-in.";
+const REFRESHED: &str = "Model catalogs refreshed";
 const NO_KEY_LABEL: &str = "no key";
 const OFFLINE_LABEL: &str = "offline";
 const FALLBACK_LABEL: &str = "fallback";
 const CURRENT_MARK: &str = "● ";
 const FOOTER: &[(&str, &str)] = &[
     ("Enter", "select"),
+    (key::REFRESH.label, "refresh"),
     ("!", "strong"),
     ("^", "medium"),
     ("#", "weak"),
@@ -88,6 +93,7 @@ fn provider_row(
 
 pub enum ModelPickerAction {
     Consumed,
+    Refresh,
     Select(String),
     AssignTier(String, ModelTier),
     UnassignTier(String, ModelTier),
@@ -127,8 +133,11 @@ impl PickerItem for ModelEntry {
         &self.id
     }
 
-    fn alternate_label(&self) -> Option<&str> {
-        self.alternate_alias.as_deref()
+    fn alternate_label(&self, query: &str) -> Option<&str> {
+        self.alternate_alias.as_deref().or_else(|| {
+            (query.contains('/') && !self.is_provider && !self.spec.starts_with(EXTERNAL_PREFIX))
+                .then_some(self.spec.as_str())
+        })
     }
 
     fn suffix(&self) -> Option<&str> {
@@ -208,7 +217,7 @@ impl ExternalChoice {
 /// another tab changed.
 #[derive(Default)]
 pub struct PickerMemory {
-    external: BTreeMap<String, ExternalChoice>,
+    external: ArcSwap<BTreeMap<String, ExternalChoice>>,
     recents: ArcSwap<Vec<String>>,
     /// Providers listed with their models. Every other one is folded.
     expanded: ArcSwap<BTreeSet<String>>,
@@ -217,19 +226,19 @@ pub struct PickerMemory {
 impl PickerMemory {
     pub fn new(recents: Vec<String>, expanded: BTreeSet<String>) -> Self {
         Self {
-            external: BTreeMap::new(),
+            external: ArcSwap::default(),
             recents: ArcSwap::from_pointee(recents),
             expanded: ArcSwap::from_pointee(expanded),
         }
     }
 
     pub(crate) fn set_external(
-        &mut self,
+        &self,
         agents: &[Descriptor],
         policy: &ModelPolicy,
         permissions: &PermissionManager,
     ) {
-        self.external = agents
+        let choices = agents
             .iter()
             .filter(|agent| !agent.unlisted)
             .filter_map(|agent| {
@@ -246,28 +255,36 @@ impl PickerMemory {
                 ))
             })
             .collect();
+        self.external.store(Arc::new(choices));
     }
 
-    pub(crate) fn external_models(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn external_models(&self) -> Vec<String> {
         self.external
+            .load()
             .iter()
-            .map(|(spec, choice)| choice.alias.as_deref().unwrap_or(spec))
+            .map(|(spec, choice)| choice.alias.as_ref().unwrap_or(spec).clone())
+            .collect()
     }
 
     fn can_assign(&self, spec: &str, tier: ModelTier) -> bool {
         !spec.starts_with(EXTERNAL_PREFIX)
             || (tier != ModelTier::Compaction
-                && self.external.get(spec).is_some_and(|choice| choice.worker))
+                && self
+                    .external
+                    .load()
+                    .get(spec)
+                    .is_some_and(|choice| choice.worker))
     }
 
-    pub(crate) fn selector(&self, alias: &str) -> Option<&str> {
+    pub(crate) fn selector(&self, alias: &str) -> Option<String> {
         self.external
+            .load()
             .iter()
             .find(|(_, choice)| {
                 choice.alias.as_deref() == Some(alias)
                     || choice.alternate_alias.as_deref() == Some(alias)
             })
-            .map(|(spec, _)| spec.as_str())
+            .map(|(spec, _)| spec.clone())
     }
 
     pub fn record_recent(&self, spec: &str, policy: &ModelPolicy) {
@@ -285,6 +302,7 @@ pub struct ModelPicker {
     memory: Arc<PickerMemory>,
     current_spec: String,
     needs_rebuild: bool,
+    catalog_notice: Option<&'static str>,
     /// Entry to restore on refresh: `(was_recent, spec)`. Seeded from the
     /// preselection at open so it survives the background list arriving, and
     /// moved by user navigation.
@@ -300,6 +318,7 @@ impl ModelPicker {
             memory: Arc::default(),
             current_spec: String::new(),
             needs_rebuild: false,
+            catalog_notice: None,
             anchor: None,
         }
     }
@@ -320,6 +339,7 @@ impl ModelPicker {
     }
 
     pub fn open(&mut self, current_spec: &str) {
+        self.catalog_notice = None;
         self.current_spec = current_spec.to_owned();
         self.anchor = None;
         self.needs_rebuild = false;
@@ -360,11 +380,30 @@ impl ModelPicker {
     /// A slow provider leaves a short list that looks final without this.
     fn show_loading(&mut self) {
         let loading = self.available.get().is_some_and(|list| list.loading);
-        self.picker.set_notice(loading.then_some(LOADING_NOTICE));
+        self.picker.set_notice(match self.catalog_notice {
+            Some(REFRESHING | REFRESH_FAILED) => self.catalog_notice,
+            _ if loading => Some(LOADING_NOTICE),
+            other => other,
+        });
+    }
+
+    pub(crate) fn finish_refresh(&mut self, success: bool) {
+        self.catalog_notice = Some(if success { REFRESHED } else { REFRESH_FAILED });
+        self.needs_rebuild = true;
+    }
+
+    pub(crate) fn update_catalog(
+        &self,
+        agents: &[Descriptor],
+        policy: &ModelPolicy,
+        permissions: &PermissionManager,
+    ) {
+        self.memory.set_external(agents, policy, permissions);
     }
 
     fn load_entries(&self) -> Vec<ModelEntry> {
         let list = self.available.get();
+        let external = self.memory.external.load();
         // A model the provider has retired must not linger in Recent. Only a
         // provider that answered live can say it is gone: a failed probe falls
         // back to a short static list, and snapshots taken while discovery is
@@ -384,10 +423,7 @@ impl ModelPicker {
                 continue;
             }
             let entry = if spec.starts_with(EXTERNAL_PREFIX) {
-                self.memory
-                    .external
-                    .get(spec)
-                    .map(|choice| choice.entry(spec))
+                external.get(spec).map(|choice| choice.entry(spec))
             } else {
                 parse_model_entry(spec)
             };
@@ -402,11 +438,7 @@ impl ModelPicker {
             }
         }
         let mut groups: BTreeMap<(String, String), Vec<ModelEntry>> = BTreeMap::new();
-        let cli = self
-            .memory
-            .external
-            .iter()
-            .map(|(spec, choice)| choice.entry(spec));
+        let cli = external.iter().map(|(spec, choice)| choice.entry(spec));
         let native = list
             .iter()
             .flat_map(|l| &l.specs)
@@ -521,10 +553,9 @@ impl ModelPicker {
                 .get()
                 .iter()
                 .flat_map(|l| &l.specs)
-                .map(String::as_str)
+                .cloned()
                 .chain(self.memory.external_models())
-                .filter_map(|spec| spec.split_once('/'))
-                .map(|(slug, _)| slug.to_owned())
+                .filter_map(|spec| spec.split_once('/').map(|(slug, _)| slug.to_owned()))
                 .collect()
         } else {
             BTreeSet::new()
@@ -538,6 +569,14 @@ impl ModelPicker {
     }
 
     fn handle_key_inner(&mut self, key: KeyEvent) -> ModelPickerAction {
+        if key::REFRESH.matches(key) {
+            if self.catalog_notice == Some(REFRESHING) {
+                return ModelPickerAction::Consumed;
+            }
+            self.catalog_notice = Some(REFRESHING);
+            self.show_loading();
+            return ModelPickerAction::Refresh;
+        }
         if key.code == FOLD_ALL_KEY {
             return self.toggle_all_folds();
         }
@@ -704,9 +743,11 @@ mod tests {
     const CLI_SPEC: &str = "@fixture/read";
 
     fn cli_picker(recent: Vec<String>, choice: Option<ExternalChoice>) -> ModelPicker {
-        let mut memory = PickerMemory::new(recent, BTreeSet::new());
+        let memory = PickerMemory::new(recent, BTreeSet::new());
         if let Some(choice) = choice {
-            memory.external.insert(CLI_SPEC.into(), choice);
+            memory
+                .external
+                .store(Arc::new(BTreeMap::from([(CLI_SPEC.into(), choice)])));
         }
         let mut picker =
             ModelPicker::new(Arc::new(ArcSwapOption::empty())).sharing(Arc::new(memory));
@@ -771,11 +812,8 @@ mod tests {
             ..Default::default()
         };
         let mut picker = cli_picker(Vec::new(), Some(choice));
-        assert_eq!(
-            picker.memory.external_models().collect::<Vec<_>>(),
-            [PRIMARY]
-        );
-        assert_eq!(picker.memory.selector(query), Some(CLI_SPEC));
+        assert_eq!(picker.memory.external_models(), [PRIMARY]);
+        assert_eq!(picker.memory.selector(query).as_deref(), Some(CLI_SPEC));
         for ch in query.chars() {
             picker.handle_key(key(KeyCode::Char(ch)));
         }
@@ -908,14 +946,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn providers_open_folded_but_search_still_finds_their_models() {
+    #[test_case(GLM_FILTER; "model_id")]
+    #[test_case(SWAPPED_SPEC; "full_spec")]
+    fn providers_open_folded_but_search_still_finds_their_models(query: &str) {
         let mut p = ModelPicker::new(test_models());
         p.open("");
         assert!(!lists_models_of(&p, PROVIDER));
         assert!(!lists_models_of(&p, ZAI));
 
-        p.handle_paste("glm");
+        p.handle_paste(query);
         let action = p.handle_key(key(KeyCode::Enter));
         assert!(matches!(action, ModelPickerAction::Select(ref s) if s == SWAPPED_SPEC));
     }
@@ -1079,6 +1118,32 @@ mod tests {
         let action = p.handle_key(cancel_key);
         assert!(matches!(action, ModelPickerAction::Close));
         assert!(!p.is_open());
+    }
+
+    #[test]
+    fn picker_coalesces_refreshes_and_retries_after_failure() {
+        let mut picker = cli_picker(Vec::new(), Some(ExternalChoice::default()));
+        picker.handle_paste(CLI_SPEC);
+        let refresh = kb::REFRESH.to_key_event();
+        assert!(matches!(
+            picker.handle_key(refresh),
+            ModelPickerAction::Refresh
+        ));
+        assert!(matches!(
+            picker.handle_key(refresh),
+            ModelPickerAction::Consumed
+        ));
+        picker.finish_refresh(false);
+        assert_eq!(picker.refresh(), Dirty::YES);
+        assert!(matches!(
+            picker.handle_key(refresh),
+            ModelPickerAction::Refresh
+        ));
+        picker.finish_refresh(true);
+        assert_eq!(picker.refresh(), Dirty::YES);
+        assert!(
+            matches!(picker.handle_key(key(KeyCode::Enter)), ModelPickerAction::Select(s) if s == CLI_SPEC)
+        );
     }
 
     #[test]

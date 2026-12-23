@@ -1734,6 +1734,32 @@ maki.agent.register({name="local", display_name="Local", profiles={"read"}, open
 
 ---
 
+### `maki.agent.on_refresh()` {#maki-agent-on_refresh}
+
+```lua
+maki.agent.on_refresh({callback})
+```
+
+Publish the plugin's selectable models after a picker refresh. Register
+this after the cache callbacks in `maki.model.on_refresh`. Return an array
+of `maki.agent.register` specs and optionally a function to update local
+routing after publication. A bad list leaves the previous list in
+place. Existing sessions keep their original callbacks and permissions.
+
+Requires the `run` [plugin permission](#plugin-permissions).
+
+**Parameters:**
+
+- `{callback}` (`function`) Build the complete list from the plugin cache.
+
+**Example:**
+
+```lua
+maki.agent.on_refresh(function() return models_from_cache() end)
+```
+
+---
+
 ### `maki.agent.resolve_model()` {#maki-agent-resolve_model}
 
 ```lua
@@ -5473,9 +5499,10 @@ if maki.model.is_external(spec) then print("Separate session") end
 maki.model.on_refresh({callback})
 ```
 
-Run a callback immediately during `maki models --refresh`. Other launches
-skip it. Call this before registering models from the plugin cache.
-A callback error prints a warning and lets the plugin use its last list.
+Refresh the plugin cache during `maki models --refresh` and when the
+user presses Ctrl+R in the picker. Register this during setup, before
+reading the cache. Only the command runs the callback immediately.
+Use `maki.agent.on_refresh` to publish the updated list in a running UI.
 
 **Parameters:**
 

@@ -31,7 +31,9 @@ use maki_agent::{
 };
 use maki_config::{ModelPolicy, ToolKey, UiConfig};
 use maki_lua::session_snapshot::STATUS_IDLE;
-use maki_lua::{InputMode, PackPlan, PluginHost, PluginReach, SessionEndReason, UiAction, UiReply};
+use maki_lua::{
+    EventHandle, InputMode, PackPlan, PluginHost, PluginReach, SessionEndReason, UiAction, UiReply,
+};
 
 pub(crate) use self::commands::Command;
 use maki_providers::model::EXTERNAL_PREFIX;
@@ -758,7 +760,7 @@ impl Project<'_> {
     }
 
     pub async fn interactive(
-        &self,
+        &mut self,
         host: &mut PluginHost,
         mut selection: Selection,
         warnings: Vec<String>,
@@ -904,7 +906,7 @@ impl Project<'_> {
 }
 
 struct Direct<'a, 'p> {
-    project: &'a Project<'p>,
+    project: &'a mut Project<'p>,
     ui: Startup<'a>,
     state: &'a mut UiState,
     tabs: &'a mut Tabs,
@@ -914,6 +916,19 @@ struct Direct<'a, 'p> {
 }
 
 impl Workspace for Direct<'_, '_> {
+    fn update_catalog(&mut self, agents: Vec<Descriptor>) {
+        self.project.agents = agents;
+        for tab in self.tabs.external_tabs() {
+            if tab.model_picker.is_open() {
+                tab.model_picker.update_catalog(
+                    &self.project.agents,
+                    self.project.policy,
+                    &self.project.permissions,
+                );
+            }
+        }
+    }
+
     fn ui(&mut self) -> Ui<'_> {
         Ui {
             services: self.project.services,
@@ -927,6 +942,11 @@ impl Workspace for Direct<'_, '_> {
 
     fn backend_action(&mut self, _index: usize, action: Action) {
         let overrides = match action {
+            Action::RefreshCatalogs => {
+                self.state
+                    .refresh_catalogs(&self.project.services.lua_event_handle);
+                return;
+            }
             Action::AssignTier(spec, tier) => model_registry::set(spec, tier),
             Action::UnassignTier(spec, tier) => model_registry::unset(&spec, tier),
             Action::RefreshProvider { .. } | Action::RefreshModels => return,
@@ -936,7 +956,7 @@ impl Workspace for Direct<'_, '_> {
     }
 
     async fn command(&mut self, command: &mut Command) -> Result<()> {
-        let project = self.project;
+        let project = &*self.project;
         if self.tabs.run_local(command).await? {
             return Ok(());
         }
@@ -1163,7 +1183,7 @@ fn model_picker(
         .into_iter()
         .filter(|spec| spec.starts_with(EXTERNAL_PREFIX) || specs.contains(spec))
         .collect();
-    let mut memory = PickerMemory::new(recent, expanded);
+    let memory = PickerMemory::new(recent, expanded);
     memory.set_external(agents, policy, permissions);
     let list = ModelList {
         specs,
@@ -1185,6 +1205,7 @@ fn picker_caret(position: Position) -> Caret {
 }
 
 pub async fn choose_initial_model(
+    host: &EventHandle,
     agents: &[Descriptor],
     policy: &ModelPolicy,
     permissions: &PermissionManager,
@@ -1199,7 +1220,18 @@ pub async fn choose_initial_model(
             let _ = picker.refresh();
             picker.view(frame, frame.area()).1.map(picker_caret)
         })?;
-        let Some(event) = driver.input.next().await else {
+        let event = tokio::select! {
+            catalogs = driver.state.refreshed_catalogs() => {
+                let success = catalogs.is_some_and(|(agents, warnings)| {
+                    picker.update_catalog(&agents, policy, permissions);
+                    warnings.is_empty()
+                });
+                picker.finish_refresh(success);
+                continue;
+            }
+            event = driver.input.next() => event,
+        };
+        let Some(event) = event else {
             return Ok(None);
         };
         match event {
@@ -1210,6 +1242,9 @@ pub async fn choose_initial_model(
                 return Ok(None);
             }
             Input::Key(key) if key.kind != KeyEventKind::Release => match picker.handle_key(key) {
+                ModelPickerAction::Refresh => {
+                    driver.state.refresh_catalogs(host);
+                }
                 ModelPickerAction::Select(spec) => {
                     return Ok(spec.starts_with(EXTERNAL_PREFIX).then_some(InitialModel {
                         spec,
@@ -1409,7 +1444,8 @@ impl Tabs {
                 self.focus_index(next % count);
             }
             Action::External(command) => self.request(command),
-            Action::RefreshModels
+            Action::RefreshCatalogs
+            | Action::RefreshModels
             | Action::RefreshProvider { .. }
             | Action::AssignTier(..)
             | Action::UnassignTier(..) => return Some(action),
