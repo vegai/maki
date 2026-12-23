@@ -56,20 +56,51 @@ install the binary RPM with `sudo dnf install ./FILE.x86_64.rpm`. On Arch,
 use `sudo pacman -U ./FILE.pkg.tar.zst`. Keep the previous packages and
 back up the Maki configuration and plugin directory before upgrading.
 
-If you already manage ACP with `maki.pack.add`, update that installation
-with `/packupdate acp` after updating its source. Avoid loading two copies.
-For a fresh Vibe-only installation, inspect the archive and `plugin.toml`
-first. A manual install grants the requested file, process and environment
-permissions at startup without a prompt.
+### Install or update Vibe
+
+Use the Vibe archive built alongside the packages. Verify its checksum
+against a trusted manifest before running the helper. Extract each new
+release in a fresh directory.
 
 ```sh
-dir="${XDG_DATA_HOME:-$HOME/.local/share}/maki/site/pack/local/start"
-mkdir -p "$dir"
-mkdir "$dir/acp" && tar -xzf maki-acp-vibe-REVISION.tar.gz -C "$dir/acp"
+sha256sum -c maki-acp-vibe-REVISION.SHA256SUMS
+mkdir vibe-REVISION
+tar -xzf maki-acp-vibe-REVISION.tar.gz -C vibe-REVISION
+cd vibe-REVISION
+python3 maintain.py install
 ```
 
-Sign in with Vibe and follow the [CLI model setup](../site/docs/content/cli/_index.md#cli-models)
-to enable the local catalog and private editing. Check `maki models`
-before launching a session. To roll back, restore the previous plugin and
-configuration, then use `dnf downgrade` or `pacman -U` with the old binary
-package.
+The helper prints the tested uv installation command. Install the matching
+CLI and harness if needed, sign in with `vibe --setup`, then repeat the
+last command. For another installation, pass `--vibe-python /absolute/path/to/python3`.
+Keep the matching `vibe-acp` on PATH. The helper needs Python 3, Git
+and Bubblewrap.
+
+On first use the helper writes a Vibe configuration only if `init.lua`
+is absent. Otherwise it prints settings to merge. Start `maki` to review
+the package permissions. For an upgrade, run `/packupdate acp`, inspect
+the changes and restart Maki. Check the installed revision and versions
+from the same directory.
+
+```sh
+python3 maintain.py doctor
+maki models
+```
+
+The local package source stays in the XDG data directory. Keep the
+previous archive to stage it again for rollback. The helper leaves
+permissions and existing configuration files under Maki's control.
+See [CLI model setup](../site/docs/content/cli/_index.md#cli-models)
+for model selection and editing permissions.
+
+### Update an existing checkout
+
+For a managed Git checkout, transfer the new commits to that checkout
+first. Keep its path and branch. Use `python3 maintain.py doctor` there
+to compare the checkout with the installed pin. Run `/packupdate acp`
+and check again. Keep private checkouts on trusted machines. Installing
+a Vibe archive over a different source is blocked.
+
+For a host rollback, restore the previous plugin revision and
+configuration and run `dnf downgrade` or `pacman -U` with the old
+binary package.
