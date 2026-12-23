@@ -500,7 +500,7 @@ pub enum Command {
     },
     /// List all available models
     Models {
-        /// Refetch the models.dev catalog, ignoring its 24h cache
+        /// Refresh plugin model lists and refetch models.dev, ignoring its 24h cache
         #[arg(long)]
         refresh: bool,
     },

@@ -997,6 +997,7 @@ mod tests {
             model_alias: None,
             inline_review: false,
             model_label: None,
+            model_hint: None,
             task_tool: None,
             profile_scopes: Default::default(),
         }];

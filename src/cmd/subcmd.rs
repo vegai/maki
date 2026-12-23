@@ -596,7 +596,7 @@ pub async fn models(
     trust_mode: TrustMode,
 ) -> Result<()> {
     // Model listing calls plugin hooks, so the host outlives the fetch.
-    let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode, refresh).await?;
     for agent in host.event_handle().external_agents().await? {
         if let Some(spec) = agent.public_model(&config.provider.model_policy) {
             println!("{spec}");
@@ -638,7 +638,7 @@ pub async fn index(
 ) -> Result<()> {
     // Load-bearing binding: `index` is a Lua builtin, and dropping the host
     // stops the Lua thread the tool runs on.
-    let (_host, _config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (_host, _config) = super::cli_stack(no_plugins, no_jit, trust_mode, false).await?;
 
     let abs_path = Path::new(path)
         .canonicalize()
@@ -729,7 +729,7 @@ pub async fn prompt(
         bail!("--plan can only be used with the 'system' prompt variant");
     }
 
-    let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode).await?;
+    let (host, config) = super::cli_stack(no_plugins, no_jit, trust_mode, false).await?;
 
     let vars = template::env_vars();
     let reg = ToolRegistry::global_arc();

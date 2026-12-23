@@ -455,6 +455,7 @@ pub enum Request {
     /// Plugins are loaded, so native codegen may start using idle time. Sent
     /// last so it never interleaves with the loads themselves.
     WarmJit,
+    RefreshModels(UnboundedSender<String>),
     /// Install a `SessionSnapshotSlot` on the Lua thread. Headless drivers send
     /// one so `maki.session.read` works without a UI to ask.
     InstallSessionSnapshot {
@@ -6124,6 +6125,9 @@ pub fn spawn(
                             break;
                         }
                         Request::WarmJit => codegen_armed = true,
+                        Request::RefreshModels(warnings) => {
+                            rt.lua.set_app_data(crate::api::model::ModelRefresh(warnings));
+                        }
                         Request::InstallSessionSnapshot { provider } => {
                             rt.lua
                                 .set_app_data(crate::api::session::SessionSnapshotSlot(provider));

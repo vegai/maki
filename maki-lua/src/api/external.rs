@@ -194,6 +194,7 @@ pub(crate) fn register(
     let model_alias = spec.opt::<String>("model_alias")?;
     let selectable = spec.opt("selectable")?.unwrap_or(false);
     let model_label = spec.opt::<String>("model_label")?;
+    let model_hint = spec.opt::<String>("model_hint")?;
     let display_name = spec.get::<String>("display_name")?;
     let profiles = spec.get::<Vec<String>>("profiles")?;
     if let Some(alias) = &model_alias
@@ -224,9 +225,10 @@ pub(crate) fn register(
         || !name
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
-        || model_label
-            .as_deref()
-            .is_some_and(|label| !valid_label(label))
+        || [model_label.as_deref(), model_hint.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|label| !valid_label(label))
         || !valid_label(&display_name)
         || profiles.is_empty()
         || profiles.iter().any(|p| !matches!(p.as_str(), READ | CODE))
@@ -248,6 +250,7 @@ pub(crate) fn register(
             selectable,
             unlisted: spec.opt("unlisted")?.unwrap_or(false),
             model_alias,
+            model_hint,
             inline_review,
             sandbox_checks,
             project_tools: coding && spec.opt_bool("project_tools").unwrap_or(false),

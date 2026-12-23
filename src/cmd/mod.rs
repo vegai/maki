@@ -161,6 +161,7 @@ async fn cli_stack(
     no_plugins: bool,
     no_jit: bool,
     trust_mode: TrustMode,
+    refresh_models: bool,
 ) -> Result<(PluginHost, Config)> {
     // First, as in `cmd::tui::run`, so anything that resolves a model sees the
     // models the TUI would.
@@ -179,7 +180,10 @@ async fn cli_stack(
         !no_jit,
     )
     .context("initialize lua plugin host")?;
-    let (config, warnings) = load_plugins(
+    let refresh = refresh_models
+        .then(|| host.request_model_refresh())
+        .transpose()?;
+    let (config, mut warnings) = load_plugins(
         &mut host,
         no_plugins,
         BuiltinFailure::Fatal,
@@ -209,6 +213,11 @@ async fn cli_stack(
     setup::init_logging(&config.storage, trust.project_config.config_root());
     setup::init_telemetry(&config.telemetry);
     setup::install_panic_log_hook();
+    if let Some(mut refresh) = refresh {
+        while let Ok(warning) = refresh.try_recv() {
+            warnings.push(warning);
+        }
+    }
     report_warnings(warnings);
     Ok((host, config))
 }
@@ -249,7 +258,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             // plugin load has published them, and `login`/`logout` drive a hook
             // that runs on the host's Lua thread, so `_host` stays bound for the
             // whole arm.
-            let _host = cli_stack(cli.no_plugins, cli.no_jit, trust_mode).await?;
+            let _host = cli_stack(cli.no_plugins, cli.no_jit, trust_mode, false).await?;
             match action {
                 AuthAction::Login { provider } => {
                     subcmd::auth_login(provider.as_deref(), &storage).await?
@@ -289,7 +298,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             // Pricing resolves each session's model against the registry, so
             // plugin providers and the catalog must load first, as in `maki
             // models`.
-            let _host = cli_stack(cli.no_plugins, cli.no_jit, trust_mode).await?;
+            let _host = cli_stack(cli.no_plugins, cli.no_jit, trust_mode, false).await?;
             usage::run(
                 usage::Options {
                     period: by,
@@ -328,7 +337,7 @@ pub async fn dispatch(mut cli: Cli) -> Result<()> {
             MigrateAction::Xdg => migrate::xdg()?,
             MigrateAction::Providers => {
                 // A script counts as ported once a plugin registers its slug.
-                let _host = cli_stack(cli.no_plugins, cli.no_jit, trust_mode).await?;
+                let _host = cli_stack(cli.no_plugins, cli.no_jit, trust_mode, false).await?;
                 migrate::providers()?
             }
         },

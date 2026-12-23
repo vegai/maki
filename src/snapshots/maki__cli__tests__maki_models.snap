@@ -8,7 +8,7 @@ Usage: maki models [OPTIONS]
 
 Options:
       --refresh
-          Refetch the models.dev catalog, ignoring its 24h cache
+          Refresh plugin model lists and refetch models.dev, ignoring its 24h cache
 
   -h, --help
           Print help

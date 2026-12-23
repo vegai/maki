@@ -44,6 +44,7 @@ pub struct Descriptor {
     pub inline_review: bool,
     pub model_alias: Option<String>,
     pub model_label: Option<String>,
+    pub model_hint: Option<String>,
     pub task_tool: Option<String>,
     pub profile_scopes: BTreeMap<String, String>,
 }

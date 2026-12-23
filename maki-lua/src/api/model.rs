@@ -3,12 +3,13 @@
 //! locally and works without a UI.
 
 use std::fmt::Display;
+use std::sync::Arc;
 
 use maki_lua_macro::{lua_fn, lua_table};
 use maki_providers::model::{EXTERNAL_PREFIX, ExecutionTarget};
 use maki_providers::provider::adjust_model;
 use maki_providers::{Model, ModelTier, Timeouts, model_registry};
-use mlua::{Error as LuaError, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
+use mlua::{Error as LuaError, Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::external;
@@ -16,6 +17,7 @@ use crate::api::util::command::{ModelRequest, UiAction, ui_json_roundtrip};
 use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
+use crate::runtime::strip_traceback;
 
 const SET_ARG_ERR: &str = "expected a model spec string or an options table";
 const CONTEXT_WINDOW_ARG_ERR: &str =
@@ -37,6 +39,28 @@ async fn roundtrip(
         reply_tx,
     })
     .await
+}
+
+pub(crate) struct ModelRefresh(pub UnboundedSender<String>);
+
+/// Run a callback immediately during `maki models --refresh`. Other launches
+/// skip it. Call this before registering models from the plugin cache.
+/// A callback error prints a warning and lets the plugin use its last list.
+///
+/// @param callback function Refresh the plugin's cached model list.
+/// @example
+/// maki.model.on_refresh(function() assert(update_catalog()) end)
+#[lua_fn]
+async fn on_refresh(lua: Lua, #[ctx] plugin: Arc<str>, callback: Function) -> LuaResult<()> {
+    let Some(warnings) = lua.app_data_ref::<ModelRefresh>().map(|r| r.0.clone()) else {
+        return Ok(());
+    };
+    if let Err(error) = callback.call_async::<()>(()).await {
+        let detail = strip_traceback(&error);
+        let reason = detail.lines().next().unwrap_or_default();
+        let _ = warnings.send(format!("{plugin}: model refresh failed: {reason}"));
+    }
+    Ok(())
 }
 
 fn model_info_table(lua: &Lua, model: &Model) -> LuaResult<Table> {
@@ -356,8 +380,9 @@ lua_table! {
     "maki.model" => pub(crate) fn create_model_table(
         tx: Option<UnboundedSender<UiAction>>,
         perms: &PluginPermissions,
+        plugin: Arc<str>,
     ),
-    DOCS [get(tx), available(tx), set(perms, tx), tier(), info(), is_external()]
+    DOCS [get(tx), available(tx), set(perms, tx), tier(), info(), is_external(), on_refresh(plugin)]
 }
 
 /// `nil` leaves the cap alone, `false` or `0` lifts it. Anything else that
@@ -416,9 +441,39 @@ mod tests {
 
     fn lua_with_model(tx: Option<UnboundedSender<UiAction>>) -> Lua {
         let lua = Lua::new();
-        let t = create_model_table(&lua, tx, &PluginPermissions::trusted()).unwrap();
+        let t = create_model_table(&lua, tx, &PluginPermissions::trusted(), "test".into()).unwrap();
         lua.globals().set("model", t).unwrap();
         lua
+    }
+
+    #[test_case(false; "ordinary_startup_uses_cache")]
+    #[test_case(true; "explicit_refresh_waits_and_reports_failure")]
+    #[tokio::test]
+    async fn refresh_runs_before_registration(requested: bool) {
+        const OFFLINE: &str = "catalog offline";
+        let lua = lua_with_model(None);
+        let (tx, mut warnings) = unbounded_channel();
+        if requested {
+            lua.set_app_data(ModelRefresh(tx));
+        }
+        lua.globals().set("failure", OFFLINE).unwrap();
+        let refreshed = lua
+            .load(
+                r#"
+            local refreshed = false
+            model.on_refresh(function() error(failure, 0) end)
+            model.on_refresh(function() refreshed = true end)
+            return refreshed
+        "#,
+            )
+            .eval_async::<bool>()
+            .await
+            .unwrap();
+        assert_eq!(refreshed, requested);
+        assert_eq!(
+            warnings.try_recv().is_ok_and(|msg| msg.contains(OFFLINE)),
+            requested
+        );
     }
 
     /// The receiver is dropped up front, so the request cannot even leave.

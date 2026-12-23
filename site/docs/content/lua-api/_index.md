@@ -1633,7 +1633,8 @@ to clear them. Keep raw tool arguments and results out of the list.
 
 Set `selectable = true` to offer a read profile in the model picker.
 Only opt in after isolating launch settings and enforcing profile denials.
-Set `model_label` to a searchable description of the model or alias.
+Set `model_label` to the group name and `model_hint` to a short note shown
+beside a model, such as the version its alias selected at last refresh.
 Use `unlisted = true` to keep an old selector out of the model list
 while still accepting it by its owner-qualified name.
 Set `model_alias` to a unique `provider/model` name for a selectable
@@ -5459,6 +5460,28 @@ This checks the name only. Use `maki.model.info` to check availability.
 
 ```lua
 if maki.model.is_external(spec) then print("Separate session") end
+```
+
+---
+
+### `maki.model.on_refresh()` {#maki-model-on_refresh}
+
+```lua
+maki.model.on_refresh({callback})
+```
+
+Run a callback immediately during `maki models --refresh`. Other launches
+skip it. Call this before registering models from the plugin cache.
+A callback error prints a warning and lets the plugin use its last list.
+
+**Parameters:**
+
+- `{callback}` (`function`) Refresh the plugin's cached model list.
+
+**Example:**
+
+```lua
+maki.model.on_refresh(function() assert(update_catalog()) end)
 ```
 
 

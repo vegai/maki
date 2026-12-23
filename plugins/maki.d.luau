@@ -145,6 +145,7 @@ declare maki: {
     tier: @checked (name: string, provider: string?) -> (any, string?),
     info: @checked (spec: string) -> (any, string?),
     is_external: @checked (spec: string) -> (boolean),
+    on_refresh: @checked (callback: any) -> (),
   },
   net: {
     request: @checked (url: string, opts: any) -> (any, string?),

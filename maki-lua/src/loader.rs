@@ -526,6 +526,17 @@ impl PluginHost {
         Ok(())
     }
 
+    /// Call before loading any plugin, including init.lua. Each refresh runs
+    /// during registration so this same invocation lists the new selectors.
+    pub fn request_model_refresh(&self) -> Result<UnboundedReceiver<String>, PluginError> {
+        let (tx, rx) = unbounded_channel();
+        self.inner
+            .tx
+            .send(Request::RefreshModels(tx))
+            .map_err(|_| PluginError::HostDead)?;
+        Ok(rx)
+    }
+
     pub fn load_builtins(&mut self, config: &PluginsConfig) -> Result<(), PluginError> {
         let result = self.send_builtin_loads(config);
         // Armed even when a load failed, so a caller that only warns about the

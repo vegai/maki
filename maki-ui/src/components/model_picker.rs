@@ -153,6 +153,7 @@ impl PickerItem for ModelEntry {
 #[derive(Default)]
 struct ExternalChoice {
     label: Option<String>,
+    hint: Option<String>,
     alias: Option<String>,
     profile: Option<&'static str>,
     worker: bool,
@@ -179,7 +180,7 @@ impl ExternalChoice {
             },
             provider: slug.unwrap_or_default().into(),
             provider_display: display.into(),
-            suffix: None,
+            suffix: self.hint.clone(),
             detail: if detail.is_empty() {
                 format!("{mode} · CLI · billing unverified")
             } else {
@@ -228,6 +229,7 @@ impl PickerMemory {
                     agent.model_spec(policy)?,
                     ExternalChoice {
                         label: agent.model_label.clone(),
+                        hint: agent.model_hint.clone(),
                         alias: agent.model_alias.clone(),
                         profile: agent.default_profile(permissions),
                         worker: agent.task_tool.is_some(),
@@ -378,7 +380,11 @@ impl ModelPicker {
                 parse_model_entry(spec)
             };
             if let Some(mut e) = entry {
-                e.suffix = Some(std::mem::take(&mut e.provider_display));
+                let provider = std::mem::take(&mut e.provider_display);
+                e.suffix = Some(match e.suffix {
+                    Some(hint) => format!("{provider} · {hint}"),
+                    None => provider,
+                });
                 e.provider_display = RECENT_SECTION.to_string();
                 entries.push(e);
             }
@@ -745,8 +751,10 @@ mod tests {
     #[test_case(false; "omit_unavailable_owner")]
     fn recent_cli_selection(registered: bool) {
         const ALIAS: &str = "local-cli/fast";
+        const VERSION: &str = "fast-2-1";
         let choice = registered.then(|| ExternalChoice {
             alias: Some(ALIAS.into()),
+            hint: Some(VERSION.into()),
             ..Default::default()
         });
         let mut picker = cli_picker(vec![CLI_SPEC.into()], choice);
@@ -754,6 +762,12 @@ mod tests {
         if registered {
             let recent = entries.iter().find(|entry| entry.is_recent()).unwrap();
             assert_eq!(recent.id, ALIAS);
+            assert!(recent.suffix().unwrap().contains(VERSION));
+            let current = entries
+                .iter()
+                .find(|entry| !entry.is_recent() && entry.spec == CLI_SPEC)
+                .unwrap();
+            assert_eq!(current.suffix(), Some(VERSION));
             assert!(
                 matches!(picker.handle_key(key(KeyCode::Enter)), ModelPickerAction::Select(spec) if spec == CLI_SPEC)
             );

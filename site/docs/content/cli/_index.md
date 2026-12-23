@@ -104,10 +104,14 @@ maki auth status
 
 ```bash
 maki models
-maki models --refresh    # refetch the models.dev catalog
+maki models --refresh    # refresh plugin model lists and models.dev
 ```
 
 One spec per line, warnings on stderr. Built-in and script providers are listed live, catalog-backed providers from the models.dev cache, which expires after 24 hours and supplies model pricing and context windows. `--refresh` refetches it. When the refetch fails, the cached catalog stays in place, the list still prints, and the command exits non-zero.
+
+Plugins can refresh their own lists before Maki prints them. A plugin
+refresh failure prints a warning. See [CLI models](#cli-models) for
+Claude Code and Vibe.
 
 ### `maki session`
 
@@ -321,7 +325,29 @@ maki -m claude-code/haiku
 maki -m vibe/current
 ```
 
-The local Claude edition offers Haiku. It can also offer Sonnet and Opus.
+To discover models in the local Claude edition, add `claude-code/*` to
+`plugins.acp.read_models`. Add it to `code_models` to enable Build for
+the same models. Keep any existing entries for other CLIs.
+
+```lua
+read_models = "claude-code/*,vibe/*",
+code_models = "claude-code/*,vibe/*",
+```
+
+Run `maki models --refresh`, then open a new Maki session or run
+`/reload` in an idle session. The refresh reads the signed-in CLI catalogs
+without sending a prompt. An ordinary launch uses the saved lists.
+In the picker, a family name shows the version reported at last refresh.
+For example, `claude-code/opus` follows the CLI default. Select
+`claude-code/opus-5-5` to keep that version when the default changes.
+Use the names listed on your machine.
+
+```sh
+maki models --refresh
+maki -m claude-code/opus-5-6
+maki -m claude-code/fable-5-2
+```
+
 `vibe/current` uses the model in the Vibe configuration. For a named Vibe
 model, use its entry in `/model`. Maki checks the reported selection before
 sending the first prompt. Sign in with the corresponding CLI. The CLI
@@ -623,7 +649,7 @@ new tab or task.
 
 | CLI | Requirement | Extra tools |
 | --- | --- | --- |
-| Claude Code 2.1.339 | Adapter 0.115.0 | `mcp__maki__index`, `mcp__maki__read`, `mcp__maki__code_execution` |
+| Claude Code 2.1.339 or 2.1.354 | Adapter 0.115.0 | `mcp__maki__index`, `mcp__maki__read`, `mcp__maki__code_execution` |
 | Vibe 3.2.7 with harness 0.1.49 or 3.2.4 with 0.1.44 | Set `vibe_python` to the absolute interpreter path. Plan can also use `vibe_thinking_python`. | `maki.index`, `maki.read`, `maki.code_execution` |
 
 Try a large source file in a trusted project.
@@ -718,8 +744,10 @@ code_models = "vibe/*",
 ```
 
 Run `maki models | grep '^vibe/'` to see eligible models. Listing them
-does not start Vibe. If the catalog is missing or expired, open Vibe
-to refresh it and restart Maki. For example, if Flash appears, start it
+does not start Vibe. With a configured Vibe interpreter, `--refresh`
+uses Vibe's catalog service for the standard Mistral endpoint. For
+custom providers or older installations, refresh the catalog in Vibe
+and restart Maki. For example, if Flash appears, start it
 with `maki -m vibe/mistral-5-0-flash --yolo`. Check the workspace mode
 first. [Maki project tools](#maki-project-tools) act on your files directly.
 
@@ -755,7 +783,7 @@ before importing selected paths. Workers without edit support reject
 
 In the local Claude edition, set `claude_code_tab = true` to enable
 Build and Plan for Haiku. Use `claude_read_tab = true` alone for Plan.
-For additional models, use `claude-code/sonnet` or `claude-code/opus` in
+To limit the list, replace `claude-code/*` with individual names in
 `read_models` and include the ones you want to edit with in `code_models`.
 In private Build, Claude edits the copy. Maki shows the tools' verified
 names and status and hides raw file arguments and output.
@@ -791,7 +819,7 @@ set the option for your CLI and start a new Build session.
 
 | CLI | Option | Tool |
 | --- | --- | --- |
-| Claude Code 2.1.339 with adapter 0.115.0 | `claude_cargo_checks = true` | `mcp__maki__check` |
+| Claude Code 2.1.339 or 2.1.354 with adapter 0.115.0 | `claude_cargo_checks = true` | `mcp__maki__check` |
 | Vibe 3.2.7 with harness 0.1.49 or 3.2.4 with 0.1.44 | `vibe_cargo_checks = true` | `maki.check` |
 
 Look for **Offline checks**. The worker can ask to run

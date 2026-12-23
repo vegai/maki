@@ -143,7 +143,7 @@ pub(crate) fn create_maki_global(
     )?;
     maki.set(
         "model",
-        model::create_model_table(lua, ui_action_tx.clone(), permissions)?,
+        model::create_model_table(lua, ui_action_tx.clone(), permissions, Arc::clone(&plugin))?,
     )?;
     maki.set(
         "task",
