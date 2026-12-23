@@ -363,28 +363,32 @@ fn same_registration(a: &Descriptor, b: &Descriptor) -> bool {
     a.generation == b.generation && a.plugin == b.plugin && a.name == b.name
 }
 
-fn remember_choices(identity: &mut ExternalIdentity, mut choices: Choices) {
+fn remember_choices(meta: &mut ExternalMeta, mut choices: Choices) {
     // Speed is a live request preference. Never restore premium usage on reopen.
     choices.remove("fast");
+    meta.model_display = choices
+        .get_mut("model")
+        .and_then(|choice| choice.label.take());
+    let identity = &mut meta.identity;
     identity.options = choices.into_iter().map(|(id, c)| (id, c.current)).collect();
     identity.model = identity.options.get("model").cloned();
 }
 
 fn fresh_meta(agent: &Descriptor, profile: &str, cwd: &str, info: SessionInfo) -> ExternalMeta {
-    let mut identity = ExternalIdentity {
-        agent: agent.name.clone(),
-        plugin: agent.plugin.clone(),
-        profile: profile.into(),
-        ..Default::default()
-    };
-    remember_choices(&mut identity, info.choices);
-    ExternalMeta {
-        identity,
+    let mut meta = ExternalMeta {
+        identity: ExternalIdentity {
+            agent: agent.name.clone(),
+            plugin: agent.plugin.clone(),
+            profile: profile.into(),
+            ..Default::default()
+        },
         project: cwd.into(),
         remote_id: info.remote_id,
         status: "idle".into(),
         ..Default::default()
-    }
+    };
+    remember_choices(&mut meta, info.choices);
+    meta
 }
 
 fn usage_summary(usage: &Usage) -> Option<String> {
@@ -2208,7 +2212,7 @@ impl App {
         if let Some(connection) = self.state.cli().connection.connected() {
             let choices = connection.session.info().choices;
             if let Some(meta) = &mut self.state.session_mut().meta.external {
-                remember_choices(&mut meta.identity, choices);
+                remember_choices(meta, choices);
             }
         }
         self.state.claim.persist(&self.state.session)?;
@@ -2805,8 +2809,15 @@ impl App {
         let alias = self.state.cli().model_alias();
         let resolved = self
             .state
-            .cli_identity()
-            .and_then(|identity| identity.model.as_deref())
+            .session
+            .meta
+            .external
+            .as_ref()
+            .and_then(|meta| {
+                meta.model_display
+                    .as_deref()
+                    .or(meta.identity.model.as_deref())
+            })
             .filter(|s| !s.is_empty());
         match (alias, resolved) {
             (Some(alias), Some(id)) if alias.split_once('/').is_none_or(|(_, name)| name != id) => {

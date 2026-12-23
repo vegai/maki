@@ -476,6 +476,8 @@ impl ExternalUsage {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExternalMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<ExternalUsage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_tools: Vec<String>,

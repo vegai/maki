@@ -73,6 +73,7 @@ fn provider_row(
     ModelEntry {
         spec: slug.clone(),
         id: display.clone(),
+        alternate_alias: None,
         provider: slug,
         provider_display: display,
         suffix: status.map(str::to_string),
@@ -102,6 +103,7 @@ struct ModelEntry {
     /// The qualified spec, or the bare slug on a provider row.
     spec: String,
     id: String,
+    alternate_alias: Option<String>,
     provider: String,
     provider_display: String,
     suffix: Option<String>,
@@ -123,6 +125,10 @@ impl ModelEntry {
 impl PickerItem for ModelEntry {
     fn label(&self) -> &str {
         &self.id
+    }
+
+    fn alternate_label(&self) -> Option<&str> {
+        self.alternate_alias.as_deref()
     }
 
     fn suffix(&self) -> Option<&str> {
@@ -155,6 +161,7 @@ struct ExternalChoice {
     label: Option<String>,
     hint: Option<String>,
     alias: Option<String>,
+    alternate_alias: Option<String>,
     profile: Option<&'static str>,
     worker: bool,
 }
@@ -173,6 +180,7 @@ impl ExternalChoice {
         };
         ModelEntry {
             spec: spec.to_owned(),
+            alternate_alias: self.alternate_alias.clone(),
             id: match (alias, &self.label) {
                 (Some(name), _) => name.into(),
                 (None, Some(label)) => format!("{spec}  {label}"),
@@ -231,6 +239,7 @@ impl PickerMemory {
                         label: agent.model_label.clone(),
                         hint: agent.model_hint.clone(),
                         alias: agent.model_alias.clone(),
+                        alternate_alias: agent.alternate_alias.clone(),
                         profile: agent.default_profile(permissions),
                         worker: agent.task_tool.is_some(),
                     },
@@ -254,7 +263,10 @@ impl PickerMemory {
     pub(crate) fn selector(&self, alias: &str) -> Option<&str> {
         self.external
             .iter()
-            .find(|(_, choice)| choice.alias.as_deref() == Some(alias))
+            .find(|(_, choice)| {
+                choice.alias.as_deref() == Some(alias)
+                    || choice.alternate_alias.as_deref() == Some(alias)
+            })
             .map(|(spec, _)| spec.as_str())
     }
 
@@ -658,6 +670,7 @@ fn parse_model_entry(spec: &str) -> Option<ModelEntry> {
     Some(ModelEntry {
         spec: spec.to_string(),
         id,
+        alternate_alias: None,
         provider: provider_str.to_string(),
         provider_display,
         suffix: None,
@@ -742,6 +755,30 @@ mod tests {
             matches!(picker.handle_key(key(KeyCode::Char(shortcut))), ModelPickerAction::AssignTier(s, ModelTier::Weak) if s == CLI_SPEC),
             allowed
         );
+        assert!(
+            matches!(picker.handle_key(key(KeyCode::Enter)), ModelPickerAction::Select(s) if s == CLI_SPEC)
+        );
+    }
+
+    #[test_case("local-cli/fast-2.1"; "displayed")]
+    #[test_case("local-cli/fast-2-1"; "alternate")]
+    fn both_spellings_select_one_entry(query: &str) {
+        const PRIMARY: &str = "local-cli/fast-2.1";
+        const ALTERNATE: &str = "local-cli/fast-2-1";
+        let choice = ExternalChoice {
+            alias: Some(PRIMARY.into()),
+            alternate_alias: Some(ALTERNATE.into()),
+            ..Default::default()
+        };
+        let mut picker = cli_picker(Vec::new(), Some(choice));
+        assert_eq!(
+            picker.memory.external_models().collect::<Vec<_>>(),
+            [PRIMARY]
+        );
+        assert_eq!(picker.memory.selector(query), Some(CLI_SPEC));
+        for ch in query.chars() {
+            picker.handle_key(key(KeyCode::Char(ch)));
+        }
         assert!(
             matches!(picker.handle_key(key(KeyCode::Enter)), ModelPickerAction::Select(s) if s == CLI_SPEC)
         );

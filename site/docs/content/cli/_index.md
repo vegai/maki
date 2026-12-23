@@ -339,13 +339,14 @@ Run `maki models --refresh`, then open a new Maki session or run
 without sending a prompt. An ordinary launch uses the saved lists.
 In the picker, a family name shows the version reported at last refresh.
 For example, `claude-code/opus` follows the CLI default. Select
-`claude-code/opus-5-5` to keep that version when the default changes.
+`claude-code/opus-5.5` to keep that version when the default changes.
+The older spelling `claude-code/opus-5-5` selects the same model.
 Use the names listed on your machine.
 
 ```sh
 maki models --refresh
-maki -m claude-code/opus-5-6
-maki -m claude-code/fable-5-2
+maki -m claude-code/opus-5.6
+maki -m claude-code/fable-5.2
 ```
 
 `vibe/current` uses the model in the Vibe configuration. For a named Vibe

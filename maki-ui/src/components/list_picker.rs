@@ -1,7 +1,5 @@
-use std::collections::HashSet;
-
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::components::Overlay;
@@ -34,6 +32,9 @@ type Hints = &'static [(&'static str, &'static str)];
 
 pub trait PickerItem {
     fn label(&self) -> &str;
+    fn alternate_label(&self) -> Option<&str> {
+        None
+    }
     fn suffix(&self) -> Option<&str> {
         None
     }
@@ -136,22 +137,19 @@ impl<T: PickerItem> State<T> {
                 Normalization::Smart,
                 AtomKind::Fuzzy,
             );
-            // Create labels with their original indices
-            let labeled: Vec<(usize, &str)> = self
+            let mut buffer = Vec::new();
+            let mut matches = |label: &str| {
+                pattern
+                    .score(Utf32Str::new(label, &mut buffer), &mut self.matcher)
+                    .is_some()
+            };
+            self.filtered = self
                 .items
                 .iter()
                 .enumerate()
-                .map(|(idx, item)| (idx, item.label()))
-                .collect();
-            let matches: HashSet<&str> = pattern
-                .match_list(labeled.iter().map(|(_, label)| *label), &mut self.matcher)
-                .into_iter()
-                .map(|(matched_str, _score)| matched_str)
-                .collect();
-            // Find back all indices that have matching labels
-            self.filtered = labeled
-                .into_iter()
-                .filter(|(_, label)| matches.contains(label))
+                .filter(|(_, item)| {
+                    matches(item.label()) || item.alternate_label().is_some_and(&mut matches)
+                })
                 .map(|(idx, _)| idx)
                 .collect();
         }

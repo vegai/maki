@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use maki_agent::agent::tool_dispatch::resolves_to_plugin;
 use maki_agent::external::{
-    CODE, Choices, Configure, Decision, Descriptor, Driver, Event, Open, Operation, Outcome,
-    Progress, ProjectTools, Prompt, READ, SessionError, SessionInfo, Status,
+    CODE, Choice, Choices, Configure, Decision, Descriptor, Driver, Event, Open, Operation,
+    Outcome, Progress, ProjectTools, Prompt, READ, SessionError, SessionInfo, Status,
 };
 use maki_agent::permissions::{PermissionCheck, PermissionManager};
 use maki_agent::tools::{
@@ -192,17 +192,27 @@ pub(crate) fn register(
     require_global_options(lua, plugin)?;
     let name = spec.get::<String>("name")?;
     let model_alias = spec.opt::<String>("model_alias")?;
+    let alternate_alias = spec.opt::<String>("alternate_alias")?;
     let selectable = spec.opt("selectable")?.unwrap_or(false);
     let model_label = spec.opt::<String>("model_label")?;
     let model_hint = spec.opt::<String>("model_hint")?;
     let display_name = spec.get::<String>("display_name")?;
     let profiles = spec.get::<Vec<String>>("profiles")?;
-    if let Some(alias) = &model_alias
-        && (!selectable || !profiles.iter().any(|p| p == READ) || !valid_alias(alias))
+    for alias in model_alias.iter().chain(&alternate_alias) {
+        if !selectable || !profiles.iter().any(|p| p == READ) || !valid_alias(alias) {
+            return Err(Error::runtime(format!(
+                "Invalid or reserved model alias {alias:?}"
+            )));
+        }
+    }
+    if let Some(other) = &alternate_alias
+        && model_alias.as_ref().is_none_or(|alias| {
+            alias == other || alias.split('/').next() != other.split('/').next()
+        })
     {
-        return Err(Error::runtime(format!(
-            "Invalid or reserved model alias {alias:?}"
-        )));
+        return Err(Error::runtime(
+            "alternate_alias requires a different model_alias under the same provider",
+        ));
     }
     let open = spec.get::<Function>("open")?;
     let review = spec.opt::<Function>("review")?;
@@ -250,6 +260,7 @@ pub(crate) fn register(
             selectable,
             unlisted: spec.opt("unlisted")?.unwrap_or(false),
             model_alias,
+            alternate_alias,
             model_hint,
             inline_review,
             sandbox_checks,
@@ -285,12 +296,14 @@ pub(crate) fn register(
     if registry.contains_key(&name) {
         return Err(Error::runtime(format!("duplicate external agent {name}")));
     }
-    if let Some(alias) = &entry.agent.model_alias
-        && registry
+    for alias in entry.agent.aliases() {
+        if registry
             .values()
-            .any(|other| other.agent.model_alias.as_ref() == Some(alias))
-    {
-        return Err(Error::runtime(format!("duplicate model alias {alias}")));
+            .flat_map(|other| other.agent.aliases())
+            .any(|name| name == alias)
+        {
+            return Err(Error::runtime(format!("duplicate model alias {alias}")));
+        }
     }
     registry.insert(name, entry);
     Ok(())
@@ -938,7 +951,7 @@ struct TurnPermissions {
     tools: Mutex<HashMap<String, ToolState>>,
     project: Option<project::Answers>,
     features: ProjectTools,
-    research_model: Option<String>,
+    research_model: Option<Choice>,
     research_requests: AtomicUsize,
 }
 
@@ -1074,7 +1087,7 @@ fn turn_table(
     prompt: &Prompt,
     access: &Arc<Access>,
     expired: CancellationToken,
-    model: Option<String>,
+    model: Option<Choice>,
 ) -> Result<Table> {
     let turn = lua.create_table()?;
     turn.set("tool_locations", true)?;
@@ -1253,10 +1266,10 @@ impl Connection<'_> {
             Value::Nil => Choices::default(),
             options => self.lua.from_value(options)?,
         };
-        if choices
-            .get("model")
-            .is_some_and(|choice| !valid_label(&choice.current))
-        {
+        if choices.get("model").is_some_and(|choice| {
+            !valid_label(&choice.current)
+                || choice.label.as_deref().is_some_and(|s| !valid_label(s))
+        }) {
             return Err(Error::runtime(UNCONFIRMED_MODEL));
         }
         Ok(SessionInfo {
@@ -1387,7 +1400,7 @@ impl Connection<'_> {
                 {
                     return Err(Error::runtime(UNAVAILABLE));
                 }
-                let model = info.choices.remove("model").map(|choice| choice.current);
+                let model = info.choices.remove("model");
                 let turn = turn_table(self.lua, prompt, &self.access, expired, model)?;
                 (
                     self.session.get::<Function>("prompt")?,

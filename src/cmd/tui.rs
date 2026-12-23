@@ -995,6 +995,7 @@ mod tests {
             project_tools: false,
             display_name: String::new(),
             model_alias: None,
+            alternate_alias: None,
             inline_review: false,
             model_label: None,
             model_hint: None,

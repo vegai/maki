@@ -1638,10 +1638,13 @@ beside a model, such as the version its alias selected at last refresh.
 Use `unlisted = true` to keep an old selector out of the model list
 while still accepting it by its owner-qualified name.
 Set `model_alias` to a unique `provider/model` name for a selectable
-model. Use a provider name that no API provider owns. Saved sessions
-and tier choices keep the original plugin identity.
+model. Use a provider name that no API provider owns. An optional
+`alternate_alias` accepts a second spelling under the same provider.
+Both names select one picker entry. Saved sessions and tier choices
+keep the original plugin identity.
 This requires the open and resume callbacks to report the selected
-model in `options.model.current` before the first prompt.
+model in `options.model.current` before the first prompt. Set
+`options.model.label` to display a shorter name for that ID.
 
 To delegate through the task plugin, name a tool owned by this plugin
 in `task_tool`. The task plugin adds the prompt as `task` to a fresh copy

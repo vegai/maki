@@ -182,8 +182,9 @@ impl TurnPermissions {
         let access = &self.access;
         let agent = access.research_target(lua).ok_or(UNAVAILABLE)?.agent;
         let label = agent.model_alias.as_deref().unwrap_or(&agent.name);
+        let version = model.label.as_ref().unwrap_or(&model.current);
         let target =
-            format!("{label} ({model}) · read-only checkout, excludes private edits · {prompt}");
+            format!("{label} ({version}) · read-only checkout, excludes private edits · {prompt}");
         if self.approve(lua, id, RESEARCH.into(), target, false).await != "allow_once" {
             return Err(UNAVAILABLE);
         }
@@ -210,7 +211,7 @@ impl TurnPermissions {
         ctx.tool_filter = Arc::new(ToolFilter::Only(vec![TASK_TOOL_NAME.into(), tool.into()]));
         ctx.external_research = Some(Arc::new(Research {
             agent: agent.clone(),
-            model: model.clone(),
+            model: model.current.clone(),
             instructions: Arc::clone(&parent.instructions),
         }));
         let input = json!({"description": "Read-only research", "subagent_type": RESEARCH, "prompt": prompt});

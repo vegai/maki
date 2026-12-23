@@ -10288,6 +10288,7 @@ fn external_build_resume_requires_a_dedicated_callback(
 
 #[test_case::test_case("openai/gpt-5"; "native_provider")]
 #[test_case::test_case("local-cli/fast"; "duplicate")]
+#[test_case::test_case("local-cli/old"; "alternate")]
 #[test_case::test_case("local-cli/fast/more"; "nested")]
 #[test_case::test_case("local-cli/"; "missing_name")]
 #[test_case::test_case("@other/worker"; "owner_selector")]
@@ -10295,15 +10296,17 @@ fn model_alias_cannot_shadow_another_route(alias: &str) {
     let host = PluginHost::new(fresh_registry()).unwrap();
     let source = format!(
         r#"
-        local function register(name, alias)
+        local function register(name, alias, alternate)
             maki.agent.register({{
                 name=name, display_name=name, profiles={{"read"}}, selectable=true,
-                model_alias=alias, open=function() end,
+                model_alias=alias, alternate_alias=alternate, open=function() end,
             }})
         end
-        register("original", "local-cli/fast")
+        register("original", "local-cli/fast", "local-cli/old")
         assert(not pcall(register, "second", {alias:?}))
-        local info = assert(maki.model.info("local-cli/fast"))
+        assert(not pcall(register, "second", "local-cli/another", {alias:?}))
+        local info = assert(maki.model.info("local-cli/old"))
+        assert(info.spec == "local-cli/fast")
         assert(info.external and info.provider == "local-cli" and info.id == "fast")
     "#
     );

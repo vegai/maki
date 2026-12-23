@@ -43,6 +43,7 @@ pub struct Descriptor {
     pub project_tools: bool,
     pub inline_review: bool,
     pub model_alias: Option<String>,
+    pub alternate_alias: Option<String>,
     pub model_label: Option<String>,
     pub model_hint: Option<String>,
     pub task_tool: Option<String>,
@@ -110,6 +111,13 @@ impl Descriptor {
         Some(spec)
     }
 
+    pub fn aliases(&self) -> impl Iterator<Item = &str> {
+        self.model_alias
+            .iter()
+            .chain(&self.alternate_alias)
+            .map(String::as_str)
+    }
+
     /// Resolve a display name once, before routing. Saved choices and sessions
     /// keep the owner-qualified selector even if the alias later moves.
     pub fn resolve_alias<'a>(
@@ -118,7 +126,7 @@ impl Descriptor {
     ) -> Option<String> {
         agents
             .into_iter()
-            .find(|agent| agent.model_alias.as_deref() == Some(spec))?
+            .find(|agent| agent.aliases().any(|alias| alias == spec))?
             .selector()
     }
 
@@ -259,6 +267,7 @@ pub struct Turn {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Choice {
     pub current: String,
+    pub label: Option<String>,
     pub values: Vec<String>,
 }
 
