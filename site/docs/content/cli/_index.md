@@ -749,19 +749,21 @@ does not start Vibe. With a configured Vibe interpreter, `--refresh`
 uses Vibe's catalog service for the standard Mistral endpoint. For
 custom providers or older installations, refresh the catalog in Vibe
 and restart Maki. For example, if Flash appears, start it
-with `maki -m vibe/mistral-5-0-flash --yolo`. Check the workspace mode
+with `maki -m vibe/mistral-5.0-flash --yolo`. Check the workspace mode
 first. [Maki project tools](#maki-project-tools) act on your files directly.
 
 To pin a model to its own configuration, set `vibe_read_config` to an
 absolute path outside the project. Create `<vibe_read_config>.d/NAME.toml`
-with `active_model = "NAME"`. With an empty `read_models`, the plugin
+with `active_model = "NAME"`. Maki accepts both `vibe/zai-glm-5.3` and
+`vibe/zai-glm-5-3`. Use Vibe's original ID `zai-glm-5-3` for the
+filename and `active_model`. With an empty `read_models`, the plugin
 discovers matching local files. You can also list specific models.
 With the matching files installed, these settings allow GLM to edit
 and keep DeepSeek in Plan.
 
 ```lua
-read_models = "vibe/zai-glm-5-3,vibe/deepseek-v4-1-flash-1017",
-code_models = "vibe/zai-glm-5-3",
+read_models = "vibe/zai-glm-5.3,vibe/deepseek-v4.1-flash-1017",
+code_models = "vibe/zai-glm-5.3",
 ```
 
 Explicit entries in `read_models` use their own TOML files in both modes.

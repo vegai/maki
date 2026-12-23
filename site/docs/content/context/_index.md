@@ -326,7 +326,7 @@ for a specific one or select it in `/sessions`. Maki uses the saved model
 and mode. Opening the session sends no prompt.
 
 To find the last session for a particular model, use its name from
-`maki models`, for example `maki -m vibe/mistral-5-0-flash -c`.
+`maki models`, for example `maki -m vibe/mistral-5.0-flash -c`.
 The built-in Vibe launch uses ACP resume. Maki checks the plugin,
 project, profile, session ID and reported settings. Vibe does not confirm
 the billing account. If the CLI cannot resume, open a fresh tab with
