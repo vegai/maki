@@ -2001,6 +2001,21 @@ pub(crate) trait Workspace {
         let index = ui.tabs.current_index();
         match action {
             UiAction::Flash(msg) => ui.tabs.focused_app().flash(msg),
+            UiAction::Task { req, reply_tx } => {
+                let app = ui.tabs.focused_app();
+                let reply = match req {
+                    TaskRequest::List => Ok(json!(app.tasks())),
+                    TaskRequest::Focus { id } => app.focus_task(&id).map(|()| json!(true)),
+                    TaskRequest::Remove { id } => app.remove_task(&id).map(|()| json!(true)),
+                    TaskRequest::Stop { id, session } => {
+                        app.stop_task_in_session(&id, &session).map(|action| {
+                            self.dispatch_ui(index, vec![action]);
+                            json!(true)
+                        })
+                    }
+                };
+                let _ = reply_tx.send(reply);
+            }
             UiAction::ChatItem { session, item } => {
                 if let Some(index) = ui.tabs.live_position(session) {
                     ui.tabs.entries[index].app_mut().handle_chat_item(&item);
@@ -2747,9 +2762,6 @@ impl<'t> EventLoop<'t> {
                     let _ = reply_tx.send(provider_usage_reply(slots, slug).await);
                 });
             }
-            UiAction::Task { req, reply_tx } => {
-                let _ = reply_tx.send(self.handle_task_request(req));
-            }
             UiAction::Plan { req, reply_tx } => {
                 let _ = reply_tx.send(self.handle_plan_request(req));
             }
@@ -2845,24 +2857,6 @@ impl<'t> EventLoop<'t> {
         let idx = self.tabs.resolve_session_index(req.session())?;
         match req {
             PlanRequest::Read { .. } => Ok(self.tabs.entries[idx].native().app.plan_snapshot()),
-        }
-    }
-
-    fn handle_task_request(&mut self, req: TaskRequest) -> UiReply {
-        match req {
-            TaskRequest::List => Ok(json!(self.last_native_app().tasks())),
-            TaskRequest::Focus { id } => {
-                self.last_native_app().focus_task(&id).map(|()| json!(true))
-            }
-            TaskRequest::Remove { id } => self
-                .last_native_app()
-                .remove_task(&id)
-                .map(|()| json!(true)),
-            TaskRequest::Stop { id, session } => {
-                let action = self.last_native_app().stop_task_in_session(&id, &session)?;
-                self.dispatch_ui(self.tabs.last_native, vec![action]);
-                Ok(json!(true))
-            }
         }
     }
 
