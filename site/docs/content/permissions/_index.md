@@ -401,8 +401,8 @@ The systemd user manager must support cgroup v2 memory, CPU and task
 limits. Enable the bundled Bash tool. Any command denial, even a scoped
 one, disables the bridge because a project script can start other commands.
 
-Claude Code 2.1.339 with adapter 0.115.0 requests `mcp__maki__bash` over
-the local MCP server. Vibe 3.2.7 with harness 0.1.49 and Vibe 3.2.4 with
+Claude Code 2.1.339, 2.1.354 or 2.1.357 with adapter 0.115.0 requests
+`mcp__maki__bash` over the local MCP server. Vibe 3.2.7 with harness 0.1.49 and Vibe 3.2.4 with
 harness 0.1.44 request `maki.run_command`.
 The CLI's own shell stays disabled. Plan, print mode and unattended tasks
 cannot approve commands.

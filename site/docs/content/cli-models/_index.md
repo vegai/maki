@@ -240,6 +240,12 @@ Use `maki -m vibe/current -c` to limit the search to that model.
 If the CLI cannot reconnect, you can still read the saved history.
 Maki rejects a piped prompt in a history-only session.
 
+If the CLI reports a usage limit or overload, wait until the service is
+available and send another prompt in the same tab. Maki does not retry the
+failed prompt. If the CLI exits unexpectedly, check your files for partial
+changes. Select the conversation in `/sessions` or send a new prompt to
+reconnect. Maki checks the saved session before sending anything.
+
 From an idle Plan or Build tab, use `/new` or press Ctrl+N in the browser
 to start a blank conversation with the same model, mode and thinking
 level. Press Up to recall an earlier prompt in the same directory.
@@ -309,7 +315,11 @@ while the changes are still available.
 Claude Code shows tool calls and the final reply. Intermediate assistant
 text stays in Claude Code. Maki can run four local source tools at once.
 Claude tool calls accept up to 128 KiB of JSON input. Maki shortens results
-above 24 KiB. Ask for smaller ranges to see the omitted text.
+above 24 KiB. For long Bash results, follow the full output path in the
+result. For file reads, ask for smaller ranges.
+
+Maki displays up to 64 KiB of a Vibe reply. If it ends in
+`[reply truncated]`, ask Vibe for the rest in smaller parts.
 
 Tool calls appear inline in the order the agent reports them. Each row
 updates in place. If a turn ends without a final status for a call, the
@@ -318,8 +328,9 @@ latest turn. When the CLI reports several project files, additional
 locations appear below the tool. [Maki project tools](#maki-project-tools)
 show commands, results and edit diffs in the chat. Click a truncated
 result to expand it. When you reopen the conversation, Maki shows up to
-64 tool summaries from the last turn. The expanded results and file
-locations are only available in the live tab.
+64 tool summaries per turn, including file names or commands for Maki
+tools. Expanded results and additional file locations are available only
+in the live tab.
 
 All tabs share one list in opening order. In a tab that supports only
 one mode, Tab selects the next tab. Shift+Tab moves to the previous

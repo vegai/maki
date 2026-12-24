@@ -358,7 +358,7 @@ yet to apply. It keeps the original baseline. Changes you made in the
 checkout since then can cause conflicts at import. The plugin checks
 the copy, Git data and CLI conversation before reconnecting. A busy,
 expired or changed copy opens as history. Private copies expire after
-`artifact_ttl_hours` hours of inactivity, 24 by default.
+`artifact_ttl_hours` hours of inactivity, 168 (seven days) by default.
 
 Use `/review` even in history while the saved changes are available.
 The review shows the status
