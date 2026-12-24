@@ -2606,7 +2606,7 @@ impl<'t> EventLoop<'t> {
                     .get_mut(focused)
                     .ok_or_else(|| eyre!("Missing session for the selected model"))?;
                 open.session.meta.mode = Some(prepared.mode.into());
-                (prepared.slot, prepared.reply, prepared.handoff)
+                (prepared.slot, prepared.reply, Some(prepared.handoff))
             } else {
                 let provider: Arc<dyn Provider> = if needs_login {
                     Arc::from(maki_providers::provider::from_model_fallback(
@@ -2682,7 +2682,7 @@ impl<'t> EventLoop<'t> {
         let exit_on_done = exit_on_done && !external.exit_after_cli;
         let app = external.focused_app();
         if let Some(handoff) = handoff {
-            app.state.handoff = Some(handoff);
+            handoff.apply(app);
         }
         if let Some(reply) = selection_reply {
             let _ = reply.send(Ok(app.model_state()));
@@ -3285,7 +3285,7 @@ impl<'t> EventLoop<'t> {
             self.start_native(open, slot);
         }
         self.tabs.focus_native();
-        self.tabs.focused_app().state.handoff = handoff;
+        handoff.apply(self.tabs.focused_app());
         self.ctx.remember_pick(spec, picked);
         if let Some(reply) = reply {
             let _ = reply.send(Ok(self.last_native_app().model_state()));

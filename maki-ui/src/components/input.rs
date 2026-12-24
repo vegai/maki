@@ -601,6 +601,15 @@ impl InputBox {
         }
     }
 
+    pub(crate) fn visible_draft(&self) -> Draft {
+        Draft {
+            text: self.buffer.value().to_owned(),
+            writers: self.buffer.writers().clone(),
+            images: self.pending_images.clone(),
+            ..Draft::default()
+        }
+    }
+
     fn is_untouched_recall(&self) -> bool {
         self.history_index
             .and_then(|i| self.history.get(i))

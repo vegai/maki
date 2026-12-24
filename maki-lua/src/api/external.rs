@@ -1483,7 +1483,7 @@ impl Connection<'_> {
                         _ = driver.close.cancelled() => break,
                         _ = self.unload.cancelled() => break,
                         _ = self.access.revoked(self.lua) => break,
-                        result = run_detached(self.lua, self.configure(&change, &expected)) => result,
+                        result = run_detached(self.lua, self.configure(&change, &expected, &driver.close)) => result,
                     };
                     let result = result.map(|choices| expected.choices = choices);
                     if let Err(err) = self.validate(driver, Some(expected)) {
@@ -1532,7 +1532,12 @@ impl Connection<'_> {
         }
     }
 
-    async fn configure(&self, change: &Configure, before: &SessionInfo) -> Result<Choices> {
+    async fn configure(
+        &self,
+        change: &Configure,
+        before: &SessionInfo,
+        close: &CancellationToken,
+    ) -> Result<Choices> {
         if !matches!(change.option.as_str(), "model" | "thinking" | "fast")
             || !before
                 .choices
@@ -1541,19 +1546,24 @@ impl Connection<'_> {
         {
             return Err(Error::runtime("option unavailable"));
         }
-        let (confirmed, reason) = self
+        let (confirmed, reason, disconnected) = self
             .session
             .get::<Function>("configure")?
-            .call_async::<(Option<Table>, Option<String>)>((
+            .call_async::<(Option<Table>, Option<String>, Option<bool>)>((
                 self.session.clone(),
                 change.option.as_str(),
                 change.value.as_str(),
             ))
             .await?;
-        let choices: Choices =
-            self.lua.from_value(Value::Table(confirmed.ok_or_else(|| {
-                Error::runtime(reason.as_deref().unwrap_or("configuration failed"))
-            })?))?;
+        let Some(confirmed) = confirmed else {
+            if disconnected == Some(true) {
+                close.cancel();
+            }
+            return Err(Error::runtime(
+                reason.as_deref().unwrap_or("configuration failed"),
+            ));
+        };
+        let choices: Choices = self.lua.from_value(Value::Table(confirmed))?;
         if choices
             .get(&change.option)
             .is_none_or(|c| c.current != change.value)

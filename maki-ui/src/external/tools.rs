@@ -77,6 +77,16 @@ impl ToolRow {
             .collect()
     }
 
+    fn summary(&self) -> String {
+        if !self.header.is_empty()
+            && let Some((name, status)) = self.label.rsplit_once(SEPARATOR)
+        {
+            let title = label(&format!("{name} {}", self.header));
+            return format!("{title}{SEPARATOR}{status}");
+        }
+        self.label.clone()
+    }
+
     pub(super) fn finish(&mut self, messages: &mut MessagesPanel) {
         if self.status == ToolStatus::InProgress {
             if let Some((title, _)) = self.label.rsplit_once(SEPARATOR) {
@@ -95,32 +105,41 @@ impl ToolRow {
 }
 
 impl App {
-    // External tools have no native ToolUse block. Index their compact headers
-    // by the user message so each turn appends once, outside the model history.
+    // Interrupted turns have no final tool output. Keep the latest completed
+    // headers in metadata until the turn can be archived under its user message.
+    fn checkpoint_tool(&mut self, summary: String) {
+        if self.state.cli().turn.is_none() {
+            return;
+        }
+        if let Some(meta) = &mut self.state.session_mut().meta.external {
+            if meta.last_tools.len() >= TOOL_LIMIT {
+                meta.last_tools.remove(0);
+            }
+            meta.last_tools.push(summary);
+            if let Err(error) = self.state.claim.persist(&self.state.session) {
+                tracing::warn!(%error, "Could not save CLI tool history");
+                self.flash("Could not save CLI tool history".into());
+            }
+        }
+    }
+
     pub(super) fn save_tool_rows(&mut self) {
         let rows = &self.state.cli().tools;
         let Some(index) = self.state.session.messages().len().checked_sub(1) else {
             return;
         };
-        if rows.is_empty() {
+        let key = tool_key(index);
+        if rows.is_empty() || self.state.session.tool_outputs().contains_key(&key) {
             return;
         }
         let mut text = String::new();
         for row in &rows[rows.len().saturating_sub(TOOL_LIMIT)..] {
-            if !row.header.is_empty()
-                && let Some((name, status)) = row.label.rsplit_once(SEPARATOR)
-            {
-                text.push_str(&label(&format!("{name} {}", row.header)));
-                text.push_str(SEPARATOR);
-                text.push_str(status);
-            } else {
-                text.push_str(&row.label);
-            }
+            text.push_str(&row.summary());
             text.push('\n');
         }
         self.state
             .session_mut()
-            .insert_tool_output(tool_key(index), Arc::new(ToolOutput::Plain(text.into())));
+            .insert_tool_output(key, Arc::new(ToolOutput::Plain(text.into())));
     }
 
     pub(super) fn project_tool(&mut self, event: AgentEvent) {
@@ -151,6 +170,10 @@ impl App {
             }
         }
         row.project = true;
+        if matches!(event, AgentEvent::ToolDone(_)) {
+            let summary = row.summary();
+            self.checkpoint_tool(summary);
+        }
         self.chats[0].handle_event(event);
     }
 
@@ -218,6 +241,10 @@ impl App {
                 .join("\n")
         });
         messages.report_tool(&row.key, &row.label, row.status, body.as_deref());
+        if matches!(row.status, ToolStatus::Success | ToolStatus::Error) {
+            let summary = row.summary();
+            self.checkpoint_tool(summary);
+        }
     }
 
     pub(super) fn show_tools(&mut self) {

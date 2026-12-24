@@ -546,7 +546,7 @@ as in `start` and restore, it returns `(nil, err)`.
   - `header` (`function`) Optional. `header(input)` returns a string or Buf for the one-line header, or `{ header = string_or_buf, compact = text }`. The optional `compact` string supplies alternate plain text for live subagent cards. Only its first line is used, trimmed. A blank line falls back to the regular header.
   - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`.
   - `start` (`function`) Optional. Called when the tool call starts, before the handler runs.
-  - `describe` (`function`) Optional. Returns a custom description string for the current context.
+  - `describe` (`function`) Optional. `describe(ctx)` returns a custom description for the current context. For the `task` tool, `ctx.external_workers` indicates whether CLI workers are available.
   - `examples` (`table`) Optional. Array of example input objects for documentation.
   - `permission_scopes` (`string|function`) Field name in schema (string) or `function(input)` returning a list of path scopes that need write permission. Declaring it is what puts the tool in front of the permission prompt, and it requires `permission`.
   - `permission` (`string|table`) The capability the tool reaches: "fs_read", "fs_write", "net", "run", or "env". Your plugin must hold it, and so must any plugin that pre-approves the tool, hooks it, or hands it to a session. Without `permission_scopes` the tool never prompts, the right declaration for read-only tools. Pass `{}` when the handler calls no guarded `maki` function and no other tool. Such a tool needs no grant and is free to hand to a session. It cannot have `permission_scopes` or `mutable_path`, and older maki versions refuse it, so set `min_maki_version`. Leaving `permission` out costs those plugins every permission except `agent` and `input`.
@@ -1668,6 +1668,9 @@ to direct launches and further prompts too.
 Expose confirmed `options` by ID with `current` and `values`. Use an empty
 array for read-only choices. On success `configure(self, id, value)`
 updates and returns the full options table. Failure leaves it unchanged.
+Return `nil, reason` for a rejected change or `nil, reason, true` if the
+connection is no longer usable. Maki closes a lost connection before
+the next prompt.
 Keep `remote_id` stable for the lifetime of the session.
 Offer `fast` with values `{"off", "on"}` only if the CLI can confirm
 speed changes. Maki does not restore this option on resume or fork.

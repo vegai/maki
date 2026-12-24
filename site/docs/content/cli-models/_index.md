@@ -237,14 +237,18 @@ name the current one. In the original trusted directory, selecting a saved
 [Plan or Build session](/docs/context/#cli-model-sessions) reconnects to
 its CLI when possible. The same applies to `maki -c` and `maki -r ID`.
 Use `maki -m vibe/current -c` to limit the search to that model.
+Claude Code keeps a separate local transcript when you enable
+`claude_resume_read` for Plan or `claude_resume_build` for Build. Both
+options default to `false`. Enable the option before starting the tab.
 If the CLI cannot reconnect, you can still read the saved history.
 Maki rejects a piped prompt in a history-only session.
 
 If the CLI reports a usage limit or overload, wait until the service is
 available and send another prompt in the same tab. Maki does not retry the
 failed prompt. If the CLI exits unexpectedly, check your files for partial
-changes. Select the conversation in `/sessions` or send a new prompt to
-reconnect. Maki checks the saved session before sending anything.
+changes. With resume enabled, select the conversation in `/sessions` or
+send a new prompt to reconnect. Maki checks the saved session before
+sending anything.
 
 From an idle Plan or Build tab, use `/new` or press Ctrl+N in the browser
 to start a blank conversation with the same model, mode and thinking
@@ -291,10 +295,15 @@ above your draft. It does the same if the connection drops or the reply
 cannot be saved. Copy the draft before closing the tab with `/close`.
 At an approval prompt, Esc declines the current request.
 
-If cancellation stops the CLI, select the tab in `/sessions` or send a new
-message to reconnect. Maki never retries the cancelled prompt. Check for
-partial changes before continuing. If the CLI cannot resume, Maki keeps
-your draft in the original tab. Use `/model` to start a new conversation.
+If cancellation stops the CLI, check for partial changes before continuing.
+With resume enabled, select the tab in `/sessions` or send a new message
+to reconnect. Maki never retries the cancelled prompt or its tools.
+
+If the CLI cannot resume, Maki keeps your draft in the original tab.
+After fixing a connection problem, save or clear your draft and use
+`/reload` to retry. To start another conversation, use `/model`. Maki
+copies your draft into the new editor and attaches recent completed
+exchanges for you to review before sending.
 
 Ctrl+C copies selected input. With no selection, it clears the draft.
 With an empty editor, Ctrl+C cancels the current turn or quits if idle.

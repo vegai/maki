@@ -1851,6 +1851,9 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 /// Expose confirmed `options` by ID with `current` and `values`. Use an empty
 /// array for read-only choices. On success `configure(self, id, value)`
 /// updates and returns the full options table. Failure leaves it unchanged.
+/// Return `nil, reason` for a rejected change or `nil, reason, true` if the
+/// connection is no longer usable. Maki closes a lost connection before
+/// the next prompt.
 /// Keep `remote_id` stable for the lifetime of the session.
 /// Offer `fast` with values `{"off", "on"}` only if the CLI can confirm
 /// speed changes. Maki does not restore this option on resume or fork.

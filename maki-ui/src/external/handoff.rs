@@ -6,12 +6,31 @@ use maki_storage::id::MakiId;
 use maki_storage::sessions::ExternalStatus;
 
 use super::{AlternateMode, App, Mode, Tabs, visible};
+use crate::components::input::Draft;
 
 const REQUEST_BYTES: usize = 1024;
 const REPLY_BYTES: usize = 3072;
 const CLIPPED: &str = " … [truncated]";
 const MODEL_EXCHANGES: usize = 3;
 const DIRECT_SCOPE: &str = "Check the current project files before making changes.";
+
+#[derive(Default)]
+pub(crate) struct ModelHandoff {
+    excerpt: Option<ConversationExcerpt>,
+    draft: Option<Draft>,
+}
+
+impl ModelHandoff {
+    pub(crate) fn apply(self, target: &mut App) {
+        target.state.handoff = self.excerpt;
+        if let Some(draft) = self.draft
+            && target.input_box.is_empty()
+        {
+            target.input_box.swap_draft(draft);
+            target.input_box.buffer.move_to_end();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ConversationExcerpt {
@@ -59,25 +78,35 @@ impl AlternateMode {
 }
 
 impl Tabs {
-    pub(crate) fn model_handoff(&self, interactive: bool) -> Option<ConversationExcerpt> {
-        if !interactive {
-            return None;
-        }
-        let app = self.entries.get(self.current_index())?.app();
-        if app.is_cli_history() || !app.queue.is_empty() || app.is_working() {
-            return None;
-        }
-        if app.state.session.messages().is_empty()
-            && let Some(pending) = &app.state.handoff
-            && !pending.is_mode_handoff()
-        {
-            return Some(pending.clone());
-        }
-        let source = match app.state.as_cli() {
-            Some(cli) => cli.tool_source().to_owned(),
-            None => app.state.session.model.clone(),
+    pub(crate) fn model_handoff(&self, interactive: bool) -> ModelHandoff {
+        let Some(app) = self
+            .entries
+            .get(self.current_index())
+            .map(|entry| entry.app())
+        else {
+            return ModelHandoff::default();
         };
-        app.excerpt(Source::Model(source))
+        if !interactive || !app.queue.is_empty() || app.is_working() {
+            return ModelHandoff::default();
+        }
+        let excerpt = if app.state.session.messages().is_empty() {
+            app.state
+                .handoff
+                .clone()
+                .filter(|pending| !pending.is_mode_handoff())
+        } else {
+            let source = match app.state.as_cli() {
+                Some(cli) => cli.tool_source().to_owned(),
+                None => app.state.session.model.clone(),
+            };
+            app.excerpt(Source::Model(source))
+        };
+        let draft = (!app.input_box.is_empty()
+            && (app.is_cli_history()
+                || (app.cancelled_session()
+                    && app.live().is_ok_and(|session| session.is_closed()))))
+        .then(|| app.input_box.visible_draft());
+        ModelHandoff { excerpt, draft }
     }
 
     pub(super) fn link_modes(&mut self, from: usize, to: usize) -> Result<()> {
@@ -264,7 +293,32 @@ mod tests {
     use crate::app::Msg;
     use crate::app::tests::test_app;
     use crate::components::{Action, key};
+    use crate::external::ConnectionState;
     use crate::external::tests::echo_tabs;
+
+    #[tokio::test]
+    async fn manual_switch_from_history_keeps_the_draft_out_of_the_excerpt() {
+        const DRAFT: &str = "unsent draft";
+        const QUESTION: &str = "completed request";
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let source = tabs.focused_app();
+        source.send(QUESTION.into()).unwrap();
+        source.next().await.unwrap().unwrap();
+        source.stop();
+        source.state.cli_mut().connection = ConnectionState::History(String::new());
+        source.input_box.handle_paste(DRAFT);
+
+        let mut target = test_app();
+        tabs.model_handoff(false).apply(&mut target);
+        assert!(target.input_box.is_empty() && target.pending_handoff().is_none());
+        tabs.model_handoff(true).apply(&mut target);
+        assert_eq!(target.input_box.buffer.value(), DRAFT);
+        assert_eq!(target.input_box.buffer.cursor_byte(), DRAFT.len());
+        assert_eq!(tabs.focused_app().input_box.buffer.value(), DRAFT);
+        let excerpt = target.pending_handoff().unwrap();
+        assert!(excerpt.contains(QUESTION) && !excerpt.contains(DRAFT));
+        tabs.shutdown().await.unwrap();
+    }
 
     fn answer(text: &str) -> Message {
         Message {
@@ -344,12 +398,12 @@ mod tests {
         let (_host, _dir, mut tabs) = echo_tabs().await;
         let source = tabs.focused_app();
         source.send(FIRST.into()).unwrap();
-        assert!(tabs.model_handoff(true).is_none());
+        assert!(tabs.model_handoff(true).excerpt.is_none());
         tabs.focused_app().next().await.unwrap().unwrap();
         tabs.focused_app().input_box.handle_paste(DRAFT);
-        assert!(tabs.model_handoff(false).is_none());
+        assert!(tabs.model_handoff(false).excerpt.is_none());
         let mut target = test_app();
-        target.state.handoff = tabs.model_handoff(true);
+        tabs.model_handoff(true).apply(&mut target);
         assert!(target.check_plugin_handoff().is_err());
         if let Some(command) = clear {
             if command.is_empty() {

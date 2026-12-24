@@ -132,6 +132,10 @@ impl Tabs {
             } if self.focus.is_some() => {
                 if self.command_pending() || self.overlay_open() {
                     let _ = reply_tx.send(Err(MODEL_PENDING_ERR.into()));
+                } else if self.focused_app().can_reconnect() {
+                    let _ = reply_tx.send(Err(
+                        "Send a message to reconnect before changing the thinking level".into(),
+                    ));
                 } else if !self
                     .focused_app()
                     .cli_thinking_choice()

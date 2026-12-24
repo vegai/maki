@@ -7,6 +7,7 @@ mod review;
 pub use self::reload::{Reopen, session_owner};
 mod tools;
 
+use self::handoff::ModelHandoff;
 use self::review::{Discard, Review, ReviewMode};
 use self::tools::ToolRow;
 use maki_agent::agent::load_instructions;
@@ -104,6 +105,7 @@ const SHUTDOWN_FAILED: &str = "CLI shutdown unconfirmed. Restart Maki before cha
 const DISCONNECTED: &str = "Disconnected. Choose a model with /model.";
 
 pub(crate) const HISTORY_ONLY: &str = "Start a fresh session with /model.";
+const RETRY_RESUME: &str = "Use /reload to retry or /model to start fresh.";
 const HISTORY_REVIEW: &str = "/review to inspect changes";
 const RECONNECT_DETAIL_LIMIT: usize = 160;
 const CANCELLED_NO_RESUME: &str = "Cancelled. No saved CLI session. Use /model to start a new one.";
@@ -477,11 +479,11 @@ fn visible(text: &str) -> String {
 
 fn completed(outcome: Outcome) -> Result<String> {
     if outcome.status != Status::Completed {
-        bail!(
-            "external turn {:?} {}",
-            outcome.status,
-            visible(outcome.error.as_deref().unwrap_or_default())
-        );
+        let status = outcome.status.as_str();
+        if let Some(reason) = outcome.error.as_deref().filter(|s| !s.is_empty()) {
+            bail!("CLI turn {status}: {}", visible(clean_error(reason)));
+        }
+        bail!("CLI turn {status}");
     }
     Ok(outcome.text)
 }
@@ -636,6 +638,9 @@ impl Project<'_> {
             let action = if profile == CODE && saved.is_some_and(|meta| !meta.artifacts.is_empty())
             {
                 HISTORY_REVIEW
+            } else if saved.is_some_and(|meta| meta.remote_id.is_some() && can_resume(meta, agent))
+            {
+                RETRY_RESUME
             } else {
                 HISTORY_ONLY
             };
@@ -833,7 +838,7 @@ impl Project<'_> {
                 tokio::select! {
                     _ = stop.cancelled() => {
                         tab.stop();
-                        bail!("external turn interrupted")
+                        bail!("CLI turn interrupted")
                     }
                     result = tab.next() => if let Some(outcome) = result? {
                         return completed(outcome);
@@ -1229,7 +1234,7 @@ fn agent_picker(names: Vec<AgentChoice>) -> ListPicker<AgentChoice> {
 pub(crate) struct PreparedModel {
     pub slot: Arc<ModelSlot>,
     pub mode: Mode,
-    pub handoff: Option<ConversationExcerpt>,
+    pub handoff: ModelHandoff,
     pub reply: Option<oneshot::Sender<UiReply>>,
 }
 
@@ -1821,22 +1826,13 @@ impl Tabs {
             }
             cli.connection = ConnectionState::Blank(choice);
         }
-        let Some(mut started) = project
+        let Some(started) = project
             .open_interactive(local, &name, &profile, Launch::Interactive(thinking), ui)
             .await?
         else {
             return Ok(());
         };
-        let tab = self.entries[index].app_mut();
-        if started.is_cli_history() {
-            mem::swap(
-                &mut tab.state.cli_mut().connection,
-                &mut started.state.cli_mut().connection,
-            );
-            tab.input_box.handle_paste(started.input_box.buffer.value());
-            return Ok(());
-        }
-        tab.activate(started, submit)
+        self.entries[index].app_mut().activate(started, submit)
     }
 
     fn open_agents(&mut self, agents: &[Descriptor]) {
@@ -2032,7 +2028,7 @@ impl Tabs {
                     .open_selected(project, cwd, &agent.name, profile, None, ui)
                     .await?
                 {
-                    self.focused_app().state.handoff = handoff;
+                    handoff.apply(self.focused_app());
                     remember(spec);
                 } else if reply.is_some() {
                     bail!(MODEL_CANCELLED);
@@ -2214,6 +2210,16 @@ impl App {
     }
 
     fn activate(&mut self, mut started: App, submit: bool) -> Result<()> {
+        if started.is_cli_history() {
+            mem::swap(
+                &mut self.state.cli_mut().connection,
+                &mut started.state.cli_mut().connection,
+            );
+            self.state.cli_mut().notice.clear();
+            self.input_box
+                .handle_paste(started.input_box.buffer.value());
+            return Ok(());
+        }
         started.state.handoff = self.state.handoff.take();
         if started.live()?.info().can_mcp {
             started.state.cli_mut().mcp = self.state.cli_mut().mcp.take();
@@ -2448,7 +2454,9 @@ impl App {
 
     pub(crate) fn cancel_cli(&mut self) {
         self.shell.cancel_all();
-        if let Some(turn) = &self.state.cli().turn {
+        if self.state.cli().change.is_some() {
+            self.flash("Wait for the CLI to confirm the settings change.".into());
+        } else if let Some(turn) = &self.state.cli().turn {
             turn.cancel.cancel();
         } else if self.shell.active_ids().is_empty() && self.pending_handoff().is_some() {
             self.clear_handoff();
@@ -2578,6 +2586,7 @@ impl App {
         }
         self.check_trust()?;
         let confirmation = session.request_config(id, value)?;
+        self.state.cli_mut().notice.clear();
         self.state.cli_mut().change = Some(ConfigChange {
             id,
             value: value.to_owned(),
@@ -2837,6 +2846,15 @@ impl App {
     }
 
     fn save_prompt(&mut self, text: &str, digest: Option<String>) -> Result<()> {
+        if self
+            .state
+            .session
+            .messages()
+            .last()
+            .is_some_and(|msg| msg.role == Role::User)
+        {
+            self.save_tool_rows();
+        }
         let session = self.state.session_mut();
         let previous = session.messages().len();
         let title = session.title.clone();
@@ -2951,8 +2969,11 @@ impl App {
                 return Ok(None);
             };
             let result = result
-                .map_err(Report::from)
+                .map_err(|error| eyre!("{}", clean_error(&error.to_string())))
                 .and_then(|()| self.finish_configure(change.id, &change.value));
+            if let Err(error) = &result {
+                self.state.cli_mut().notice = visible(&error.to_string());
+            }
             if let Some(reply) = change.reply {
                 let _ = reply.send(result.map_err(|e| e.to_string()).and_then(|()| {
                     self.cli_model_state()
@@ -3048,11 +3069,22 @@ impl App {
                     Ok(Err(err)) => clean_error(&err.to_string()).to_owned(),
                     _ => DISCONNECTED.into(),
                 };
+                let cli = self.state.cli();
+                warn!(agent = %cli.name, status = "interrupted", error = %cli.notice, "CLI turn interrupted");
                 self.recover_queue(None);
                 self.save()?;
                 bail!("{}", self.state.cli().notice);
             }
         };
+        if !cancelled
+            && matches!(
+                outcome.status,
+                Status::Failed | Status::Limited | Status::Refused
+            )
+        {
+            warn!(agent = %self.state.cli().name, status = outcome.status.as_str(),
+                error = outcome.error.as_deref(), "CLI turn failed");
+        }
         let advance = outcome.status == Status::Completed && !cancelled;
         if self.state.fast && self.cli_fast() == Some(false) {
             self.state.fast = false;
@@ -3375,8 +3407,8 @@ impl App {
 mod tests {
     use super::{
         ALLOWANCE_UNAVAILABLE, AgentChoice, App, AppServices, COMPACT_UNAVAILABLE, COMPACTING,
-        CONTROL_BUSY, Command, ConnectionState, DISCONNECTED, EDIT_HINT, HISTORY_ONLY, Launch,
-        Project, Reopen, TOOL_LIMIT, Tabs, Usage, agent_picker, model_picker, usage_summary,
+        CONTROL_BUSY, Command, ConnectionState, DISCONNECTED, EDIT_HINT, Launch, Project, Reopen,
+        TOOL_LIMIT, Tabs, Usage, agent_picker, model_picker, usage_summary,
     };
     use crate::app::shell::ShellEvent;
     use crate::components::permissions_picker::{PermissionEntry, RuleLayer};
@@ -3582,6 +3614,30 @@ maki.agent.register({
             })
             .unwrap();
         terminal
+    }
+
+    #[tokio::test]
+    async fn failed_activation_replaces_the_cancel_notice_without_sending() {
+        const DRAFT: &str = "unsent";
+        const REASON: &str = "Saved session changed";
+        let (host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.focused_app();
+        tab.stop();
+        tab.input_box.handle_paste(DRAFT);
+        tab.state.cli_mut().notice = "Send a message to reconnect".into();
+        let history = App::for_cli(
+            tab.open_session(),
+            &AppServices::from_host(&host, &tab.storage, &UiConfig::default(), 100, Vec::new()),
+            tab.permissions.clone(),
+            tab.state.cli().agent.clone(),
+            ConnectionState::Retry(REASON.into()),
+            String::new(),
+        );
+        tab.activate(history, true).unwrap();
+        assert!(tab.input_notice().unwrap().ends_with(REASON));
+        assert_eq!(tab.input_box.buffer.value(), DRAFT);
+        assert!(tab.state.session.messages().is_empty());
+        tabs.shutdown().await.unwrap();
     }
 
     #[test_case(true; "send_first_prompt")]
@@ -3830,6 +3886,19 @@ maki.agent.register({
         assert_eq!(session.info().choices["thinking"].values, ["low"]);
         assert!(session.configure("model", "moved").await.is_err());
         assert_eq!(session.info().choices["model"].current, "b");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn lost_configuration_reply_disconnects_before_the_next_prompt() {
+        const ERROR: &str = "timed out";
+        let source = ECHO.replace("nil, \"rejected\"", &format!("nil, \"{ERROR}\", true"));
+        let (_host, _dir, mut tabs) = fixture_tabs(&source, &["read"]).await;
+        let tab = tabs.focused_app();
+        tab.begin_configure("model", "fail").unwrap();
+        assert_eq!(tab.next().await.unwrap_err().to_string(), ERROR);
+        assert!(tab.live().unwrap().is_closed());
+        assert_eq!(tab.state.cli().notice, ERROR);
         tabs.shutdown().await.unwrap();
     }
 
@@ -4312,7 +4381,7 @@ maki.agent.register({
         assert!(tabs.requested().is_none());
         assert_eq!(tabs.current_id(), original);
         let tab = tabs.focused_app();
-        let message = format!("{REASON}. {HISTORY_ONLY}");
+        let message = format!("{REASON}. {}", super::RETRY_RESUME);
         assert_eq!(tab.status_bar.flash_text(), Some(message.as_str()));
         assert_eq!(tab.input_box.buffer.value(), DRAFT);
         assert_eq!(tab.state.session.messages().len(), count);
@@ -4771,6 +4840,10 @@ maki.agent.register({
         );
         tab.report_tool("z".into(), MakiId::generate(), "first", "completed", None);
         tab.report_tool("z".into(), MakiId::generate(), "late", "pending", None);
+        let saved = AppSession::load_claimed(&tab.state.claim, &tab.storage).unwrap();
+        let meta = saved.meta.external.unwrap();
+        assert_eq!(meta.status, super::ExternalStatus::Interrupted);
+        assert_eq!(meta.last_tools, ["first  completed"]);
         tab.progress(AgentEvent::Progress(Progress::Text {
             delta: "ignored".into(),
         }));
