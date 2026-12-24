@@ -23,7 +23,8 @@ use maki_providers::spec::Owner;
 use maki_storage::StateDir;
 use maki_storage::model::read_model;
 use maki_ui::external::{
-    Handoff, InitialModel, Reopen, Selection, choose_initial_model, session_owner,
+    CONFIG_FALLBACK_WARNING, Handoff, InitialModel, Reopen, Selection, choose_initial_model,
+    session_owner,
 };
 use maki_ui::{OpenSession, RunOutcome};
 
@@ -33,7 +34,6 @@ use crate::resume::{self, Resolved};
 use crate::setup;
 
 const FALLBACK_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
-const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_FALLBACK_WARNING: &str = "model resolution failed, keeping previous model";
 const POLICY_GRANT_NOTICE: &str = "folder trusted by trust.paths pattern";
 
@@ -421,9 +421,6 @@ async fn checked_agents(
     spec: Option<&str>,
     tab: &OpenSession,
 ) -> Result<Option<Vec<Descriptor>>> {
-    for warning in loaded.warnings.drain(..) {
-        eprintln!("warning: {warning}");
-    }
     let agents = loaded
         .plugin_host
         .event_handle()

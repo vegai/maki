@@ -57,6 +57,7 @@ pub enum Command {
         question: Option<String>,
     },
     ChangeDirectory(PathBuf),
+    Reconnect(MakiId),
     FirstPrompt {
         session: MakiId,
         version: u64,

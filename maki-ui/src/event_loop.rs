@@ -900,6 +900,9 @@ impl Tabs {
             return false;
         };
         self.focus_index(index);
+        if self.entries[index].app().can_reconnect() && !self.command_pending() {
+            self.request(ExternalCommand::Reconnect(id));
+        }
         true
     }
 
@@ -2703,11 +2706,11 @@ impl<'t> EventLoop<'t> {
         if let Some(notice) = startup_notice {
             app.queue_flash(notice);
         }
-        for warning in startup_warnings {
-            app.queue_flash(warning);
-        }
         if let Some(alert) = startup_alert {
             app.open_alert(alert);
+        }
+        for warning in startup_warnings {
+            external.startup_warning(warning);
         }
         Ok(Self {
             terminal,

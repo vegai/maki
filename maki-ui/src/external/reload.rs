@@ -109,10 +109,13 @@ impl Reopen {
                             Restore::Continuation(CONTINUE.into(), app.state.handoff.is_some())
                         }
                         ConnectionState::Connected(c)
-                            if !c.session.is_closed() || app.cancelled_session() =>
+                            if !c.session.is_closed()
+                                || app.can_reconnect()
+                                || app.cancelled_session() =>
                         {
                             Restore::Live(app.cli_thinking_choice())
                         }
+                        ConnectionState::Retry(_) => Restore::Live(None),
                         _ if cli.agent.is_some() && app.profile() == CODE => Restore::Review,
                         _ => Restore::History,
                     },
@@ -156,10 +159,9 @@ impl Reopen {
         for i in 1..=count {
             let progress = format!("Restoring tab {i}/{count}…");
             terminal.draw(|frame| frame.render_widget(Paragraph::new(progress), frame.area()))?;
-            let Some((index, draft, partner, app)) = restoring.next().await else {
+            let Some((index, draft, partner, mut app)) = restoring.next().await else {
                 break;
             };
-            let mut app = app?;
             if !draft.is_empty() {
                 app.input_box.set_input(&draft);
                 app.input_box.buffer.move_to_end();
@@ -190,12 +192,8 @@ impl Reopen {
 }
 
 impl Project<'_> {
-    async fn restore_tab(
-        &self,
-        open: OpenSession,
-        restore: Restore,
-        stop: &CancelToken,
-    ) -> Result<App> {
+    async fn restore_tab(&self, open: OpenSession, restore: Restore, stop: &CancelToken) -> App {
+        let retry = matches!(restore, Restore::Live(_));
         let mut review = None;
         if !matches!(restore, Restore::History)
             && !stop.is_cancelled()
@@ -218,14 +216,18 @@ impl Project<'_> {
                     if attached {
                         app.offer_continuation();
                     }
-                    return Ok(app);
+                    return app;
                 }
                 if let Restore::Live(thinking) = restore {
                     if open.session.messages().is_empty() {
-                        return Ok(self.blank_tab(open, agent, thinking));
+                        return self.blank_tab(open, agent, thinking);
                     }
                     let profile = meta.identity.profile.clone();
-                    return self
+                    let saved = OpenSession {
+                        session: open.session.clone(),
+                        claim: open.claim.clone(),
+                    };
+                    return match self
                         .open(
                             open,
                             &agent.name,
@@ -233,18 +235,28 @@ impl Project<'_> {
                             stop.clone(),
                             Launch::Interactive(None),
                         )
-                        .await;
+                        .await
+                    {
+                        Ok(tab) => tab,
+                        Err(error) => {
+                            let mut tab =
+                                App::history_tab(saved, self.services, &self.permissions, None);
+                            tab.state.cli_mut().connection =
+                                ConnectionState::History(super::visible(&error.to_string()));
+                            tab
+                        }
+                    };
                 }
             }
             if !meta.artifacts.is_empty() && self.permissions.project_config().still_trusted(cwd) {
                 review = Some(agent.clone());
             }
         }
-        Ok(App::history_tab(
-            open,
-            self.services,
-            &self.permissions,
-            review,
-        ))
+        let mut tab = App::history_tab(open, self.services, &self.permissions, review);
+        if retry {
+            tab.state.cli_mut().connection =
+                ConnectionState::Retry(super::MODEL_UNAVAILABLE.into());
+        }
+        tab
     }
 }

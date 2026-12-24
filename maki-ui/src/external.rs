@@ -92,6 +92,7 @@ const ALLOWANCE_UNAVAILABLE: &str = "Allowance unavailable";
 const COMPACT_UNAVAILABLE: &str = "Compaction unavailable for this session";
 const COMPACTING: &str = "Compacting context   Esc cancel";
 const COMPACTED: &str = "Context compacted";
+pub const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
 const MODEL_UNAVAILABLE: &str = "External model unavailable or blocked by policy";
 const MODEL_CANCELLED: &str = "External model selection cancelled";
 const CONTROL_BUSY: &str = "Wait for the current command or press Esc to cancel";
@@ -150,6 +151,22 @@ pub struct Project<'a> {
     pub max_log_bytes: u64,
     pub timeouts: Timeouts,
     pub policy: &'a ModelPolicy,
+}
+
+fn clean_error(message: &str) -> &str {
+    let message = message.strip_prefix("runtime error: ").unwrap_or(message);
+    message.strip_prefix("Internal error: ").unwrap_or(message)
+}
+
+fn can_resume(meta: &ExternalMeta, agent: &Descriptor) -> bool {
+    matches!(
+        meta.status,
+        ExternalStatus::Completed
+            | ExternalStatus::Cancelled
+            | ExternalStatus::Failed
+            | ExternalStatus::Limited
+            | ExternalStatus::Refused
+    ) || (meta.status == ExternalStatus::Interrupted && agent.resume_interrupted)
 }
 
 fn shutdown_unconfirmed(error: &Report) -> bool {
@@ -238,13 +255,18 @@ enum ConnectionState {
     Blank(Option<Choice>),
     Connected(Connection),
     History(String),
+    Retry(String),
     Continuation(String),
 }
 
 impl ConnectionState {
     fn unavailable(&self) -> &str {
         match self {
-            Self::History(message) | Self::Continuation(message) if !message.is_empty() => message,
+            Self::History(message) | Self::Retry(message) | Self::Continuation(message)
+                if !message.is_empty() =>
+            {
+                message
+            }
             _ => HISTORY_ONLY,
         }
     }
@@ -371,7 +393,9 @@ impl AlternateMode {
         if !agent.selectable
             || matches!(
                 connection,
-                ConnectionState::History(_) | ConnectionState::Continuation(_)
+                ConnectionState::History(_)
+                    | ConnectionState::Retry(_)
+                    | ConnectionState::Continuation(_)
             )
         {
             return None;
@@ -625,7 +649,7 @@ impl Project<'_> {
             } else {
                 HISTORY_ONLY
             };
-            ConnectionState::History(format!("{reason}. {action}"))
+            ConnectionState::Retry(format!("{reason}. {action}"))
         };
         let connect = async {
             if !permissions.project_still_trusted(Path::new(&local.session.cwd)) {
@@ -635,13 +659,7 @@ impl Project<'_> {
                 .check_access(&permissions, profile)
                 .map_err(|reason| eyre!(reason))?;
             let resume_id = match saved {
-                Some(meta)
-                    if !matches!(
-                        meta.status,
-                        ExternalStatus::Completed | ExternalStatus::Cancelled
-                    ) && !(meta.status == ExternalStatus::Interrupted
-                        && agent.resume_interrupted) =>
-                {
+                Some(meta) if !can_resume(meta, agent) => {
                     return Ok(history("Last turn did not finish"));
                 }
                 Some(meta) if meta.remote_id.as_deref().is_none_or(str::is_empty) => {
@@ -657,7 +675,9 @@ impl Project<'_> {
                 agent.resume_interrupted
                     && matches!(
                         meta.status,
-                        ExternalStatus::Interrupted | ExternalStatus::Cancelled
+                        ExternalStatus::Interrupted
+                            | ExternalStatus::Cancelled
+                            | ExternalStatus::Failed
                     )
             });
             let interrupted_prompt = interrupted
@@ -741,7 +761,7 @@ impl Project<'_> {
                 warn!(agent = %agent.name, %err, "CLI reconnect failed");
                 let error = err.to_string();
                 let detail = error.lines().next().unwrap_or_default();
-                let detail = detail.strip_prefix("runtime error: ").unwrap_or(detail);
+                let detail = clean_error(detail);
                 let reason: String = detail
                     .chars()
                     .filter(|c| !c.is_control())
@@ -1013,7 +1033,7 @@ impl Project<'_> {
                 }
             };
             for warning in state.theme_warnings.drain(..).chain(warnings) {
-                tabs.focused_app().queue_flash(warning);
+                tabs.startup_warning(warning);
             }
             if stop.is_cancelled() {
                 return Ok(false);
@@ -1286,6 +1306,22 @@ impl Tabs {
     fn push_external(&mut self, tab: App) {
         self.entries.push(Runtime::external(tab));
         self.focus_tab(self.entries.len() - 1);
+    }
+
+    pub(crate) fn startup_warning(&mut self, warning: String) {
+        if warning.starts_with(CONFIG_FALLBACK_WARNING) {
+            for tab in self.external_tabs_mut() {
+                if let ConnectionState::Retry(reason) = &mut tab.state.cli_mut().connection
+                    && reason == MODEL_UNAVAILABLE
+                {
+                    *reason = format!(
+                        "Fix the configuration and run /reload. {}",
+                        visible(&warning)
+                    );
+                }
+            }
+        }
+        self.focused_app().queue_flash(warning);
     }
 
     fn external_tabs(&self) -> impl Iterator<Item = &App> {
@@ -1755,9 +1791,10 @@ impl Tabs {
         Ok(())
     }
 
-    async fn first_prompt(
+    async fn open_for_input(
         &mut self,
         index: usize,
+        submit: bool,
         project: &Project<'_>,
         cwd: &str,
         ui: &mut Startup<'_>,
@@ -1767,7 +1804,7 @@ impl Tabs {
             bail!("CLI shutdown unconfirmed. Restart Maki before opening a session.");
         }
         let agent = tab.check_trust()?;
-        if sent_text(tab.input_box.buffer.value()).is_empty()
+        if (submit && sent_text(tab.input_box.buffer.value()).is_empty())
             || !tab.needs_open()
             || tab.state.session.cwd != cwd
             || !project.agents.iter().any(|a| {
@@ -1778,7 +1815,7 @@ impl Tabs {
             bail!(MODEL_UNAVAILABLE);
         }
         let cancelled = tab.cancelled_session();
-        let retry = cancelled && !tab.is_cli_history() && tab.has_remote_session();
+        let retry = !tab.is_cli_history() && tab.has_remote_session();
         let fresh = cancelled && !retry;
         let mut local = if fresh {
             let mut local =
@@ -1795,7 +1832,7 @@ impl Tabs {
         let name = tab.state.cli().name.clone();
         let profile = tab.profile().to_owned();
         let thinking = tab.cli_thinking_value().map(str::to_owned);
-        if cancelled {
+        if cancelled || retry {
             let cli = self.entries[index].app_mut().state.cli_mut();
             if cli.connection.connected().is_some()
                 && let Some(connection) = cli.connection.take()
@@ -1825,7 +1862,9 @@ impl Tabs {
                 &mut started.state.cli_mut().connection,
             );
             tab.input_box.handle_paste(started.input_box.buffer.value());
-            tab.offer_continuation();
+            if cancelled {
+                tab.offer_continuation();
+            }
             return Ok(());
         }
         if fresh {
@@ -1845,7 +1884,7 @@ impl Tabs {
             self.push_external(started);
             sent?;
         } else {
-            tab.activate(started)?;
+            tab.activate(started, submit)?;
         }
         Ok(())
     }
@@ -1976,7 +2015,14 @@ impl Tabs {
             Command::ChangeDirectory(path) => return self.enter_directory(project, path).await,
             Command::FirstPrompt { session, version } => {
                 let index = self.first_prompt_index(*session, *version)?;
-                return self.first_prompt(index, project, cwd, ui).await;
+                return self.open_for_input(index, true, project, cwd, ui).await;
+            }
+            Command::Reconnect(session) => {
+                let index = self.focused_index()?;
+                let tab = self.entries[index].app();
+                if tab.state.session.id == *session && tab.can_reconnect() {
+                    return self.open_for_input(index, false, project, cwd, ui).await;
+                }
             }
             Command::Models => {
                 let current = &self.idle_tab()?.state.session.model;
@@ -2195,11 +2241,31 @@ impl App {
             .is_some_and(|meta| meta.remote_id.is_some())
     }
 
+    pub(crate) fn can_reconnect(&self) -> bool {
+        self.state.as_cli().is_some_and(|cli| {
+            cli.connection
+                .connected()
+                .is_some_and(|c| c.session.is_closed())
+                && !self.cli_working()
+                && self.has_remote_session()
+                && self
+                    .state
+                    .session
+                    .meta
+                    .external
+                    .as_ref()
+                    .zip(cli.agent.as_ref())
+                    .is_some_and(|(meta, agent)| can_resume(meta, agent))
+        })
+    }
+
     fn needs_open(&self) -> bool {
         match &self.state.cli().connection {
             ConnectionState::Blank(_) | ConnectionState::Continuation(_) => true,
-            ConnectionState::Connected(c) => self.cancelled_session() && c.session.is_closed(),
-            ConnectionState::History(_) => false,
+            ConnectionState::Connected(c) => {
+                self.can_reconnect() || (self.cancelled_session() && c.session.is_closed())
+            }
+            ConnectionState::History(_) | ConnectionState::Retry(_) => false,
         }
     }
 
@@ -2212,7 +2278,7 @@ impl App {
         };
     }
 
-    fn activate(&mut self, mut started: App) -> Result<()> {
+    fn activate(&mut self, mut started: App, submit: bool) -> Result<()> {
         started.state.handoff = self.state.handoff.take();
         if started.live()?.info().can_mcp {
             started.state.cli_mut().mcp = self.state.cli_mut().mcp.take();
@@ -2224,11 +2290,18 @@ impl App {
         self.state = started.state;
         self.permissions = started.permissions;
         let draft = &started.input_box.buffer;
-        let result = self.submit_cli_input(None);
-        self.input_box.handle_paste(draft.value());
-        result?;
-        self.input_box.buffer.set_cursor(draft.y(), draft.x());
-        Ok(())
+        let result = if submit {
+            self.submit_cli_input(None)
+        } else {
+            Ok(())
+        };
+        if !started.input_box.is_empty() {
+            self.input_box.handle_paste(draft.value());
+            if submit && result.is_ok() {
+                self.input_box.buffer.set_cursor(draft.y(), draft.x());
+            }
+        }
+        result
     }
 
     pub(crate) async fn next_progress(&mut self) -> Result<bool> {
@@ -2257,7 +2330,9 @@ impl App {
         self.state.as_cli().is_some_and(|cli| {
             matches!(
                 cli.connection,
-                ConnectionState::History(_) | ConnectionState::Continuation(_)
+                ConnectionState::History(_)
+                    | ConnectionState::Retry(_)
+                    | ConnectionState::Continuation(_)
             )
         })
     }
@@ -3034,10 +3109,11 @@ impl App {
                     return Ok(None);
                 }
                 self.state.cli_mut().notice = match other {
-                    Ok(Err(err)) => err.to_string(),
+                    Ok(Err(err)) => clean_error(&err.to_string()).to_owned(),
                     _ => DISCONNECTED.into(),
                 };
                 self.recover_queue(None);
+                self.save()?;
                 bail!("{}", self.state.cli().notice);
             }
         };
@@ -3057,9 +3133,6 @@ impl App {
                 .cli_done(self.state.session.messages().last());
         } else if outcome.status != Status::Cancelled && !cancelled {
             self.notifications.cli_done(None);
-        }
-        if outcome.status == Status::Failed {
-            self.stop();
         }
         if advance {
             if let Some(id) = preview
@@ -3119,7 +3192,10 @@ impl App {
             .external
             .as_mut()?;
         meta.status = ExternalStatus::from(&outcome.status);
-        if meta.status != ExternalStatus::Cancelled {
+        if !matches!(
+            meta.status,
+            ExternalStatus::Cancelled | ExternalStatus::Failed
+        ) {
             meta.prompt_digest = None;
         }
         if meta.identity.profile == CODE
@@ -3239,6 +3315,8 @@ impl App {
             "Cancelled"
         } else if history {
             "History only"
+        } else if self.can_reconnect() {
+            "Disconnected   Send a message to reconnect"
         } else if self.live().is_ok_and(Session::is_closed) {
             "Disconnected"
         } else if !self.shell.active_ids().is_empty() {
@@ -3570,8 +3648,11 @@ maki.agent.register({
         terminal
     }
 
+    #[test_case(true; "send_first_prompt")]
+    #[test_case(false; "reconnect_keeps_unsent_draft")]
     #[tokio::test]
-    async fn starting_a_blank_build_preserves_its_plan_partner() {
+    async fn activating_build_preserves_its_plan_partner(submit: bool) {
+        const DRAFT: &str = "first";
         let (host, _dir, mut tabs) = fixture_tabs(&editable_echo(), &["read", "code"]).await;
         let plan = tabs.entries[0].id();
         let tab = tabs.focused_app();
@@ -3586,11 +3667,17 @@ maki.agent.register({
         let started = mem::replace(tab, blank);
         tabs.link_modes(0, 1).unwrap();
         let build = tabs.focused_app();
-        build.input_box.handle_paste("first");
-        build.activate(started).unwrap();
+        build.input_box.handle_paste(DRAFT);
+        build.activate(started, submit).unwrap();
         assert_eq!(build.state.cli().partner(), Some(plan));
         assert!(build.pending_handoff().is_none());
-        build.next().await.unwrap().unwrap();
+        if submit {
+            build.next().await.unwrap().unwrap();
+        } else {
+            assert!(build.state.cli().turn.is_none());
+            assert_eq!(build.input_box.buffer.value(), DRAFT);
+            assert_eq!(build.input_box.buffer.cursor_byte(), DRAFT.len());
+        }
         tabs.shutdown().await.unwrap();
     }
 

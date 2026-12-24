@@ -127,7 +127,14 @@ impl App {
         let scope = if let Some(cli) = self.state.as_cli() {
             let status = &session.meta.external.as_ref()?.status;
             if *status != ExternalStatus::Completed
-                && !(*status == ExternalStatus::Cancelled && matches!(source, Source::Model(_)))
+                && !(matches!(
+                    status,
+                    ExternalStatus::Cancelled
+                        | ExternalStatus::Interrupted
+                        | ExternalStatus::Failed
+                        | ExternalStatus::Limited
+                        | ExternalStatus::Refused
+                ) && matches!(source, Source::Model(_)))
             {
                 return None;
             }
@@ -149,7 +156,12 @@ impl App {
             Source::Mode(_) => 1,
             Source::Model(_) => MODEL_EXCHANGES,
         };
-        let messages = if self.cancelled_session() {
+        let messages = if session
+            .meta
+            .external
+            .as_ref()
+            .is_some_and(|m| m.status != ExternalStatus::Completed)
+        {
             let end = messages
                 .iter()
                 .rposition(|msg| msg.role == Role::Assistant)?;

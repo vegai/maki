@@ -294,7 +294,7 @@ local function open_session(session)
   local _, err
   if not session then
     _, err = maki.session.new({ focus = true })
-  elseif not session.focused then
+  else
     _, err = maki.session.focus(session.id)
   end
   if err then

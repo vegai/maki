@@ -61,6 +61,11 @@ pub(super) async fn run(
     storage: &StateDir,
     permissions: Arc<PermissionManager>,
 ) -> Result<Option<Handoff>> {
+    if cli.print {
+        for warning in super::sanitize_warnings(warnings) {
+            eprintln!("warning: {warning}");
+        }
+    }
     let interrupt = Interrupt::install();
     let services = AppServices::from_host(
         plugin_host,
