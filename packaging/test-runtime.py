@@ -100,6 +100,9 @@ def check(prefix, home):
     assert "compatible" in run(binary, "--version")
     helper = (sys.executable, runtime / "migrate-acp.py")
     files = (init, lock, permissions, saved)
+    init.chmod(0o644)
+    lock.chmod(0o640)
+    modes = [f.stat().st_mode for f in files]
     originals = [f.read_bytes() for f in files]
     init.write_text("")
     assert "vibe/current" not in run(binary, "models")
@@ -122,6 +125,7 @@ def check(prefix, home):
     )
     approvals.write_text(policy)
     run(*helper, "--apply", "--discover", "vibe")
+    assert modes == [f.stat().st_mode for f in files]
     assert "vibe-fixture,vibe/*" in init.read_text()
     assert bundled in run(binary, "--version")
     migrated = run(binary, "models")
@@ -137,6 +141,7 @@ def check(prefix, home):
     approvals.write_text(policy)
     (backup,) = config.glob("acp-backup-*")
     run(*helper, "--rollback", backup)
+    assert modes == [f.stat().st_mode for f in files]
     assert originals == [f.read_bytes() for f in files]
     assert "managed pin " + pin[:12] in run(binary, "--version")
     assert approvals.read_text() == policy and checkout.exists()

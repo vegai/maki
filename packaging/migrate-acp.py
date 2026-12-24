@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from pathlib import Path
 def replace(path, text):
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as out:
         out.write(text)
+        if path.exists():
+            os.fchmod(out.fileno(), stat.S_IMODE(path.stat().st_mode))
     os.replace(out.name, path)
 
 

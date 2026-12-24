@@ -1,5 +1,17 @@
 # Local Fedora and Arch builds
 
+## Upgrade notes
+
+Scripts that pass `--thinking LEVEL` to `maki -p` now need
+`--reviewer check` or `--reviewer FILE`. Remove `--thinking` from ordinary
+print commands. SDK mode is unchanged.
+
+Check the exit status even when `maki -p` prints an answer. If the CLI
+fails to confirm shutdown, Maki prints the completed answer and exits
+with an error.
+
+## Build packages
+
 From the repository root, run `./packaging/build.sh both ../maki-claude-code-pkg`.
 Use `fedora` or `arch` for one target. The output directory defaults to
 `target/packages`. Each build produces binary and source packages and a
