@@ -828,9 +828,12 @@ impl Project<'_> {
             }
         }
         .await;
-        tab.close().await?;
-        println!("{}", visible(&result?));
-        Ok(())
+        if let Ok(answer) = &result {
+            println!("{}", visible(answer));
+        }
+        let closed = tab.close().await;
+        result?;
+        closed
     }
 
     fn blank_tab(&self, open: OpenSession, agent: &Descriptor, thinking: Option<Choice>) -> App {

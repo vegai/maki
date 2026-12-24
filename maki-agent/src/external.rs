@@ -281,7 +281,7 @@ pub enum SessionError {
     Disconnected,
     #[error("CLI turn cancelled and disconnected")]
     Cancelled,
-    #[error("CLI shutdown unconfirmed after setup failed")]
+    #[error("CLI shutdown unconfirmed")]
     ShutdownUnconfirmed,
     #[error("{0}")]
     Driver(String),

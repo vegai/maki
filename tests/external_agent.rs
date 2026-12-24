@@ -9,6 +9,7 @@ use serde_json::Value;
 use tempfile::{TempDir, tempdir};
 use test_case::test_case;
 
+const COMPLETED_ANSWER: &[u8] = b"accepted hello\n";
 const SPEC: &str = "@global/init.lua/fake";
 const NATIVE: &str = "openai/gpt-4.1-mini";
 const NATIVE_ID: &str = "gpt-4.1-mini";
@@ -96,9 +97,25 @@ fn external_print(flags: &[&str], accepted: bool) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(output.stdout, if accepted { COMPLETED_ANSWER } else { b"" });
+}
+
+#[test]
+fn print_keeps_the_answer_when_shutdown_is_unconfirmed() {
+    let root = fixture(&DRIVER.replace(
+        "close = function() return true",
+        "close = function() return false",
+    ));
+    let output = maki(&root)
+        .args(["--trust", "-m", SPEC, "-p", "hello"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         output.stdout,
-        if accepted { "accepted hello\n" } else { "" }.as_bytes()
+        COMPLETED_ANSWER,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
