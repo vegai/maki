@@ -74,6 +74,8 @@ pub enum CallOrigin {
     /// Made on the model's behalf and invisible to history: batch children,
     /// `code_execution` scripts, Lua `call_tool`.
     Nested,
+    /// The user approved this exact input. Hooks may veto it but cannot replace it.
+    Reviewed,
 }
 
 impl CallOrigin {
@@ -84,7 +86,7 @@ impl CallOrigin {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Model => "model",
-            Self::Nested => "nested",
+            Self::Nested | Self::Reviewed => "nested",
         }
     }
 }

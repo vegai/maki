@@ -168,7 +168,7 @@ impl Reviewer {
         ctx.tool_filter = Arc::new(ToolFilter::Only(vec![BASH_TOOL_NAME.into()]));
         ctx.deadline = Deadline::after(plan.timeout);
         let input = json!({"command":plan.command,"workdir":plan.checkout,"timeout":plan.timeout.as_secs()});
-        let done = tool_dispatch::run(id, BASH_TOOL_NAME, &input, &ctx, CallOrigin::Nested).await;
+        let done = tool_dispatch::run(id, BASH_TOOL_NAME, &input, &ctx, CallOrigin::Reviewed).await;
         // An import can write some selected paths before a later one fails.
         for path in &plan.paths {
             invalidate_for(&plan.checkout.join(path));

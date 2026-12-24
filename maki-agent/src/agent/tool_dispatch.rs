@@ -35,6 +35,7 @@ use crate::{
 use maki_config::ToolKey;
 use maki_storage::id::SessionRef;
 
+const REVIEW_CHANGED: &str = "input hook changed or escalated the reviewed command";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const DOOM_LOOP_MESSAGE: &str = "You have called this tool with the same (or nearly identical) input 3 times in a row. You are stuck in a loop. Break out and try a different approach.";
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
@@ -142,11 +143,10 @@ pub async fn run(
         Some(hook) => hook.filter_input(&id, input).await,
         None => Verdict::Unchanged,
     };
-    if !origin.is_model()
-        && ctx.inference.is_none()
+    if origin == CallOrigin::Reviewed
         && matches!(verdict, Verdict::Replaced(_) | Verdict::Ask { .. })
     {
-        return ToolDoneEvent::error(id, "input hook changed or escalated the reviewed command");
+        return ToolDoneEvent::error(id, REVIEW_CHANGED);
     }
     let (input, ask) = match verdict {
         Verdict::Unchanged => (Cow::Borrowed(input), None),
@@ -2076,6 +2076,28 @@ mod tests {
             text.contains(HOOK_REWRITTEN_TO) && !text.contains(HOOK_REWRITTEN_FROM),
             "everything downstream names the rewritten command: {text}"
         );
+    }
+
+    #[test_case(CallOrigin::Nested, false; "nested_project_tool")]
+    #[test_case(CallOrigin::Reviewed, true; "already_reviewed")]
+    #[tokio::test]
+    async fn an_approved_input_is_fixed_even_without_inference(origin: CallOrigin, reviewed: bool) {
+        let (mut ctx, _hook) = hooked_ctx(build_ctx());
+        ctx.inference = None;
+        let done = run(
+            TEST_ID.into(),
+            HOOK_TOOL_NAME,
+            &call_input(HOOK_REWRITTEN_FROM),
+            &ctx,
+            origin,
+        )
+        .await;
+        assert_eq!(done.is_error, reviewed);
+        if reviewed {
+            assert_eq!(done.output.as_text(), super::REVIEW_CHANGED);
+        } else {
+            assert!(done.output.as_text().contains(HOOK_REWRITTEN_TO));
+        }
     }
 
     #[tokio::test]

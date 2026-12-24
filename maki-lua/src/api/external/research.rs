@@ -35,6 +35,8 @@ const RUN_ID: u64 = 0;
 const UNAVAILABLE: &str = "Read-only research is unavailable. Do not retry.";
 const INVALID_PROMPT: &str = "Use one nonempty research question on one line, up to 512 bytes.";
 const QUOTA: &str = "Four research requests have already been sent this turn.";
+const RESEARCH_CANCELLED: &str = "Research request cancelled.";
+const DECLINED: &str = "Research request declined. Do not retry.";
 const FAILED: &str = "Research did not finish. Do not retry.";
 
 pub(super) struct Parent {
@@ -190,19 +192,25 @@ impl TurnPermissions {
         {
             return Err(INVALID_PROMPT);
         }
-        if self.research_requests.load(Ordering::Relaxed) >= MAX_REQUESTS {
-            return Err(QUOTA);
-        }
         let access = &self.access;
         let agent = access.research_target(lua).ok_or(UNAVAILABLE)?.agent;
         let label = agent.model_alias.as_deref().unwrap_or(&agent.name);
         let version = model.label.as_ref().unwrap_or(&model.current);
         let target =
             format!("{label} ({version}) · read-only checkout, excludes private edits · {prompt}");
-        match self.approve(lua, id, RESEARCH.into(), target, false).await {
-            ALLOW_ONCE => {}
-            CANCELLED => return Err("Research request cancelled."),
-            _ => return Err("Research request declined. Do not retry."),
+        self.research_requests
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_REQUESTS).then_some(count + 1)
+            })
+            .map_err(|_| QUOTA)?;
+        let decision = self.approve(lua, id, RESEARCH.into(), target, false).await;
+        if decision != ALLOW_ONCE {
+            self.research_requests.fetch_sub(1, Ordering::Relaxed);
+            return Err(if decision == CANCELLED {
+                RESEARCH_CANCELLED
+            } else {
+                DECLINED
+            });
         }
         let Target {
             parent,
@@ -231,17 +239,12 @@ impl TurnPermissions {
             instructions: Arc::clone(&parent.instructions),
         }));
         let input = json!({"description": "Read-only research", "subagent_type": RESEARCH, "prompt": prompt});
-        self.research_requests
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < MAX_REQUESTS).then_some(count + 1)
-            })
-            .map_err(|_| QUOTA)?;
         let call = tool_dispatch::run(
             MakiId::generate().to_string(),
             TASK_TOOL_NAME,
             &input,
             &ctx,
-            CallOrigin::Nested,
+            CallOrigin::Reviewed,
         );
         tokio::pin!(call);
         let mut answered = false;
