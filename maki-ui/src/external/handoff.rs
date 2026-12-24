@@ -118,10 +118,6 @@ impl App {
         self.state.cli_identity()?.model.as_deref()
     }
 
-    pub(super) fn cancelled_handoff(&self) -> Option<ConversationExcerpt> {
-        self.excerpt(Source::Model(self.state.cli().tool_source().to_owned()))
-    }
-
     fn excerpt(&self, source: Source) -> Option<ConversationExcerpt> {
         let session = &self.state.session;
         let scope = if let Some(cli) = self.state.as_cli() {

@@ -291,12 +291,10 @@ above your draft. It does the same if the connection drops or the reply
 cannot be saved. Copy the draft before closing the tab with `/close`.
 At an approval prompt, Esc declines the current request.
 
-If cancellation stops the CLI, send your next message to reconnect.
-When the CLI has no usable saved session, Maki offers a fresh conversation
-with recent completed exchanges attached. Check `/handoff` or press Esc
-to remove the attachment. Maki never retries the cancelled prompt.
-If the resolved model or workspace settings have changed, choose a
-session with `/model` before sending anything.
+If cancellation stops the CLI, select the tab in `/sessions` or send a new
+message to reconnect. Maki never retries the cancelled prompt. Check for
+partial changes before continuing. If the CLI cannot resume, Maki keeps
+your draft in the original tab. Use `/model` to start a new conversation.
 
 Ctrl+C copies selected input. With no selection, it clears the draft.
 With an empty editor, Ctrl+C cancels the current turn or quits if idle.

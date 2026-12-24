@@ -12,7 +12,7 @@ use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::widgets::Paragraph;
 
-use super::{App, CODE, CONTINUE, ConnectionState, Launch, Project, Runtime, Tabs};
+use super::{App, CODE, ConnectionState, Launch, Project, Runtime, Tabs};
 use crate::OpenSession;
 
 const PARALLEL_OPENS: usize = 4;
@@ -58,7 +58,6 @@ struct SavedTab {
 
 enum Restore {
     Live(Option<Choice>),
-    Continuation(String, bool),
     Review,
     History,
 }
@@ -98,20 +97,8 @@ impl Reopen {
                     draft: app.reload_draft().unwrap_or_default().to_owned(),
                     restore: match &cli.connection {
                         ConnectionState::Blank(choice) => Restore::Live(choice.clone()),
-                        ConnectionState::Continuation(reason) => {
-                            Restore::Continuation(reason.clone(), app.state.handoff.is_some())
-                        }
                         ConnectionState::Connected(c)
-                            if c.session.is_closed()
-                                && app.cancelled_session()
-                                && !app.has_remote_session() =>
-                        {
-                            Restore::Continuation(CONTINUE.into(), app.state.handoff.is_some())
-                        }
-                        ConnectionState::Connected(c)
-                            if !c.session.is_closed()
-                                || app.can_reconnect()
-                                || app.cancelled_session() =>
+                            if !c.session.is_closed() || app.can_reconnect() =>
                         {
                             Restore::Live(app.cli_thinking_choice())
                         }
@@ -201,52 +188,36 @@ impl Project<'_> {
             && let Some(meta) = &open.session.meta.external
         {
             let cwd = Path::new(&open.session.cwd);
-            if self.permissions.project_still_trusted(cwd) {
-                if let Restore::Continuation(reason, attached) = restore {
-                    let permissions = self.permissions.fork();
-                    App::restore_permissions(&permissions, &open.session.meta);
-                    let mut app = App::for_cli(
+            if self.permissions.project_still_trusted(cwd)
+                && let Restore::Live(thinking) = restore
+            {
+                if open.session.messages().is_empty() {
+                    return self.blank_tab(open, agent, thinking);
+                }
+                let profile = meta.identity.profile.clone();
+                let saved = OpenSession {
+                    session: open.session.clone(),
+                    claim: open.claim.clone(),
+                };
+                return match self
+                    .open(
                         open,
-                        self.services,
-                        permissions.into(),
-                        Some(agent.clone()),
-                        ConnectionState::Continuation(reason),
-                        String::new(),
-                    );
-                    if attached {
-                        app.offer_continuation();
+                        &agent.name,
+                        &profile,
+                        stop.clone(),
+                        Launch::Interactive(None),
+                    )
+                    .await
+                {
+                    Ok(tab) => tab,
+                    Err(error) => {
+                        let mut tab =
+                            App::history_tab(saved, self.services, &self.permissions, None);
+                        tab.state.cli_mut().connection =
+                            ConnectionState::History(super::visible(&error.to_string()));
+                        tab
                     }
-                    return app;
-                }
-                if let Restore::Live(thinking) = restore {
-                    if open.session.messages().is_empty() {
-                        return self.blank_tab(open, agent, thinking);
-                    }
-                    let profile = meta.identity.profile.clone();
-                    let saved = OpenSession {
-                        session: open.session.clone(),
-                        claim: open.claim.clone(),
-                    };
-                    return match self
-                        .open(
-                            open,
-                            &agent.name,
-                            &profile,
-                            stop.clone(),
-                            Launch::Interactive(None),
-                        )
-                        .await
-                    {
-                        Ok(tab) => tab,
-                        Err(error) => {
-                            let mut tab =
-                                App::history_tab(saved, self.services, &self.permissions, None);
-                            tab.state.cli_mut().connection =
-                                ConnectionState::History(super::visible(&error.to_string()));
-                            tab
-                        }
-                    };
-                }
+                };
             }
             if !meta.artifacts.is_empty() && self.permissions.project_config().still_trusted(cwd) {
                 review = Some(agent.clone());
