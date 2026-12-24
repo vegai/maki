@@ -264,7 +264,15 @@ impl ConnectionState {
     }
 }
 
+struct ConfigChange {
+    id: &'static str,
+    value: String,
+    confirmation: oneshot::Receiver<Result<(), SessionError>>,
+    reply: Option<oneshot::Sender<UiReply>>,
+}
+
 pub(crate) struct Cli {
+    change: Option<ConfigChange>,
     agent: Option<Descriptor>,
     mcp: Option<McpSession>,
     mcp_signatures: Option<String>,
@@ -1673,7 +1681,16 @@ impl Tabs {
                 id,
                 value,
                 reply: Some(reply),
-            } => (id, value, reply),
+            } => {
+                if result.is_ok()
+                    && let Some(index) = self.focus
+                    && let Some(change) = &mut self.entries[index].app_mut().state.cli_mut().change
+                {
+                    change.reply = Some(reply);
+                    return Ok(());
+                }
+                (id, value, reply)
+            }
             _ => return result,
         };
         let _ = reply.send(result.map_err(|err| err.to_string()).and_then(|()| {
@@ -1975,7 +1992,7 @@ impl Tabs {
             }
             Command::Configure { id, value, .. } => {
                 let index = self.focused_index()?;
-                self.entries[index].app_mut().configure(id, value).await?;
+                self.entries[index].app_mut().begin_configure(id, value)?;
             }
             Command::Agents => self.open_agents(&project.agents),
             Command::Reviews => self.open_reviews()?,
@@ -2291,6 +2308,7 @@ impl App {
             .map(|meta| visible(&meta.identity.agent))
             .unwrap_or_default();
         let cli = Cli {
+            change: None,
             mcp: None,
             mcp_signatures: None,
             alternate: agent.as_ref().and_then(|agent| {
@@ -2470,7 +2488,10 @@ impl App {
 
     pub(crate) fn cli_working(&self) -> bool {
         self.state.as_cli().is_some_and(|cli| {
-            cli.turn.is_some() || cli.review.busy() || !self.shell.active_ids().is_empty()
+            cli.change.is_some()
+                || cli.turn.is_some()
+                || cli.review.busy()
+                || !self.shell.active_ids().is_empty()
         })
     }
 
@@ -2509,7 +2530,7 @@ impl App {
             .ok_or_else(|| eyre!("{}", connection.unavailable()))
     }
 
-    async fn configure(&mut self, id: &str, value: &str) -> Result<()> {
+    fn begin_configure(&mut self, id: &'static str, value: &str) -> Result<()> {
         if self.cli_working() {
             bail!("Wait for the current turn before changing options");
         }
@@ -2533,7 +2554,17 @@ impl App {
             bail!("{id} is read-only for this model");
         }
         self.check_trust()?;
-        session.configure(id, value).await?;
+        let confirmation = session.request_config(id, value)?;
+        self.state.cli_mut().change = Some(ConfigChange {
+            id,
+            value: value.to_owned(),
+            confirmation,
+            reply: None,
+        });
+        Ok(())
+    }
+
+    fn finish_configure(&mut self, id: &str, value: &str) -> Result<()> {
         self.state.fast = self.cli_fast().unwrap_or(false);
         if id == "model" && self.pending_handoff().is_some() {
             self.clear_handoff();
@@ -2723,6 +2754,9 @@ impl App {
             bail!(DISCONNECTED);
         }
         let cli = self.state.cli_mut();
+        if cli.change.is_some() {
+            bail!("Wait for the model settings to be confirmed");
+        }
         if cli.review.busy() {
             bail!("Finish the review first");
         }
@@ -2883,6 +2917,27 @@ impl App {
     }
 
     async fn next(&mut self) -> Result<Option<Outcome>> {
+        if let Some(change) = &mut self.state.cli_mut().change {
+            let result = (&mut change.confirmation)
+                .await
+                .unwrap_or(Err(SessionError::Disconnected));
+            let Some(change) = self.state.cli_mut().change.take() else {
+                return Ok(None);
+            };
+            let result = result
+                .map_err(Report::from)
+                .and_then(|()| self.finish_configure(change.id, &change.value));
+            if let Some(reply) = change.reply {
+                let _ = reply.send(result.map_err(|e| e.to_string()).and_then(|()| {
+                    self.cli_model_state()
+                        .filter(|state| state[change.id] == change.value)
+                        .ok_or_else(|| MODEL_CANCELLED.to_owned())
+                }));
+            } else {
+                result?;
+            }
+            return Ok(None);
+        }
         let Some(turn) = self.state.cli_mut().turn.as_mut() else {
             if let Some(notice) = self
                 .state
@@ -3169,6 +3224,8 @@ impl App {
             "Disconnected"
         } else if !self.shell.active_ids().is_empty() {
             "Running shell command   Esc cancel"
+        } else if cli.change.is_some() {
+            "Waiting for model settings"
         } else if cli.turn.is_some() {
             "Working"
         } else if self.shell.has_pending() {
@@ -3534,7 +3591,8 @@ maki.agent.register({
         plan.send(REQUEST.into()).unwrap();
         plan.next().await.unwrap().unwrap();
         if action == "model" {
-            plan.configure("model", "b").await.unwrap();
+            plan.begin_configure("model", "b").unwrap();
+            plan.next().await.unwrap();
         } else if action == "cancelled" {
             plan.send(action.into()).unwrap();
             plan.next().await.unwrap().unwrap();
@@ -3673,7 +3731,8 @@ maki.agent.register({
         let (_host, _dir, mut tabs) = echo_tabs().await;
         assert_eq!(tabs.model_state().unwrap()["supports_thinking"], false);
         let tab = tabs.entries[0].app_mut();
-        tab.configure("model", "b").await.unwrap();
+        tab.begin_configure("model", "b").unwrap();
+        tab.next().await.unwrap();
         let state = tabs.model_state().unwrap();
         assert_eq!(state["thinking_options"][0]["name"], "low");
         let (reply_tx, reply) = oneshot::channel();
@@ -3704,7 +3763,8 @@ maki.agent.register({
         let tab = tabs.entries[0].app_mut();
         tab.send(status.into()).unwrap();
         tab.next().await.unwrap().unwrap();
-        tab.configure("model", model).await.unwrap();
+        tab.begin_configure("model", model).unwrap();
+        tab.next().await.unwrap();
         let storage = StateDir::from_path(dir.path().to_owned());
         let saved = AppSession::load_claimed(&tab.state.claim, &storage).unwrap();
         let meta = saved.meta.external.unwrap();

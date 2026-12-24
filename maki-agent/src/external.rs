@@ -447,6 +447,16 @@ impl Session {
     }
 
     pub async fn configure(&self, option: &str, value: &str) -> Result<(), SessionError> {
+        self.request_config(option, value)?
+            .await
+            .map_err(|_| SessionError::Disconnected)?
+    }
+
+    pub fn request_config(
+        &self,
+        option: &str,
+        value: &str,
+    ) -> Result<oneshot::Receiver<Result<(), SessionError>>, SessionError> {
         if self.close.is_cancelled() {
             return Err(SessionError::Disconnected);
         }
@@ -458,7 +468,7 @@ impl Session {
                 reply,
             })
             .map_err(queue_error)?;
-        rx.await.map_err(|_| SessionError::Disconnected)?
+        Ok(rx)
     }
 
     pub fn prompt(&self, text: String) -> Result<Turn, SessionError> {
