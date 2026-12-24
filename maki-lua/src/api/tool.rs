@@ -817,7 +817,8 @@ fn register_prompt(
 ///
 /// `ctx:output_mode()` returns "compact" when the result goes to the model and
 /// "full" when code such as `code_execution` made the call. Apply output limits
-/// only in compact mode.
+/// only in compact mode. If `ctx:config("max_result_bytes")` is set, the model
+/// limits each result to that many bytes even with a larger tool override.
 ///
 /// `ctx:context_usage()` returns `{ size, window }` for the agent that made
 /// the call: the tokens in its context and its context window, as they were

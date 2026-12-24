@@ -131,11 +131,11 @@ pub(super) fn install(lua: &Lua, turn: &Table, permissions: &Arc<TurnPermissions
     turn.set(
         "project_tool",
         lua.create_async_function(
-            move |lua, (_, id, name, args): (Table, String, String, Table)| {
+            move |lua, (_, id, name, args, limit): (Table, String, String, Table, Option<usize>)| {
                 let owner = Arc::clone(&owner);
                 async move {
                     let input = lua_to_json(&lua, &Value::Table(args))?;
-                    Ok(owner.project_tool(&lua, id, name, input).await)
+                    Ok(owner.project_tool(&lua, id, name, input, limit).await)
                 }
             },
         )?,
@@ -149,6 +149,7 @@ impl TurnPermissions {
         id: String,
         name: String,
         input: JsonValue,
+        limit: Option<usize>,
     ) -> Pair<String> {
         let access = &self.access;
         let (Some(parent), Checks::Project(files), Some(prompts)) =
@@ -183,7 +184,9 @@ impl TurnPermissions {
         ctx.tool_use_id = Some(key.clone());
         ctx.tool_output_lines = parent.tool_output_lines;
         ctx.tool_filter = Arc::new(access.project_filter(&name));
-        ctx.output_mode = ToolOutputMode::Compact;
+        ctx.output_mode = limit
+            .filter(|&bytes| bytes > 0)
+            .map_or(ToolOutputMode::Compact, ToolOutputMode::Capped);
         let mut workflow = None;
         if name == CODE_EXECUTION_TOOL_NAME {
             ctx.mcp = self.features.mcp.clone();
@@ -195,10 +198,16 @@ impl TurnPermissions {
         tokio::pin!(workflow);
         if let Some(config) = lua.app_data_ref::<LaunchRestrictions>() {
             ctx.config.rtk = !config.no_rtk;
+            if let Some(check) = config.stale_read_check {
+                ctx.config.stale_read_check = check;
+            }
             ctx.config.max_output_lines =
                 config.max_output_lines.resolve(ctx.config.max_output_lines);
             ctx.config.max_output_bytes =
                 config.max_output_bytes.resolve(ctx.config.max_output_bytes);
+        }
+        if let ToolOutputMode::Capped(cap) = ctx.output_mode {
+            ctx.config.max_output_bytes = ctx.config.max_output_bytes.min(cap);
         }
         let call = tool_dispatch::run(key.clone(), &name, &input, &ctx, CallOrigin::Model);
         tokio::pin!(call);

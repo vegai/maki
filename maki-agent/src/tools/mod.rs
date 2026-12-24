@@ -97,13 +97,14 @@ pub enum ToolOutputMode {
     #[default]
     Full,
     Compact,
+    Capped(usize),
 }
 
 impl ToolOutputMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Full => "full",
-            Self::Compact => "compact",
+            Self::Compact | Self::Capped(_) => "compact",
         }
     }
 

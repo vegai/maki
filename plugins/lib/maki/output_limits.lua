@@ -39,8 +39,10 @@ function M.resolve(opts, ctx)
   if ctx:output_mode() == "full" then
     return nil, nil
   end
-  return opts.max_output_lines or ctx:config("max_output_lines", DEFAULT_MAX_OUTPUT_LINES),
-    opts.max_output_bytes or ctx:config("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES)
+  local config = ctx:config()
+  local lines = opts.max_output_lines or config.max_output_lines or DEFAULT_MAX_OUTPUT_LINES
+  local bytes = opts.max_output_bytes or config.max_output_bytes or DEFAULT_MAX_OUTPUT_BYTES
+  return lines, config.max_result_bytes and math.min(bytes, config.max_result_bytes) or bytes
 end
 
 --- opts.max_line_bytes, or 0 (no limit) in full mode.

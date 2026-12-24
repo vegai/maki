@@ -507,7 +507,8 @@ call, command or revision changes while the user is deciding.
 
 `ctx:output_mode()` returns "compact" when the result goes to the model and
 "full" when code such as `code_execution` made the call. Apply output limits
-only in compact mode.
+only in compact mode. If `ctx:config("max_result_bytes")` is set, the model
+limits each result to that many bytes even with a larger tool override.
 
 `ctx:context_usage()` returns `{ size, window }` for the agent that made
 the call: the tokens in its context and its context window, as they were
@@ -1573,8 +1574,10 @@ Set `project_tools = true` only for an interactive Build driver that
 disables the provider's own file and command tools. Requires `fs_read`,
 `fs_write` and `run`. When `ctx.project_tools` is present, advertise only
 the supplied tool names, descriptions and schemas. Announce each tool
-with `turn:emit` before calling `turn:project_tool(id, name, args)` once.
-It returns text or `nil, error`. Maki runs the tool in the real project
+with `turn:emit` before calling `turn:project_tool(id, name, args, max_bytes)`
+once. The optional positive byte limit lets tools shorten output and
+save a log before the CLI cuts the result. The call returns text or
+`nil, error`. Maki runs the tool in the real project
 with the session's permissions, including YOLO. A write takes effect
 immediately. Keep this mode separate from private copies and checks.
 

@@ -512,6 +512,11 @@ impl UserData for LuaCtx {
                 return Ok(this.cap_err_pair("config"));
             };
             let config_val = lua.to_value(config)?;
+            if let ToolOutputMode::Capped(bytes) = this.output_mode()
+                && let LuaValue::Table(table) = &config_val
+            {
+                table.raw_set("max_result_bytes", bytes)?;
+            }
             if args.is_empty() {
                 return Ok((Some(config_val), None));
             }

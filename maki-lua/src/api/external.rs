@@ -99,6 +99,7 @@ struct LaunchRestrictions {
     project_model: bool,
     global_model: Option<String>,
     no_rtk: bool,
+    stale_read_check: Option<bool>,
     max_output_lines: CommandLimit,
     max_output_bytes: CommandLimit,
 }
@@ -108,6 +109,9 @@ pub(crate) fn record_config(lua: &Lua, config: &RawConfig, project: bool) {
         .remove_app_data::<LaunchRestrictions>()
         .unwrap_or_default();
     restrictions.no_rtk |= config.agent.rtk == Some(false);
+    if config.agent.stale_read_check.is_some() {
+        restrictions.stale_read_check = config.agent.stale_read_check;
+    }
     let limit = |key: &str| {
         let value = config
             .plugins
