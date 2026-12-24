@@ -2348,12 +2348,27 @@ impl App {
                 };
                 messages.push(DisplayMessage::new(role, visible(text)));
             }
-            if last_user == Some(index)
-                && let Some(meta) = &app.state.session.meta.external
-            {
-                let cli = app.state.cli();
-                let source = cli.tool_source();
-                tools = ToolRow::restore(messages, source, &meta.last_tools);
+            if message.role == Role::User {
+                let source = app.state.cli().tool_source();
+                tools = if let Some(output) = app
+                    .state
+                    .session
+                    .tool_outputs()
+                    .get(&tools::tool_key(index))
+                {
+                    ToolRow::restore(messages, source, index, output.as_text().lines())
+                } else if last_user == Some(index)
+                    && let Some(meta) = &app.state.session.meta.external
+                {
+                    ToolRow::restore(
+                        messages,
+                        source,
+                        index,
+                        meta.last_tools.iter().map(String::as_str),
+                    )
+                } else {
+                    Vec::new()
+                };
             }
         }
         app.state.cli_mut().tools = tools;
@@ -2982,6 +2997,7 @@ impl App {
             return Ok(None);
         }
         let cancelled = turn.cancel.is_cancelled();
+        let prompt = turn.operation == Operation::Prompt;
         if let Some(mut settled) = self.state.cli_mut().turn.take() {
             settled.events.close();
             while let Ok(event) = settled.events.try_recv() {
@@ -2994,6 +3010,9 @@ impl App {
             row.finish(&mut self.chats[0].messages_panel);
         }
         self.state.cli_mut().preview_bytes = 0;
+        if prompt {
+            self.save_tool_rows();
+        }
         let outcome = match result {
             Ok(Ok(outcome)) => outcome,
             other => {
@@ -4862,7 +4881,7 @@ maki.agent.register({
     #[test_case(true, ToolStatus::Success, "read  completed"; "rendered")]
     #[test_case(false, ToolStatus::Error, "read  failed"; "missing_file")]
     #[tokio::test]
-    async fn project_tool_owns_its_row_but_only_saves_a_label(
+    async fn project_tool_saves_headers_without_results(
         exists: bool,
         status: ToolStatus,
         label: &str,
@@ -4897,6 +4916,14 @@ maki.agent.register({
             assert_eq!(tab.test_meta().last_tools, [label]);
         }
         assert_eq!(tab.state.session.messages().len(), 4);
+        let saved = AppSession::load_claimed(&tab.state.claim, &tab.storage).unwrap();
+        for index in [0, 2] {
+            let header = saved.tool_outputs()[&super::tools::tool_key(index)].as_text();
+            assert!(
+                header.contains(FILE) && !header.contains(CONTENT),
+                "{header}"
+            );
+        }
         tabs.shutdown().await.unwrap();
     }
 

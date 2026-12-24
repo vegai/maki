@@ -1,5 +1,7 @@
-use maki_agent::AgentEvent;
+use std::sync::Arc;
+
 use maki_agent::external::MAX_TOOL_ID_BYTES;
+use maki_agent::{AgentEvent, ToolOutput};
 use maki_storage::id::MakiId;
 
 use super::{App, TOOL_LABEL_LIMIT, TOOL_LIMIT};
@@ -14,8 +16,13 @@ pub(super) struct ToolRow {
     remote: String,
     key: String,
     pub label: String,
+    header: String,
     status: ToolStatus,
     project: bool,
+}
+
+pub(super) fn tool_key(index: usize) -> String {
+    format!("cli-tools-{index}")
 }
 
 fn label(text: &str) -> String {
@@ -35,17 +42,17 @@ fn status(state: &str) -> ToolStatus {
 }
 
 impl ToolRow {
-    pub(super) fn restore(
+    pub(super) fn restore<'a>(
         messages: &mut MessagesPanel,
         name: &str,
-        labels: &[String],
+        turn: usize,
+        labels: impl Iterator<Item = &'a str>,
     ) -> Vec<Self> {
         labels
-            .iter()
             .take(TOOL_LIMIT)
             .enumerate()
             .map(|(index, summary)| {
-                let key = format!("saved-{index}");
+                let key = format!("saved-{turn}-{index}");
                 let label = summary
                     .chars()
                     .filter(|c| !c.is_control())
@@ -60,6 +67,7 @@ impl ToolRow {
                 messages.report_tool(&key, &label, status, None);
                 Self {
                     remote: String::new(),
+                    header: String::new(),
                     key,
                     label,
                     status,
@@ -87,6 +95,34 @@ impl ToolRow {
 }
 
 impl App {
+    // External tools have no native ToolUse block. Index their compact headers
+    // by the user message so each turn appends once, outside the model history.
+    pub(super) fn save_tool_rows(&mut self) {
+        let rows = &self.state.cli().tools;
+        let Some(index) = self.state.session.messages().len().checked_sub(1) else {
+            return;
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let mut text = String::new();
+        for row in &rows[rows.len().saturating_sub(TOOL_LIMIT)..] {
+            if !row.header.is_empty()
+                && let Some((name, status)) = row.label.rsplit_once(SEPARATOR)
+            {
+                text.push_str(&label(&format!("{name} {}", row.header)));
+                text.push_str(SEPARATOR);
+                text.push_str(status);
+            } else {
+                text.push_str(&row.label);
+            }
+            text.push('\n');
+        }
+        self.state
+            .session_mut()
+            .insert_tool_output(tool_key(index), Arc::new(ToolOutput::Plain(text.into())));
+    }
+
     pub(super) fn project_tool(&mut self, event: AgentEvent) {
         let Some(key) = event.tool_row_id() else {
             return;
@@ -100,6 +136,9 @@ impl App {
         else {
             return;
         };
+        if let AgentEvent::ToolStart(start) = &event {
+            row.header = label(start.compact_header.as_deref().unwrap_or(&start.summary));
+        }
         if let AgentEvent::ToolDone(done) = &event {
             let state = if done.is_error { "failed" } else { "completed" };
             row.status = status(state);
@@ -145,6 +184,7 @@ impl App {
             let index = tools.len();
             tools.push(ToolRow {
                 remote: id,
+                header: String::new(),
                 key,
                 label: String::new(),
                 status: ToolStatus::InProgress,
