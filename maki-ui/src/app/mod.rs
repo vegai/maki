@@ -1020,6 +1020,10 @@ impl App {
             .map_err(str::to_owned)?
             .clamped(model);
         self.state.pending_thinking = None;
+        self.state.thinking_explicit = true;
+        // Seeding runs outside the app on tabs it does not own, and reads the
+        // meta, so the pick has to be there and not only in the state.
+        self.state.session_mut().meta.thinking_explicit = true;
         let stored = StoredThinking::from(self.state.thinking);
         self.storage_writer
             .persist(move |dir| persist_thinking(dir, stored));

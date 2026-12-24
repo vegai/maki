@@ -500,6 +500,13 @@ impl App {
             return vec![];
         };
         let spec = &self.state.session.model;
+        if let Some(pinned) = maki_config::model_entry(spec).and_then(|entry| entry.context_window)
+        {
+            self.flash(format!(
+                "context window: init.lua pins {spec} at {pinned}, which beats this"
+            ));
+            return vec![];
+        }
         if let Err(error) = maki_config::providers::set_model_context_window(spec, window) {
             self.flash(format!("context: {error}"));
             return vec![];

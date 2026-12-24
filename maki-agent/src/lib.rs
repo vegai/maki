@@ -38,6 +38,7 @@ pub use live_session::{
     AgentSeed, BackgroundNotice, CompactRequest, MailboxError, SessionMailbox, TaskLabel,
     receipt_tag, result_notice,
 };
+use maki_config::model_thinking_default;
 pub use maki_config::{AgentConfig, PermissionsConfig, SessionDefaults, ToolOutputLines};
 pub use session_loop::{CutShort, TurnHost, run_turns};
 pub mod command;
@@ -167,11 +168,14 @@ impl AgentInput {
     /// What a host with no toggle UI sends. `-p`, the SDK and ACP know nothing
     /// about the toggles beyond what config says, so they all build their input
     /// here and a knob added to [`SessionDefaults`] reaches every one of them.
+    /// `spec` picks the level `provider.models` pins for the model, the way
+    /// [`SessionDefaults::seed`] does for the tabs.
     pub fn from_defaults(
         message: String,
         mode: AgentMode,
         images: Vec<ImageSource>,
         defaults: SessionDefaults,
+        spec: &str,
         source: InputSource,
     ) -> Self {
         Self {
@@ -180,7 +184,7 @@ impl AgentInput {
             images,
             preamble: Vec::new(),
             earlier: Vec::new(),
-            thinking: defaults.thinking.into(),
+            thinking: model_thinking_default(spec).or(defaults.thinking).into(),
             fast: defaults.fast,
             workflow: defaults.workflow,
             prompt: None,

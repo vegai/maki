@@ -33,7 +33,7 @@ use maki_agent::{
     McpConfigErrors, McpHandle, SessionMailbox, Transcript, UiWaker, mcp,
 };
 use maki_config::project::{TrustState, project_root};
-use maki_config::{ModelPolicy, ProjectConfig, UiConfig};
+use maki_config::{ModelPolicy, ProjectConfig, SessionDefaults, UiConfig};
 use maki_lua::agent_autocmd::HostEvent;
 use maki_lua::session_snapshot::{
     MODE_BUILD, MODE_PLAN, STATUS_IDLE, STATUS_NEEDS_INPUT, STATUS_WORKING, SessionQueueSnapshot,
@@ -158,6 +158,8 @@ pub struct EventLoopParams {
     pub storage: StateDir,
     pub config: AgentConfig,
     pub ui_config: UiConfig,
+    /// What the config asks a new session to run with.
+    pub session_defaults: SessionDefaults,
     pub input_history_size: usize,
     /// Caps stderr.log, where the TUI sends fd 2.
     pub max_log_bytes: u64,
@@ -653,6 +655,7 @@ impl SessionRuntime {
 struct SpawnCtx {
     config: AgentConfig,
     services: AppServices,
+    session_defaults: SessionDefaults,
     /// Prototype only: every runtime forks its own manager so session rules
     /// stay per-session. `App::new` then restates the fork from the session's
     /// meta, so a toggle the prototype never heard about still holds.
@@ -736,7 +739,12 @@ impl SpawnCtx {
             },
         );
         let mut app = App::new(
-            SessionState::from_session(open, &slot.model, &self.services.storage),
+            SessionState::from_session(
+                open,
+                &slot.model,
+                &self.services.storage,
+                self.session_defaults,
+            ),
             Arc::clone(&self.available_models),
             Arc::clone(&self.picker_memory),
             handles.mcp_reader(),
@@ -2559,6 +2567,7 @@ impl<'t> EventLoop<'t> {
             storage,
             config,
             ui_config,
+            session_defaults,
             input_history_size,
             max_log_bytes: _,
             permissions,
@@ -2634,6 +2643,7 @@ impl<'t> EventLoop<'t> {
                 storage_writer,
             },
             config,
+            session_defaults,
             permissions,
             timeouts,
             mcp_handle,
@@ -3788,6 +3798,7 @@ mod tests {
             Arc::default(),
         ));
         let ctx = SpawnCtx {
+            session_defaults: Default::default(),
             services: AppServices::disconnected(
                 storage.clone(),
                 Arc::new(StorageWriter::new(storage.clone(), unbounded_channel().0)),

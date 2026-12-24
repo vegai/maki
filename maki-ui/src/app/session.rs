@@ -88,7 +88,7 @@ pub(crate) fn session_has_content(session: &AppSession) -> bool {
     !session.messages().is_empty()
 }
 
-fn tool_ids(message: &Message) -> Vec<String> {
+pub(super) fn tool_ids(message: &Message) -> Vec<String> {
     message
         .tool_uses()
         .map(|(id, _, _)| id.to_owned())
@@ -276,6 +276,7 @@ impl App {
                 self.recoverable_queue.clone()
             },
             thinking: Some(state.thinking_intent().into()),
+            thinking_explicit: state.thinking_explicit,
             fast: state.fast_intent(),
             workflow: state.workflow,
             yolo: self.permissions.persisted_yolo(),
@@ -578,6 +579,10 @@ impl App {
             external: None,
             mode: Some(self.state.mode.into()),
             thinking: Some(self.state.thinking_intent().into()),
+            // The level arrives from the parent, so its provenance comes with
+            // it. A switch in the new tab must not put a config entry over a
+            // level the user picked one session over.
+            thinking_explicit: self.state.thinking_explicit,
             fast: self.state.fast_intent(),
             workflow: self.state.workflow,
             plan_path: None,
@@ -820,7 +825,7 @@ impl App {
         let previous = self.state.session.id;
         self.checkpoint_now();
         self.apply_stored_permissions(&open.session.meta);
-        self.state = SessionState::from_session(open, model, &self.storage);
+        self.state = SessionState::from_session(open, model, &self.storage, self.state.defaults);
         if previous != self.state.session.id {
             self.lua_event_handle
                 .end_session(previous, SessionEndReason::Load);

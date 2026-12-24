@@ -1145,6 +1145,9 @@ mod tests {
     const PROMPT: &str = "start the build";
     const PLAN_PATH: &str = "/project/plan.md";
     const CWD: &str = "/project";
+    /// A spec no `provider.models` key matches, so these inputs take the level
+    /// the config states.
+    const NO_MODEL: &str = "";
     const LONG_WAIT: Duration = Duration::from_secs(3600);
     const WAITS_FOR_WORK: &str = "the keep-alive must wait while a receipt is outstanding";
     const ENDS_WHEN_IDLE: &str = "nothing out and nothing woke: the session may end";
@@ -2273,6 +2276,7 @@ mod tests {
             mode,
             Vec::new(),
             SessionDefaults::default(),
+            NO_MODEL,
             InputSource::Headless,
         )
     }

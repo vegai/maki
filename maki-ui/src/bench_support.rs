@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use maki_agent::permissions::PermissionManager;
 use maki_agent::{McpConfigErrors, McpSnapshotReader, SnapshotSpan, SpanStyle};
-use maki_config::{PermissionsConfig, ProjectConfig};
+use maki_config::{PermissionsConfig, ProjectConfig, SessionDefaults};
 use maki_lua::{
     InputEdit, InputRule, LuaCommandReader, PatternRule, PluginPermissions, PluginReach, Reveal,
     SyntaxRule, TextEdit,
@@ -66,7 +66,7 @@ pub fn app(storage: StateDir) -> App {
         Arc::default(),
     ));
     App::new(
-        SessionState::from_session(tab, &model, &storage),
+        SessionState::from_session(tab, &model, &storage, SessionDefaults::default()),
         Arc::default(),
         Arc::default(),
         McpSnapshotReader::empty(),
