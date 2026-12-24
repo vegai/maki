@@ -10,12 +10,13 @@ use std::env;
 use std::sync::Arc;
 
 use color_eyre::Result;
-use color_eyre::eyre::Context;
+use color_eyre::eyre::{Context, bail};
 
+use maki_agent::external::SessionError;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, TrustMode};
 use maki_config::{Config, install_context_ceiling, load_env_files, load_permissions};
-use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost};
+use maki_lua::{DiscoveredPackage, InitFiles, Interaction, PluginHost, bundle};
 use maki_storage::StateDir;
 
 use crate::cli::{AuthAction, Cli, Command, McpAction, MigrateAction, SessionAction, TrustAction};
@@ -71,6 +72,7 @@ async fn load_plugins(
     no_plugins: bool,
     on_builtin_failure: BuiltinFailure,
     interaction: Interaction,
+    require_default: bool,
     build_config: impl FnOnce(&PluginHost, &KnownNames<'_>, &mut Vec<String>) -> Result<Config>,
 ) -> Result<(Config, Vec<String>)> {
     // Opens the provider registration window and drops what the previous load
@@ -82,7 +84,11 @@ async fn load_plugins(
     let discovery = maki_lua::discover_installed(no_plugins);
     // Includes the names discovery refused, so a package it could not read does
     // not become a config error pointing at the user's `plugins.<name>` table.
-    let discovered_names = discovery.known_names();
+    let mut discovered_names = discovery.known_names();
+    let local_acp = discovered_names.iter().any(|name| name == bundle::NAME);
+    if !no_plugins && bundle::included() && !local_acp {
+        discovered_names.push(bundle::NAME.to_owned());
+    }
     let mut warnings: Vec<String> = discovery
         .problems
         .into_iter()
@@ -120,11 +126,20 @@ async fn load_plugins(
     let declared = declared_packages(host)?;
     let installed = maki_lua::install_declared(&declared, interaction).await;
     warnings.extend(installed.failures);
-    let available: Vec<DiscoveredPackage> = discovery
+    let mut available: Vec<DiscoveredPackage> = discovery
         .packages
         .into_iter()
         .chain(installed.packages)
         .collect();
+    if !no_plugins {
+        let overridden = local_acp || declared.iter().any(|d| d.spec.name == bundle::NAME);
+        bundle::resolve(
+            &mut config.plugins,
+            &mut available,
+            overridden,
+            &mut warnings,
+        );
+    }
     warnings.extend(host.load_declared_packages(&available, &declared, &config.plugins));
 
     // Last, so it covers every load above. Taking empties it, so a later
@@ -136,10 +151,16 @@ async fn load_plugins(
     // window in which a registered provider answers "unknown".
     maki_providers::plugin::commit_load();
 
-    if let Some(model) = &mut config.provider.default_model
-        && let Some(selector) = host.event_handle().model_alias(model, true).await?
-    {
-        *model = selector;
+    if let Some(model) = &mut config.provider.default_model {
+        match host.event_handle().model_alias(model, true).await {
+            Ok(Some(selector)) => *model = selector,
+            Ok(None) => {}
+            Err(SessionError::ProjectDefault(fallback)) if !require_default => {
+                warnings.push(SessionError::ProjectDefault(None).to_string());
+                config.provider.default_model = fallback;
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
 
     Ok((config, sanitize_warnings(&warnings)))
@@ -188,6 +209,7 @@ async fn cli_stack(
         no_plugins,
         BuiltinFailure::Fatal,
         Interaction::None,
+        false,
         |host, names, warnings| {
             // `notices`, not `warning`: these commands never ask, so the
             // skipped path and how to undo it are the only sign the project
@@ -225,6 +247,9 @@ async fn cli_stack(
 pub async fn dispatch(mut cli: Cli) -> Result<()> {
     env::current_dir().context(CWD_GONE_MSG)?;
     cli.check_run_path_flags()?;
+    if cli.thinking.is_some() && cli.reviewer.is_none() && !cli.is_sdk_mode() {
+        bail!("--thinking requires --reviewer check or --reviewer FILE");
+    }
     // First, so anything moved out of `~/.maki` lands before this start writes
     // a file of its own. `migrate xdg` is the same move asked for by hand.
     let legacy_notice = match cli.command {

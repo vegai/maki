@@ -51,6 +51,8 @@ use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
 use crate::types::TextOutput;
 
+const OMITTED_SIGNATURES: &str =
+    "\nSome MCP signatures omitted (size or invalid Python name). Use tool_search.";
 const SEPARATOR: &str = ".";
 const WIRE_SEPARATOR: &str = "__";
 pub const UNKNOWN_MCP: &str = "unknown_mcp";
@@ -435,6 +437,50 @@ impl std::ops::Deref for McpSession {
     }
 }
 
+fn python_identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && !matches!(
+            name,
+            "False"
+                | "None"
+                | "True"
+                | "and"
+                | "as"
+                | "assert"
+                | "async"
+                | "await"
+                | "break"
+                | "class"
+                | "continue"
+                | "def"
+                | "del"
+                | "elif"
+                | "else"
+                | "except"
+                | "finally"
+                | "for"
+                | "from"
+                | "global"
+                | "if"
+                | "import"
+                | "in"
+                | "is"
+                | "lambda"
+                | "nonlocal"
+                | "not"
+                | "or"
+                | "pass"
+                | "raise"
+                | "return"
+                | "try"
+                | "while"
+                | "with"
+                | "yield"
+        )
+}
+
 impl McpSession {
     /// `history` seeds the loaded set when resuming: tools the model was
     /// already calling, or a search had loaded, stay declared across
@@ -669,18 +715,17 @@ impl McpSession {
             .collect()
     }
 
-    pub(crate) fn append_python_signatures(&self, out: &mut String, limit: usize) {
+    pub(crate) fn python_signatures(&self, limit: usize) -> String {
+        let mut out = String::new();
         let index = self.handle.index.load();
         let tools = &index.descriptors;
         let aliases = tool_aliases(tools.iter().map(ToolDescriptor::wire_name));
-        let identifier = |s: &str| {
-            !s.is_empty()
-                && !s.as_bytes()[0].is_ascii_digit()
-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        };
+        let mut omitted = false;
+        let limit = limit.saturating_sub(OMITTED_SIGNATURES.len());
         for (tool, alias) in tools.iter().zip(aliases) {
             let name = alias.as_deref().unwrap_or_else(|| tool.wire_name());
-            if !identifier(name) || out.len() + name.len() + 3 > limit {
+            if !python_identifier(name) || out.len() + name.len() + 3 > limit {
+                omitted = true;
                 continue;
             }
             let start = out.len();
@@ -689,7 +734,8 @@ impl McpSession {
             out.push('(');
             if let Some(args) = tool.definition["input_schema"]["properties"].as_object() {
                 for (i, arg) in args.keys().enumerate() {
-                    if !identifier(arg) || out.len() + arg.len() + 3 > limit {
+                    if !python_identifier(arg) || out.len() + arg.len() + 3 > limit {
+                        omitted = true;
                         out.truncate(start);
                         break;
                     }
@@ -703,6 +749,10 @@ impl McpSession {
                 out.push(')');
             }
         }
+        if omitted {
+            out.push_str(OMITTED_SIGNATURES);
+        }
+        out
     }
 
     /// A deferred tool the model calls straight from the catalog is loaded

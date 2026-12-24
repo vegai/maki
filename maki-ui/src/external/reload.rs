@@ -1,17 +1,21 @@
 use std::path::Path;
-use std::sync::Arc;
 
 use color_eyre::Result;
+use futures::{StreamExt, stream};
 use maki_agent::CancelToken;
 use maki_agent::external::{Choice, Descriptor};
 use maki_config::ModelPolicy;
 use maki_providers::model::EXTERNAL_PREFIX;
 use maki_storage::id::MakiId;
+use maki_storage::sessions::ExternalStatus;
+use ratatui::Terminal;
+use ratatui::backend::Backend;
+use ratatui::widgets::Paragraph;
 
-use super::{
-    App, CODE, ConnectionState, HISTORY_ONLY, HISTORY_REVIEW, Launch, Project, Runtime, Tabs,
-};
+use super::{App, CODE, CONTINUE, ConnectionState, Launch, Project, Runtime, Tabs};
 use crate::OpenSession;
+
+const PARALLEL_OPENS: usize = 4;
 
 pub fn session_owner<'a>(
     tab: &OpenSession,
@@ -20,7 +24,10 @@ pub fn session_owner<'a>(
 ) -> Option<&'a Descriptor> {
     let session = &tab.session;
     let meta = session.meta.external.as_ref()?;
-    if policy.is_restrictive() || meta.project != session.cwd || meta.status == "imported" {
+    if policy.is_restrictive()
+        || meta.project != session.cwd
+        || meta.status == ExternalStatus::Imported
+    {
         return None;
     }
     let owner = &meta.identity;
@@ -51,6 +58,7 @@ struct SavedTab {
 
 enum Restore {
     Live(Option<Choice>),
+    Continuation(String, bool),
     Review,
     History,
 }
@@ -90,7 +98,19 @@ impl Reopen {
                     draft: app.reload_draft().unwrap_or_default().to_owned(),
                     restore: match &cli.connection {
                         ConnectionState::Blank(choice) => Restore::Live(choice.clone()),
-                        ConnectionState::Connected(c) if !c.session.is_closed() => {
+                        ConnectionState::Continuation(reason) => {
+                            Restore::Continuation(reason.clone(), app.state.handoff.is_some())
+                        }
+                        ConnectionState::Connected(c)
+                            if c.session.is_closed()
+                                && app.cancelled_session()
+                                && !app.has_remote_session() =>
+                        {
+                            Restore::Continuation(CONTINUE.into(), app.state.handoff.is_some())
+                        }
+                        ConnectionState::Connected(c)
+                            if !c.session.is_closed() || app.cancelled_session() =>
+                        {
                             Restore::Live(app.cli_thinking_choice())
                         }
                         _ if cli.agent.is_some() && app.profile() == CODE => Restore::Review,
@@ -114,23 +134,32 @@ impl Reopen {
         self.tabs.is_empty()
     }
 
-    pub(crate) async fn restore(
+    pub(crate) async fn restore<B: Backend>(
         self,
         tabs: &mut Tabs,
         project: &Project<'_>,
         stop: &CancelToken,
-    ) -> Result<()> {
+        terminal: &mut Terminal<B>,
+    ) -> Result<()>
+    where
+        B::Error: Send + Sync + 'static,
+    {
         let last_native = tabs.last_native_tab().map(|rt| rt.id());
         let mut pairs = Vec::new();
-        for SavedTab {
-            index,
-            open,
-            draft,
-            restore,
-            partner,
-        } in self.tabs
-        {
-            let mut app = project.restore_tab(open, restore, stop).await?;
+        let count = self.tabs.len();
+        let mut restoring = stream::iter(self.tabs)
+            .map(|tab| async move {
+                let app = project.restore_tab(tab.open, tab.restore, stop).await;
+                (tab.index, tab.draft, tab.partner, app)
+            })
+            .buffered(PARALLEL_OPENS);
+        for i in 1..=count {
+            let progress = format!("Restoring tab {i}/{count}…");
+            terminal.draw(|frame| frame.render_widget(Paragraph::new(progress), frame.area()))?;
+            let Some((index, draft, partner, app)) = restoring.next().await else {
+                break;
+            };
+            let mut app = app?;
             if !draft.is_empty() {
                 app.input_box.set_input(&draft);
                 app.input_box.buffer.move_to_end();
@@ -174,39 +203,48 @@ impl Project<'_> {
             && let Some(meta) = &open.session.meta.external
         {
             let cwd = Path::new(&open.session.cwd);
-            if let Restore::Live(thinking) = restore
-                && self.permissions.project_still_trusted(cwd)
-            {
-                if open.session.messages().is_empty() {
-                    return Ok(self.blank_tab(open, agent, thinking));
-                }
-                let profile = meta.identity.profile.clone();
-                return self
-                    .open(
+            if self.permissions.project_still_trusted(cwd) {
+                if let Restore::Continuation(reason, attached) = restore {
+                    let permissions = self.permissions.fork();
+                    App::restore_permissions(&permissions, &open.session.meta);
+                    let mut app = App::for_cli(
                         open,
-                        &agent.name,
-                        &profile,
-                        stop.clone(),
-                        Launch::Interactive(None),
-                    )
-                    .await;
+                        self.services,
+                        permissions.into(),
+                        Some(agent.clone()),
+                        ConnectionState::Continuation(reason),
+                        String::new(),
+                    );
+                    if attached {
+                        app.offer_continuation();
+                    }
+                    return Ok(app);
+                }
+                if let Restore::Live(thinking) = restore {
+                    if open.session.messages().is_empty() {
+                        return Ok(self.blank_tab(open, agent, thinking));
+                    }
+                    let profile = meta.identity.profile.clone();
+                    return self
+                        .open(
+                            open,
+                            &agent.name,
+                            &profile,
+                            stop.clone(),
+                            Launch::Interactive(None),
+                        )
+                        .await;
+                }
             }
             if !meta.artifacts.is_empty() && self.permissions.project_config().still_trusted(cwd) {
                 review = Some(agent.clone());
             }
         }
-        let notice = if review.is_some() {
-            HISTORY_REVIEW
-        } else {
-            HISTORY_ONLY
-        };
-        Ok(App::for_cli(
+        Ok(App::history_tab(
             open,
             self.services,
-            Arc::new(self.permissions.fork()),
+            &self.permissions,
             review,
-            ConnectionState::History,
-            notice.into(),
         ))
     }
 }

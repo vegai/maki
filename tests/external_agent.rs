@@ -17,6 +17,8 @@ const OTHER_ID: &str = "gpt-5";
 const CLI_DEFAULT: &str = "default_model = 'local-cli/fast'";
 const NATIVE_DEFAULT: &str = "default_model = 'openai/gpt-5'";
 const NO_PROVIDER: &str = "no provider available";
+const MODEL_UNAVAILABLE: &str = "is unavailable. Run `maki models`";
+const MODEL_BLOCKED: &str = "Model policy blocks CLI model";
 const EXCLUDED_RESUME: &str = "default_model = 'local-cli/fast', excluded_models = { 'openai/*' }";
 const DRIVER: &str = r#"
 maki.agent.register({
@@ -246,7 +248,7 @@ fn check_default(spec: &str, available: bool, saved: Option<&str>, flags: &[&str
             .unwrap();
         let error = String::from_utf8_lossy(&sdk.stderr);
         assert!(
-            !sdk.status.success() && error.contains("CLI models support plain text"),
+            !sdk.status.success() && error.contains("--input-format"),
             "{error}"
         );
     }
@@ -257,7 +259,10 @@ fn check_default(spec: &str, available: bool, saved: Option<&str>, flags: &[&str
         assert_eq!(output.stdout, b"accepted hello\n");
     } else {
         assert!(output.stdout.is_empty());
-        assert!(error.contains(spec), "{error}");
+        assert!(
+            error.contains(spec) && error.contains(MODEL_UNAVAILABLE),
+            "{error}"
+        );
     }
     if let Some(model) = saved {
         assert_eq!(fs::read_to_string(model_file).unwrap(), model);
@@ -279,6 +284,17 @@ fn project_cannot_route_prompts_to_a_global_agent(spec: &str) {
     assert!(output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("Only global init.lua"), "{error}");
+    let explicit = maki(&root)
+        .args(["--trust", "-m", SPEC, "--print", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    assert_eq!(explicit.stdout, b"accepted hello\n");
+    assert!(String::from_utf8_lossy(&explicit.stderr).contains("Only global init.lua"));
 }
 
 #[test_case("provider = { allowed_models = { 'openai/*' } }", "", false, SPEC ; "project_policy")]
@@ -315,5 +331,10 @@ fn unavailable_routes_never_receive_a_prompt(
         .unwrap();
     assert!(!output.status.success() && output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains(SPEC), "{error}");
+    let reason = if project_options.is_empty() {
+        MODEL_UNAVAILABLE
+    } else {
+        MODEL_BLOCKED
+    };
+    assert!(error.contains(SPEC) && error.contains(reason), "{error}");
 }

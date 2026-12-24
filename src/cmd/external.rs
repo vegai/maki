@@ -1,14 +1,17 @@
 use super::tui::{LoadedHost, discover_commands};
 use color_eyre::Result;
-use color_eyre::eyre::{bail, eyre};
+use color_eyre::eyre::{Context, bail};
 use maki_agent::external::Descriptor;
 use maki_agent::permissions::PermissionManager;
 use maki_providers::Timeouts;
 use maki_storage::StateDir;
+use maki_storage::sessions::ExternalStatus;
 use maki_ui::OpenSession;
 use maki_ui::app::AppServices;
 use maki_ui::external::{self, Handoff, Project, Selection};
+use std::fs;
 use std::io::{self, BufRead, IsTerminal};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::cli::Cli;
@@ -33,7 +36,7 @@ pub(super) fn history_only(
     {
         bail!("The selected profile differs from the saved session");
     }
-    Ok(meta.status == "imported")
+    Ok(meta.status == ExternalStatus::Imported)
 }
 
 pub(super) fn history(tab: OpenSession, cli: &Cli) -> Result<()> {
@@ -48,7 +51,11 @@ pub(super) fn history(tab: OpenSession, cli: &Cli) -> Result<()> {
 
 pub(super) async fn run(
     cli: &Cli,
-    (host, config, warnings): &mut LoadedHost,
+    LoadedHost {
+        plugin_host,
+        config,
+        warnings,
+    }: &mut LoadedHost,
     agents: Vec<Descriptor>,
     selection: Selection,
     storage: &StateDir,
@@ -56,7 +63,7 @@ pub(super) async fn run(
 ) -> Result<Option<Handoff>> {
     let interrupt = Interrupt::install();
     let services = AppServices::from_host(
-        host,
+        plugin_host,
         storage,
         &config.ui,
         config.storage.input_history_size,
@@ -76,17 +83,35 @@ pub(super) async fn run(
             tab, name, initial, ..
         } = selection
     {
-        let prompt = initial
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| eyre!("--print requires a prompt or stdin"))?;
+        let prompt = initial.filter(|s| !s.trim().is_empty());
+        let request = match (cli.reviewer.as_deref(), cli.thinking.as_deref(), prompt) {
+            (Some(path), Some(level), prompt) if path == Path::new("check") => {
+                if prompt.is_some() {
+                    bail!("--reviewer check does not accept a prompt");
+                }
+                external::PrintRequest::Check(level)
+            }
+            (Some(path), Some(level), Some(prompt)) => {
+                let expected =
+                    serde_json::from_slice(&fs::read(path).context("read reviewer check file")?)
+                        .context("invalid reviewer check file")?;
+                external::PrintRequest::Review {
+                    level,
+                    expected,
+                    prompt,
+                }
+            }
+            (None, None, Some(prompt)) => external::PrintRequest::Prompt(prompt),
+            _ => bail!("--print requires a prompt or stdin"),
+        };
         project
-            .print(*tab, &name, prompt, interrupt.stop())
+            .print(*tab, &name, request, interrupt.stop())
             .await
             .map(|()| None)
     } else {
         project
             .interactive(
-                host,
+                plugin_host,
                 selection,
                 super::sanitize_warnings(warnings),
                 interrupt.stop(),
@@ -102,7 +127,7 @@ pub(super) async fn run(
 mod tests {
     use clap::Parser;
     use maki_storage::StateDir;
-    use maki_storage::sessions::ExternalMeta;
+    use maki_storage::sessions::{ExternalMeta, ExternalStatus};
     use maki_ui::OpenSession;
     use tempfile::tempdir;
     use test_case::test_case;
@@ -111,18 +136,18 @@ mod tests {
     use crate::cli::Cli;
 
     const PROJECT: &str = "/project";
-    const COMPLETED: &str = "completed";
+    const COMPLETED: ExternalStatus = ExternalStatus::Completed;
 
     #[test_case(true, PROJECT, COMPLETED, false; "use_saved_model")]
     #[test_case(false, PROJECT, COMPLETED, true; "noninteractive")]
     #[test_case(true, "/elsewhere", COMPLETED, true; "different_directory")]
-    #[test_case(true, PROJECT, "imported", true; "imported_history")]
-    fn continue_external(interactive: bool, cwd: &str, status: &str, history: bool) {
+    #[test_case(true, PROJECT, ExternalStatus::Imported, true; "imported_history")]
+    fn continue_external(interactive: bool, cwd: &str, status: ExternalStatus, history: bool) {
         let dir = tempdir().unwrap();
         let storage = StateDir::from_path(dir.path().to_owned());
         let mut tab = OpenSession::fresh("@plugin/model", PROJECT, &storage);
         tab.session.meta.external = Some(ExternalMeta {
-            status: status.into(),
+            status,
             ..Default::default()
         });
         let cli = Cli::parse_from(["maki", "-c"]);

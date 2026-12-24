@@ -1,11 +1,9 @@
 mod input;
 
 use std::path::Path;
-use std::sync::Arc;
 
 use color_eyre::Result;
 use color_eyre::eyre::{bail, eyre};
-use maki_agent::permissions::PermissionManager;
 use maki_lua::session_snapshot::STATUS_IDLE;
 use maki_lua::{ModelRequest, SessionRequest, UiAction, UiReply};
 use maki_providers::model::EXTERNAL_PREFIX;
@@ -15,11 +13,10 @@ use maki_storage::sessions::SessionClaim;
 use serde_json::json;
 
 use super::{
-    App, Command, ConnectionState, HISTORY_ONLY, Launch, MODEL_CANCELLED, Project, Startup, Tabs,
-    session_owner, shutdown_unconfirmed,
+    App, Command, Launch, MODEL_CANCELLED, Project, Startup, Tabs, session_owner,
+    shutdown_unconfirmed,
 };
 use crate::OpenSession;
-use crate::app::AppServices;
 use crate::event_loop::{DELETE_FOCUSED_ERR, MODEL_PENDING_ERR};
 
 impl Tabs {
@@ -183,25 +180,14 @@ impl Tabs {
                 .ok_or_else(|| eyre!(MODEL_CANCELLED))?;
             self.push_external(tab);
         } else {
-            self.open_history(open, project.services, &project.permissions);
+            self.push_external(App::history_tab(
+                open,
+                project.services,
+                &project.permissions,
+                None,
+            ));
         }
         Ok(())
-    }
-
-    pub(super) fn open_history(
-        &mut self,
-        open: OpenSession,
-        services: &AppServices,
-        permissions: &PermissionManager,
-    ) {
-        self.push_external(App::for_cli(
-            open,
-            services,
-            Arc::new(permissions.fork()),
-            None,
-            ConnectionState::History,
-            HISTORY_ONLY.into(),
-        ));
     }
 
     pub(super) fn direct_action(&mut self, action: UiAction, project: &Project<'_>) {

@@ -611,7 +611,7 @@ pub(crate) fn load_requested_permissions(
     plugin_dir: &Path,
 ) -> Result<Requested, crate::error::PluginError> {
     let manifest_path = plugin_dir.join(MANIFEST_FILE);
-    let content = match std::fs::read_to_string(&manifest_path) {
+    let content = match crate::bundle::read(plugin_dir, &manifest_path) {
         Ok(content) => content,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Requested::none()),
         Err(source) => {
@@ -741,7 +741,7 @@ pub(crate) fn check_plugin_compatibility(
 fn load_plugin_manifest(plugin_dir: Option<&Path>) -> Option<toml::Value> {
     let dir = plugin_dir?;
     let manifest_path = dir.join(MANIFEST_FILE);
-    match std::fs::read_to_string(&manifest_path) {
+    match crate::bundle::read(dir, &manifest_path) {
         Ok(content) => match toml::from_str::<toml::Value>(&content) {
             Ok(manifest) => Some(manifest),
             Err(e) => {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use common::{end_session, poll_until};
 use maki_agent::agent::tool_dispatch;
 use maki_agent::external::{
-    Decision, Event as ExternalEvent, Open as ExternalOpen, Progress, SessionError,
+    Decision, Descriptor, Event as ExternalEvent, Open as ExternalOpen, Progress, SessionError,
     Status as ExternalStatus,
 };
 use maki_agent::live_session::BACKGROUND_PLAN_WRITE_DENIED;
@@ -30,7 +30,7 @@ use maki_agent::tools::{
     ToolRegistry, ToolSource, timeout_annotation,
 };
 use maki_agent::{
-    AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, EventSender, ModelSlot,
+    AgentEvent, AgentMode, AgentSeed, CallScope, CancelToken, EventSender, Instructions, ModelSlot,
     SessionMailbox, ToolOutput, TurnCompleteEvent,
 };
 use maki_config::project::{self, TrustMode};
@@ -3158,12 +3158,9 @@ maki.api.register_tool({{
 
 #[test]
 fn nested_load_instructions_surface_once_on_model_call() {
-    // `find_subdirectory_instructions` only walks directories under cwd.
-    let sub = tempfile::Builder::new()
-        .prefix(".load-instructions-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
-    std::fs::write(sub.path().join("AGENTS.md"), INSTRUCTION_CONTENT).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let sub = tempfile::tempdir_in(project.path()).unwrap();
+    fs::write(sub.path().join("AGENTS.md"), INSTRUCTION_CONTENT).unwrap();
 
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
@@ -3193,6 +3190,7 @@ maki.api.register_tool({{
     );
     host.load_source("load_instructions", &src).unwrap();
     let mut ctx = maki_agent::tools::test_support::stub_ctx(&maki_agent::AgentMode::Build);
+    ctx.permissions = external_permissions(&host, project.path());
     ctx.registry = Arc::clone(&reg);
     let dispatch = || {
         runtime().block_on(maki_agent::agent::tool_dispatch::run(
@@ -6217,7 +6215,7 @@ fn parked_handler_reports_its_hook_finish_reply_on_deadline() {
 const BASH_CANCEL_ID: &str = "bash-cancel-1";
 /// Mirrors the cancelled marker in `plugins/lib/maki/partial.lua`, split
 /// around the elapsed time.
-const BASH_PARTIAL_MARKER_HEAD: &str = "[cancelled by user after ";
+const BASH_PARTIAL_MARKER_HEAD: &str = "[cancelled after ";
 const BASH_PARTIAL_MARKER_TAIL: &str = ", output above is partial]";
 /// Assembled by printf so the probe never appears in the command header.
 const BASH_PARTIAL_PROBE: &str = "XY";
@@ -10238,26 +10236,46 @@ maki.api.register_tool({
 })
 "#;
 
+fn external_request(
+    agent: Descriptor,
+    permissions: Arc<PermissionManager>,
+    profile: &str,
+) -> ExternalOpen {
+    ExternalOpen {
+        stop: CancelToken::none(),
+        interactive: true,
+        reviewer: None,
+        tool_output_lines: ToolOutputLines::default(),
+        tool_filter: ToolFilter::All,
+        fork: None,
+        resume_id: None,
+        interrupted_prompt: None,
+        interrupted_digest: None,
+        agent,
+        cwd: permissions.cwd().as_ref().clone(),
+        session: MakiId::generate(),
+        profile: profile.into(),
+        permissions,
+        instructions: Instructions::default(),
+    }
+}
+
 fn policy_request(host: &PluginHost, cwd: &Path, fault: &str, resume: bool) -> ExternalOpen {
     let source = format!("local fault = {fault:?}\n{POLICY_EXTERNAL}");
     host.load_source(EXTERNAL_PLUGIN, &source).unwrap();
     let permissions = external_permissions(host, cwd);
+    let agent = runtime()
+        .block_on(host.event_handle().external_agents())
+        .unwrap()
+        .pop()
+        .unwrap();
     ExternalOpen {
-        stop: CancelToken::none(),
-        interactive: true,
-        tool_output_lines: ToolOutputLines::default(),
-        fork: None,
         resume_id: resume.then(|| "original".into()),
-        agent: runtime()
-            .block_on(host.event_handle().external_agents())
-            .unwrap()
-            .pop()
-            .unwrap(),
-        cwd: permissions.cwd().as_ref().clone(),
-        session: MakiId::generate(),
-        profile: "read".into(),
-        permissions,
-        instructions: INSTRUCTION_CONTENT.into(),
+        instructions: Instructions {
+            text: INSTRUCTION_CONTENT.into(),
+            ..Default::default()
+        },
+        ..external_request(agent, permissions, "read")
     }
 }
 
@@ -10603,11 +10621,12 @@ maki.agent.register({
             assert((turn.project_tool ~= nil) == (tools ~= nil))
             if tools then
                 assert(not ctx.sandbox_checks and not turn.external_source)
-                assert(tools.read and tools.bash and not tools.task)
+                assert(tools.read and not tools.bash and not tools.task)
                 local args = {path = ctx.cwd .. "/visible.txt", limit = 1}
                 assert(not turn:project_tool("read", "read", args))
                 turn:emit({kind="tool", id="read", title="read", state="in_progress"})
                 assert(not turn:project_tool("read", "task", {}))
+                assert(not turn:project_tool("read", "bash", {command="true"}))
                 local text = assert(turn:project_tool("read", "read", args))
                 assert(text:find("marker", 1, true))
                 assert(not turn:project_tool("read", "read", args))
@@ -10627,18 +10646,11 @@ maki.agent.register({
     let permissions = external_permissions(&host, dir.path());
     let handle = host.event_handle();
     runtime().block_on(async {
+        let agent = handle.external_agents().await.unwrap().pop().unwrap();
         let request = ExternalOpen {
-            stop: CancelToken::none(),
             interactive,
-            tool_output_lines: ToolOutputLines::default(),
-            fork: None,
-            resume_id: None,
-            agent: handle.external_agents().await.unwrap().pop().unwrap(),
-            cwd: permissions.cwd().as_ref().clone(),
-            session: MakiId::generate(),
-            profile: profile.into(),
-            permissions,
-            instructions: String::new(),
+            tool_filter: ToolFilter::AllExcept(vec!["bash".into()]),
+            ..external_request(agent, permissions, profile)
         };
         let (session, closed) = handle.open_external(request).await.unwrap();
         let turn = session.prompt(enabled.to_string()).unwrap();
@@ -10693,19 +10705,8 @@ fn external_turn_revalidates_access(text: &str, expected: Option<&str>, yolo: bo
     });
     let handle = host.event_handle();
     runtime().block_on(async {
-        let request = ExternalOpen {
-            stop: CancelToken::none(),
-            interactive: true,
-            tool_output_lines: ToolOutputLines::default(),
-            fork: None,
-            resume_id: None,
-            agent: handle.external_agents().await.unwrap().pop().unwrap(),
-            cwd: permissions.cwd().as_ref().clone(),
-            session: MakiId::generate(),
-            profile: "code".into(),
-            permissions: permissions.clone(),
-            instructions: String::new(),
-        };
+        let agent = handle.external_agents().await.unwrap().pop().unwrap();
+        let request = external_request(agent, Arc::clone(&permissions), "code");
         let (session, closed) = handle.open_external(request).await.unwrap();
         if yolo {
             permissions.toggle_yolo();
@@ -10815,18 +10816,12 @@ fn external_session_is_owned_by_its_plugin_generation(cancel: bool) {
     let dir = tempfile::tempdir().unwrap();
     runtime().block_on(async {
         let agent = handle.external_agents().await.unwrap().pop().unwrap();
-        let request = || ExternalOpen {
-            stop: CancelToken::none(),
-            interactive: true,
-            tool_output_lines: ToolOutputLines::default(),
-            fork: None,
-            resume_id: None,
-            agent: agent.clone(),
-            cwd: dir.path().canonicalize().unwrap(),
-            session: MakiId::generate(),
-            profile: "read".into(),
-            permissions: external_permissions(&host, dir.path()),
-            instructions: String::new(),
+        let request = || {
+            external_request(
+                agent.clone(),
+                external_permissions(&host, dir.path()),
+                "read",
+            )
         };
         let mut forged = request();
         forged.agent.plugin = "other".into();
@@ -10836,8 +10831,11 @@ fn external_session_is_owned_by_its_plugin_generation(cancel: bool) {
         let mut turn = session
             .prompt(if tree { "tree" } else { "wait" }.into())
             .unwrap();
-        let Some(ExternalEvent::Progress(Progress::Text { delta })) = turn.events.recv().await
-        else {
+        let event = tokio::select! {
+            event = turn.events.recv() => event,
+            result = &mut turn.result => panic!("turn ended before prompt progress: {result:?}"),
+        };
+        let Some(ExternalEvent::Progress(Progress::Text { delta })) = event else {
             panic!("missing prompt progress");
         };
         #[cfg(unix)]
@@ -10909,7 +10907,13 @@ fn external_catalog_publication_is_atomic(failure: &str) {
     runtime().block_on(async {
         let before = handle.external_agents().await.unwrap();
         let (unchanged, warnings) = handle.refresh_model_catalogs().await.unwrap();
-        assert_eq!(warnings, [EXTERNAL_PLUGIN]);
+        let [warning] = warnings.as_slice() else {
+            panic!("{warnings:?}")
+        };
+        assert!(warning.starts_with(EXTERNAL_PLUGIN));
+        if failure.contains("offline") {
+            assert!(warning.contains("offline"), "{warning}");
+        }
         assert_eq!(unchanged, before);
         let (updated, warnings) = handle.refresh_model_catalogs().await.unwrap();
         assert!(warnings.is_empty());

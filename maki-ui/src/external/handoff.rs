@@ -3,6 +3,7 @@ use color_eyre::eyre::{bail, eyre};
 use maki_agent::external::CODE;
 use maki_providers::{ContentBlock, Message, Role};
 use maki_storage::id::MakiId;
+use maki_storage::sessions::ExternalStatus;
 
 use super::{AlternateMode, App, Mode, Tabs, visible};
 
@@ -117,10 +118,17 @@ impl App {
         self.state.cli_identity()?.model.as_deref()
     }
 
+    pub(super) fn cancelled_handoff(&self) -> Option<ConversationExcerpt> {
+        self.excerpt(Source::Model(self.state.cli().tool_source().to_owned()))
+    }
+
     fn excerpt(&self, source: Source) -> Option<ConversationExcerpt> {
         let session = &self.state.session;
         let scope = if let Some(cli) = self.state.as_cli() {
-            if session.meta.external.as_ref()?.status != "completed" {
+            let status = &session.meta.external.as_ref()?.status;
+            if *status != ExternalStatus::Completed
+                && !(*status == ExternalStatus::Cancelled && matches!(source, Source::Model(_)))
+            {
                 return None;
             }
             if cli.agent.as_ref()?.project_tools {
@@ -140,6 +148,14 @@ impl App {
         let limit = match source {
             Source::Mode(_) => 1,
             Source::Model(_) => MODEL_EXCHANGES,
+        };
+        let messages = if self.cancelled_session() {
+            let end = messages
+                .iter()
+                .rposition(|msg| msg.role == Role::Assistant)?;
+            &messages[..=end]
+        } else {
+            messages
         };
         let quoted = exchanges(messages, limit)?;
         let text = format!(

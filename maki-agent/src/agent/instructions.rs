@@ -38,6 +38,17 @@ impl LoadedInstructions {
         Self::default()
     }
 
+    pub fn snapshot(&self) -> HashSet<PathBuf> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn reset_to(&self, startup: &HashSet<PathBuf>) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone_from(startup);
+    }
+
     pub fn contains(&self, path: &Path) -> bool {
         self.0
             .lock()

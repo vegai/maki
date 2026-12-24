@@ -113,11 +113,12 @@ impl Access {
         for &name in READ_TOOLS.iter().chain(BUILD_TOOLS) {
             if self.project_tool_enabled(lua, name)
                 && let Some(entry) = self.registry.get(name)
+                && let Some(schema) = entry.tool.offered_schema(false)
             {
                 let spec = lua.create_table()?;
                 spec.set("name", name)?;
                 spec.set("description", entry.tool.description(&description).as_ref())?;
-                spec.set("inputSchema", json_to_lua(lua, &entry.tool.schema())?)?;
+                spec.set("inputSchema", json_to_lua(lua, &schema)?)?;
                 tools.set(name, spec)?;
             }
         }
@@ -177,6 +178,8 @@ impl TurnPermissions {
         );
         let key = key.to_string();
         ctx.session_id = Some(parent.session.into());
+        ctx.loaded_instructions = parent.loaded.clone();
+        ctx.instruction_files = Arc::clone(&parent.instruction_files);
         ctx.tool_use_id = Some(key.clone());
         ctx.tool_output_lines = parent.tool_output_lines;
         ctx.tool_filter = Arc::new(access.project_filter(&name));

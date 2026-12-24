@@ -12481,7 +12481,7 @@ pub(crate) fn app_with_moved_call() -> (App, Arc<SharedBuf>) {
 const RAN_BEFORE_MOVE: Duration = Duration::from_secs(40);
 
 /// A moved call's task counts from the call's start, as its stop marker
-/// ("cancelled by user after 40s") does, not from the move.
+/// ("cancelled after 40s") does, not from the move.
 #[test]
 fn a_moved_call_task_counts_from_the_call_start() {
     let mut app = streaming_app();

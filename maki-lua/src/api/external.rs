@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use maki_agent::agent::tool_dispatch::resolves_to_plugin;
 use maki_agent::external::{
-    CODE, Choice, Choices, Configure, Decision, Descriptor, Driver, Event, Open, Operation,
-    Outcome, Progress, ProjectTools, Prompt, READ, SessionError, SessionInfo, Status,
+    CODE, Choice, Choices, Configure, Decision, Descriptor, Driver, Event, MAX_TOOL_ID_BYTES, Open,
+    Operation, Outcome, Progress, ProjectTools, Prompt, READ, SessionError, SessionInfo, Status,
 };
 use maki_agent::permissions::{PermissionCheck, PermissionManager};
 use maki_agent::tools::{
@@ -23,17 +23,19 @@ use maki_config::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_OUTPUT_LINES, FILE_WRITE_TOOLS, RawConfig, ToolKey,
 };
 use maki_providers::catalog_provider_if_available;
+use maki_providers::model::EXTERNAL_PREFIX;
 use maki_providers::plugin::is_valid_slug;
 use maki_providers::spec::Owner;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::NATIVE_AGENT;
 #[cfg(target_os = "linux")]
 use mlua::AnyUserData;
-use mlua::{Error, Function, Lua, LuaSerdeExt, RegistryKey, Result, Table, Value};
+use mlua::{AppDataRefMut, Error, Function, Lua, LuaSerdeExt, RegistryKey, Result, Table, Value};
 use serde::Deserialize;
 use serde_json::{Value as JsonValue, json};
 use shell_words::join as shell_join;
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -60,12 +62,11 @@ const BASH_ARGV: [&str; 4] = ["/usr/bin/bash", "--noprofile", "--norc", "-c"];
 const REVISION_HEX_LEN: usize = 64;
 const MAX_COMMAND_BYTES: usize = 512;
 const CHECK_RESTRICTED: &str = "External checks require an unrestricted command policy";
+const ALLOW_ONCE: &str = "allow_once";
 const CANCELLED: &str = "cancelled";
 const CLOSE_GRACE: Duration = Duration::from_secs(10);
 const CANCEL_GRACE: Duration = Duration::from_secs(3);
 const SESSION_CHANGED: &str = "external session changed unexpectedly";
-pub(crate) const EXTERNAL_DEFAULT_SCOPE: &str =
-    "Only global init.lua can select an external default model";
 pub(crate) const MODEL_RESTRICTED: &str =
     "External worker cannot confirm its model under this model policy";
 const UNCONFIRMED_MODEL: &str = "CLI did not confirm the selected model";
@@ -96,6 +97,7 @@ struct LaunchRestrictions {
     project_plugins: HashSet<String>,
     model_policy: bool,
     project_model: bool,
+    global_model: Option<String>,
     no_rtk: bool,
     max_output_lines: CommandLimit,
     max_output_bytes: CommandLimit,
@@ -132,6 +134,10 @@ pub(crate) fn record_config(lua: &Lua, config: &RawConfig, project: bool) {
         restrictions
             .project_plugins
             .extend(config.plugins.keys().cloned());
+    } else {
+        restrictions
+            .global_model
+            .clone_from(&config.provider.default_model);
     }
     lua.set_app_data(restrictions);
 }
@@ -156,6 +162,7 @@ pub(super) fn require_global_options(lua: &Lua, plugin: &str) -> Result<()> {
 struct Registered {
     agent: Descriptor,
     withdrawn: bool,
+    task_thinking: bool,
     task_args: HashMap<String, String>,
     task_edit_args: Option<HashMap<String, String>>,
     open: RegistryKey,
@@ -167,6 +174,14 @@ struct Registered {
 }
 
 type Registry = HashMap<String, Registered>;
+
+fn registry_mut(lua: &Lua) -> Result<AppDataRefMut<'_, Registry>> {
+    if lua.app_data_ref::<Registry>().is_none() {
+        lua.set_app_data(Registry::new());
+    }
+    lua.app_data_mut::<Registry>()
+        .ok_or_else(|| Error::runtime(UNAVAILABLE))
+}
 
 fn valid_label(label: &str) -> bool {
     !label.trim().is_empty() && !label.chars().any(char::is_control)
@@ -194,12 +209,7 @@ pub(crate) fn register(
         return Err(Error::runtime(INVALID));
     }
     let entry = registration(lua, plugin, grants, spec)?;
-    if lua.app_data_ref::<Registry>().is_none() {
-        lua.set_app_data(Registry::new());
-    }
-    let mut registry = lua
-        .app_data_mut::<Registry>()
-        .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
+    let mut registry = registry_mut(lua)?;
     insert(&mut registry, entry)
 }
 
@@ -283,6 +293,7 @@ fn registration(
             alternate_alias,
             model_hint,
             inline_review,
+            resume_interrupted: spec.opt("resume_interrupted")?.unwrap_or(false),
             sandbox_checks,
             project_tools: coding && spec.opt_bool("project_tools").unwrap_or(false),
             task_tool: spec.opt("task_tool")?,
@@ -294,6 +305,7 @@ fn registration(
             generation: MakiId::generate(),
             profiles,
         },
+        task_thinking: spec.opt_bool("task_thinking").unwrap_or(false),
         task_args: spec.opt("task_args")?.unwrap_or_default(),
         open: lua.create_registry_value(open)?,
         resume: spec
@@ -309,17 +321,19 @@ fn registration(
     })
 }
 
+fn has_alias(registry: &Registry, alias: &str) -> bool {
+    registry
+        .values()
+        .any(|entry| entry.agent.aliases().any(|name| name == alias))
+}
+
 fn insert(registry: &mut Registry, entry: Registered) -> Result<()> {
     let name = entry.agent.name.clone();
     if registry.contains_key(&name) {
         return Err(Error::runtime(format!("duplicate external agent {name}")));
     }
     for alias in entry.agent.aliases() {
-        if registry
-            .values()
-            .flat_map(|other| other.agent.aliases())
-            .any(|name| name == alias)
-        {
+        if has_alias(registry, alias) {
             return Err(Error::runtime(format!("duplicate model alias {alias}")));
         }
     }
@@ -356,18 +370,14 @@ pub(super) fn replace_models(
     if batch.len() != specs.pairs::<Value, Value>().count() {
         return Err(Error::runtime(INVALID));
     }
-    if lua.app_data_ref::<Registry>().is_none() {
-        lua.set_app_data(Registry::new());
-    }
-    let mut registry = lua
-        .app_data_mut::<Registry>()
-        .ok_or_else(|| Error::runtime(UNAVAILABLE))?;
+    let mut registry = registry_mut(lua)?;
     let owned = |entry: &Registered| entry.agent.plugin == plugin && entry.agent.selectable;
     for old in registry.values() {
         if owned(old) {
             if let Some(new) = batch.get_mut(&old.agent.name) {
                 new.agent.generation = old.agent.generation;
                 if !same_registration(&old.agent, &new.agent)
+                    || new.task_thinking != old.task_thinking
                     || new.task_args != old.task_args
                     || new.task_edit_args != old.task_edit_args
                 {
@@ -375,11 +385,7 @@ pub(super) fn replace_models(
                 }
             }
         } else if batch.contains_key(&old.agent.name)
-            || old.agent.aliases().any(|alias| {
-                batch
-                    .values()
-                    .any(|entry| entry.agent.aliases().any(|name| name == alias))
-            })
+            || old.agent.aliases().any(|alias| has_alias(&batch, alias))
         {
             return Err(Error::runtime(INVALID));
         }
@@ -409,9 +415,9 @@ pub(crate) fn clear(lua: &Lua, owner: Option<&str>) {
     }
 }
 
-pub(crate) fn list(lua: &Lua) -> Vec<Descriptor> {
+pub(crate) fn list(lua: &Lua) -> Option<Vec<Descriptor>> {
     if model_restricted(lua) {
-        return Vec::new();
+        return None;
     }
     let mut agents = lua
         .app_data_ref::<Registry>()
@@ -423,7 +429,7 @@ pub(crate) fn list(lua: &Lua) -> Vec<Descriptor> {
         })
         .unwrap_or_default();
     agents.sort_by(|a, b| a.name.cmp(&b.name));
-    agents
+    Some(agents)
 }
 
 pub(super) fn model(lua: &Lua, plugin: &str, name: &str) -> Option<Descriptor> {
@@ -454,13 +460,16 @@ pub(crate) fn startup_alias(
     default: bool,
 ) -> StdResult<Option<String>, SessionError> {
     let selector = resolve_alias(lua, spec);
-    if selector.is_some()
-        && default
-        && lua
-            .app_data_ref::<LaunchRestrictions>()
-            .is_some_and(|r| r.project_model)
+    if default
+        && (selector.is_some() || spec.starts_with(EXTERNAL_PREFIX))
+        && let Some(config) = lua.app_data_ref::<LaunchRestrictions>()
+        && config.project_model
     {
-        return Err(SessionError::Driver(EXTERNAL_DEFAULT_SCOPE.into()));
+        let fallback = config
+            .global_model
+            .clone()
+            .map(|spec| resolve_spec(lua, spec));
+        return Err(SessionError::ProjectDefault(fallback));
     }
     Ok(selector)
 }
@@ -496,6 +505,7 @@ pub(super) fn worker_model(lua: &Lua, ctx: &ToolContext, spec: &str, agent: &str
     table.set("id", agent)?;
     table.set("provider", entry.agent.plugin.as_str())?;
     table.set("task_tool", tool.as_str())?;
+    table.set("task_thinking", entry.task_thinking)?;
     table.set("task_args", lua.to_value(&entry.task_args)?)?;
     if ctx.external_research.is_none()
         && let Some(args) = &entry.task_edit_args
@@ -732,6 +742,10 @@ impl Access {
     }
 
     pub(crate) fn check(&self, lua: &Lua) -> Result<()> {
+        self.check_access(lua, || self.permissions.project_still_trusted(&self.cwd))
+    }
+
+    fn check_access(&self, lua: &Lua, trusted: impl FnOnce() -> bool) -> Result<()> {
         let Some((plugin, edit)) = self.scope.resolved() else {
             return Ok(());
         };
@@ -739,7 +753,7 @@ impl Access {
             return Err(Error::runtime(MODEL_RESTRICTED));
         }
         require_global_options(lua, plugin)?;
-        if !self.permissions.project_still_trusted(&self.cwd) {
+        if !trusted() {
             return Err(Error::runtime(UNTRUSTED));
         }
         if edit
@@ -782,7 +796,12 @@ impl Access {
     pub(crate) async fn revoked(&self, lua: &Lua) -> Error {
         loop {
             sleep(ACCESS_INTERVAL).await;
-            if let Err(reason) = self.check(lua) {
+            let permissions = Arc::clone(&self.permissions);
+            let cwd = self.cwd.clone();
+            let trusted = spawn_blocking(move || permissions.project_still_trusted(&cwd))
+                .await
+                .unwrap_or(false);
+            if let Err(reason) = self.check_access(lua, || trusted) {
                 return reason;
             }
         }
@@ -894,6 +913,7 @@ async fn open(lua: &Lua, request: Open, access: &Access) -> Result<(Table, Cance
     ctx.set("cwd", request.cwd)?;
     ctx.set("trusted", true)?;
     ctx.set("interactive", request.interactive)?;
+    ctx.set("reviewer", request.reviewer)?;
     if matches!(access.checks, Checks::Project(_)) {
         ctx.set("project_tools", access.project_tools(lua)?)?;
     }
@@ -908,10 +928,12 @@ async fn open(lua: &Lua, request: Open, access: &Access) -> Result<(Table, Cance
         !lua.app_data_ref::<LaunchRestrictions>()
             .is_some_and(|r| r.no_rtk),
     )?;
-    ctx.set("instructions", request.instructions)?;
+    ctx.set("instructions", request.instructions.text)?;
     let opts = lua.create_table()?;
     opts.set("profile", request.profile)?;
     opts.set("resume_id", request.resume_id)?;
+    opts.set("interrupted_prompt", request.interrupted_prompt)?;
+    opts.set("interrupted_digest", request.interrupted_digest)?;
     if let Some(fork) = request.fork {
         opts.set("fork_from", fork.source.to_string())?;
         opts.set("side_question", fork.side_question)?;
@@ -1034,7 +1056,7 @@ fn permission_answer(
     still_allowed: impl FnOnce() -> bool,
 ) -> &'static str {
     match reply {
-        Some(Decision::AllowOnce) if still_allowed() => "allow_once",
+        Some(Decision::AllowOnce) if still_allowed() => ALLOW_ONCE,
         Some(Decision::RejectOnce) => "reject_once",
         _ => CANCELLED,
     }
@@ -1044,7 +1066,13 @@ fn permission_answer(
 enum ToolState {
     Available(MakiId),
     Asked,
-    Finished,
+}
+
+#[derive(Default)]
+struct TurnTools {
+    active: HashMap<String, ToolState>,
+    // A repeated remote ID must never acquire a second permission or a new row.
+    finished: HashSet<String>,
 }
 
 struct TurnPermissions {
@@ -1052,7 +1080,7 @@ struct TurnPermissions {
     events: mpsc::Sender<Event>,
     cancel: CancellationToken,
     expired: CancellationToken,
-    tools: Mutex<HashMap<String, ToolState>>,
+    tools: Mutex<TurnTools>,
     project: Option<project::Answers>,
     features: ProjectTools,
     research_model: Option<Choice>,
@@ -1069,18 +1097,30 @@ impl TurnPermissions {
             return Err(Error::runtime(EXPIRED));
         }
         let progress = lua.from_value::<Progress>(Value::Table(event))?;
+        if matches!(progress, Progress::Compaction { active: false })
+            && let Some(parent) = &self.access.parent
+        {
+            parent.loaded.reset_to(&parent.startup);
+        }
         let Ok(slot) = self.events.try_reserve() else {
             return Ok(false);
         };
-        if let Progress::Tool { id, key, state, .. } = &progress
-            && !id.trim().is_empty()
-        {
-            let mut ids = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
-            if ids.len() < MAX_PERMISSION_TOOLS || ids.contains_key(id) {
-                let current = ids.entry(id.clone()).or_insert(ToolState::Available(*key));
-                if matches!(state.as_str(), "completed" | "failed") {
-                    *current = ToolState::Finished;
+        if let Progress::Tool { id, key, state, .. } = &progress {
+            if id.trim().is_empty() || id.len() > MAX_TOOL_ID_BYTES {
+                return Ok(false);
+            }
+            let mut tools = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
+            if tools.finished.contains(id) {
+                return Ok(true);
+            }
+            if matches!(state.as_str(), "completed" | "failed") {
+                tools.active.remove(id);
+                tools.finished.insert(id.clone());
+            } else if !tools.active.contains_key(id) {
+                if tools.active.len() >= MAX_PERMISSION_TOOLS {
+                    return Ok(false);
                 }
+                tools.active.insert(id.clone(), ToolState::Available(*key));
             }
         }
         slot.send(Event::Progress(progress));
@@ -1089,7 +1129,7 @@ impl TurnPermissions {
 
     fn claim(&self, id: &str) -> Option<MakiId> {
         let mut ids = self.tools.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = ids.get_mut(id)?;
+        let state = ids.active.get_mut(id)?;
         let ToolState::Available(key) = *state else {
             return None;
         };
@@ -1155,6 +1195,7 @@ impl TurnPermissions {
                     .tools
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
+                    .active
                     .get(&tool_id)
                     == Some(&ToolState::Asked)
         };
@@ -1278,12 +1319,13 @@ pub(crate) async fn drive(
     let require_model = request.agent.model_label.is_some();
     let access = Arc::new(Access {
         parent: request.interactive.then(|| Parent::new(&request)),
-        tools: ToolFilter::All,
+        tools: request.tool_filter.clone(),
         checks: if request.interactive && request.profile == CODE && request.agent.project_tools {
             Checks::Project(FileAccess::fresh())
         } else if request.interactive
             && request.profile == CODE
             && request.agent.sandbox_checks
+            && request.tool_filter.matches(BASH_TOOL_NAME)
             && request.permissions.allows_external_checks(&registry)
         {
             Checks::Tab
@@ -1383,6 +1425,8 @@ impl Connection<'_> {
             can_mcp: matches!(self.access.checks, Checks::Project(_))
                 && self.session.opt_bool("can_mcp").unwrap_or(false),
             choices,
+            review_tools: self.session.opt("review_tools")?.unwrap_or_default(),
+            review_installation: self.session.opt("review_installation")?,
             remote_id: self.session.opt::<String>("remote_id")?,
         })
     }
@@ -1453,8 +1497,22 @@ impl Connection<'_> {
             let result = run_detached(self.lua, self.prompt_once(&prompt, expired.clone())).await;
             expired.cancel();
             let result = result.and_then(|outcome| self.validate(driver, None).map(|()| outcome));
+            if prompt.operation == Operation::Compact
+                && result
+                    .as_ref()
+                    .is_ok_and(|out| out.status == Status::Completed)
+                && let Some(parent) = &self.access.parent
+            {
+                parent.loaded.reset_to(&parent.startup);
+            }
             let failed = result.is_err();
-            let _ = prompt.result.send(result.map_err(driver_error));
+            let _ = prompt.result.send(result.map_err(|err| {
+                if prompt.cancel.is_cancelled() {
+                    SessionError::Cancelled
+                } else {
+                    driver_error(err)
+                }
+            }));
             if failed {
                 break;
             }

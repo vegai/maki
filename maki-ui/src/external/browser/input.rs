@@ -12,7 +12,7 @@ use crate::app::{
 use crate::components::Action;
 use crate::components::command::SUBMITS_PROMPT;
 use crate::components::input::{COMMAND_PREFIX, sent_text};
-use crate::external::{App, Command, ConnectionState, Tabs};
+use crate::external::{App, Command, Tabs};
 use crate::text_buffer::Writers;
 
 const PROMPTS_ONLY: &str = "Plugins can submit only plain messages in an external session";
@@ -69,7 +69,7 @@ impl Tabs {
 impl App {
     pub(crate) fn check_cli_plugin_prompt(&self) -> Result<(), String> {
         self.check_plugin_handoff()?;
-        if matches!(self.state.cli().connection, ConnectionState::Blank(_)) {
+        if self.needs_open() {
             return Err(FIRST_PROMPT.into());
         }
         Ok(())
@@ -112,7 +112,7 @@ impl App {
         writers: Writers,
     ) -> Result<Vec<Action>> {
         check_prompt(&text, &writers)?;
-        if matches!(self.state.cli().connection, ConnectionState::Blank(_)) {
+        if self.needs_open() {
             self.input_box.rewrite_input(&text);
             return Ok(self.first_prompt());
         }
@@ -125,10 +125,15 @@ impl App {
         caller: Option<&PluginReach>,
     ) -> Result<Vec<Action>, String> {
         let text = sent_text(self.input_box.buffer.value());
-        if text.starts_with(COMMAND_PREFIX) {
+        if let Some(token) = text
+            .split_whitespace()
+            .next()
+            .and_then(|word| word.strip_prefix(COMMAND_PREFIX))
+            && !token.contains(COMMAND_PREFIX)
+        {
             return Err("Command unavailable for this model".into());
         }
-        if matches!(self.state.cli().connection, ConnectionState::Blank(_)) {
+        if self.needs_open() {
             self.check_writers().map_err(|error| error.to_string())?;
             return Ok(self.first_prompt());
         }

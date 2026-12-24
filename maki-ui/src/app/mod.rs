@@ -1513,7 +1513,7 @@ impl App {
                         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
                             return self.cli_chat_key(key);
                         }
-                        if key.code == KeyCode::Esc || key::QUIT.matches(key) {
+                        if key::QUIT.matches(key) {
                             self.cancel_cli();
                         }
                     }
@@ -1521,7 +1521,10 @@ impl App {
                 if key::BACKGROUND.matches(key) {
                     return Some(self.run_builtin(BuiltinAction::Background));
                 }
-                if let Some(answered) = self.permission_prompt.handle_key(key) {
+                if let Some(answered) = self
+                    .permission_prompt
+                    .handle_permission_key(key, self.is_cli())
+                {
                     let encoded = TaggedAnswer::new(&answered.id, answered.answer).encode();
                     self.send_to_agent(answered.subagent_id.as_deref(), encoded);
                 }

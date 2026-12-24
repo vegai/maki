@@ -3980,6 +3980,7 @@ version = "0.8.2"
 dependencies = [
  "arc-swap",
  "base64 0.23.1",
+ "color-eyre",
  "criterion",
  "crossterm",
  "fastrand",

@@ -12,7 +12,7 @@ mod update;
 
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Parser, error::ErrorKind};
 
 use cli::Cli;
 
@@ -35,10 +35,21 @@ impl Drop for ExitOnPanic {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
-    let result = cmd::dispatch(Cli::parse()).await;
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) if err.kind() == ErrorKind::DisplayVersion => {
+            err.print()?;
+            let acp = maki_lua::bundle::version().unwrap_or_else(|e| format!("unavailable ({e})"));
+            let build = option_env!("MAKI_BUILD_REVISION").unwrap_or("unknown");
+            println!("Build {build}\nACP {acp}");
+            return Ok(());
+        }
+        Err(err) => err.exit(),
+    };
+    let result = cmd::dispatch(cli).await;
     // Detached export tasks die with the process; drain them here, before
     // the `exit` below skips every destructor.
     maki_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);

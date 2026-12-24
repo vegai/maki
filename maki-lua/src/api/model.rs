@@ -15,6 +15,7 @@ use mlua::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::timeout;
+use tracing::warn;
 
 use crate::api::external;
 use crate::api::util::command::{ModelRequest, UiAction, plugin_loading, ui_json_roundtrip};
@@ -22,9 +23,11 @@ use crate::api::util::convert::TableExt;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::strip_traceback;
+use crate::sanitize_message;
 
 const SET_ARG_ERR: &str = "expected a model spec string or an options table";
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_REFRESH_REASON: usize = 240;
 const CONTEXT_WINDOW_ARG_ERR: &str =
     "context_window_override must be a whole token count, 0 or false";
 
@@ -87,6 +90,11 @@ pub(crate) fn clear_refresh_hooks(lua: &Lua, plugin: &str) {
     }
 }
 
+fn refresh_message(detail: &str) -> String {
+    let line = detail.lines().next().unwrap_or_default();
+    sanitize_message(&line[..line.floor_char_boundary(MAX_REFRESH_REASON)])
+}
+
 pub(crate) async fn refresh_catalogs(lua: &Lua) -> Vec<String> {
     let mut warnings = Vec::new();
     let hooks = lua
@@ -117,9 +125,14 @@ pub(crate) async fn refresh_catalogs(lua: &Lua) -> Vec<String> {
             }
             LuaResult::Ok(())
         };
-        if !matches!(timeout(REFRESH_TIMEOUT, run).await, Ok(Ok(()))) {
-            warnings.push(hook.plugin.to_string());
-        }
+        let detail = match timeout(REFRESH_TIMEOUT, run).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(err)) => strip_traceback(&err),
+            Err(_) => "model refresh timed out".into(),
+        };
+        let reason = refresh_message(&detail);
+        warn!(plugin = %hook.plugin, reason, "model catalog refresh failed");
+        warnings.push(format!("{}: {reason}", hook.plugin));
     }
     warnings
 }
@@ -129,7 +142,7 @@ pub(crate) async fn refresh_catalogs(lua: &Lua) -> Vec<String> {
 /// reading the cache. Only the command runs the callback immediately.
 /// Use `maki.agent.on_refresh` to publish the updated list in a running UI.
 ///
-/// @param callback function Refresh the plugin's cached model list.
+/// @param callback function Refresh the plugin's cached model list. Return an optional diagnostic string for stderr in the CLI.
 /// @example
 /// maki.model.on_refresh(function() assert(update_catalog()) end)
 #[lua_fn]
@@ -140,11 +153,17 @@ async fn on_refresh(lua: Lua, #[ctx] plugin: Arc<str>, callback: Function) -> Lu
         }
         return Ok(());
     };
-    if let Err(error) = callback.call_async::<()>(()).await {
-        let detail = strip_traceback(&error);
-        let reason = detail.lines().next().unwrap_or_default();
-        let _ = warnings.send(format!("{plugin}: model refresh failed: {reason}"));
-    }
+    let detail = match timeout(REFRESH_TIMEOUT, callback.call_async::<Value>(())).await {
+        Ok(Ok(Value::String(message))) => {
+            eprintln!("{plugin}: {}", refresh_message(&message.to_string_lossy()));
+            return Ok(());
+        }
+        Ok(Ok(_)) => return Ok(()),
+        Ok(Err(error)) => format!("model refresh failed: {}", strip_traceback(&error)),
+        Err(_) => "model refresh timed out".into(),
+    };
+    let message = refresh_message(&detail);
+    let _ = warnings.send(format!("{plugin}: {message}"));
     Ok(())
 }
 

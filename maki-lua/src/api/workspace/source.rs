@@ -248,8 +248,9 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::os::unix::fs::symlink;
+    use std::path::Path;
 
-    use mlua::{Lua, LuaSerdeExt};
+    use mlua::{AnyUserData, Lua, LuaSerdeExt, Table};
     use serde_json::json;
     use tempfile::tempdir;
     use test_case::test_case;
@@ -258,9 +259,16 @@ mod tests {
         FILE_BYTES, LINE_BYTES, MAX_LINES, OUTPUT_BYTES, Source, TOO_LARGE, TRUNCATED, UNAVAILABLE,
         read_text, view,
     };
+    use crate::api::util::pair::Pair;
 
     const FILE: &str = "source.rs";
     const TEXT: &str = "hidden\r\nvisible\r\nlast\n";
+
+    async fn read_page(lua: &Lua, handle: &AnyUserData, args: &Table, cwd: &Path) -> Pair<String> {
+        view(lua, handle.clone(), args.clone(), cwd, false, |_| true)
+            .await
+            .unwrap()
+    }
 
     #[test_case("../source.rs"; "parent")]
     #[test_case("/source.rs"; "absolute")]
@@ -327,16 +335,7 @@ mod tests {
             .as_table()
             .unwrap()
             .clone();
-        let (page, err) = view(
-            &lua,
-            handle.clone(),
-            args.clone(),
-            dir.path(),
-            false,
-            |_| true,
-        )
-        .await
-        .unwrap();
+        let (page, err) = read_page(&lua, &handle, &args, dir.path()).await;
         assert_eq!(page.as_deref(), expected);
         assert_eq!(err.as_deref(), expected.is_none().then_some(UNAVAILABLE));
         let allowed = Cell::new(true);
@@ -374,18 +373,7 @@ mod tests {
             .as_table()
             .unwrap()
             .clone();
-        let page = view(
-            &lua,
-            handle.clone(),
-            args.clone(),
-            dir.path(),
-            false,
-            |_| true,
-        )
-        .await
-        .unwrap()
-        .0
-        .unwrap();
+        let page = read_page(&lua, &handle, &args, dir.path()).await.0.unwrap();
         assert!(page.len() <= OUTPUT_BYTES && page.ends_with(TRUNCATED));
         assert!(page.contains("2: "));
         args.set("plain", true).unwrap();
@@ -395,16 +383,7 @@ mod tests {
                 format!("{}\n", "x".repeat(width as usize)).repeat(count as usize),
             )
             .unwrap();
-            let (page, err) = view(
-                &lua,
-                handle.clone(),
-                args.clone(),
-                dir.path(),
-                false,
-                |_| true,
-            )
-            .await
-            .unwrap();
+            let (page, err) = read_page(&lua, &handle, &args, dir.path()).await;
             assert!(page.is_none());
             assert_eq!(err.as_deref(), Some(TOO_LARGE));
         }

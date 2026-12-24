@@ -19,6 +19,7 @@ local DEFAULT_OUTPUT_LINES = 3
 local STAT_SEP = " · "
 local MAX_TOKEN_COUNT = 2 ^ 53 - 1
 local MAX_REVIEW_BYTES = 128
+local MAX_WORKER_LABEL = 128
 -- A task waiting for a slot has no subagent yet, so this is the one frame the
 -- plugin draws on the card itself.
 local WAIT_MARK = "○ "
@@ -125,6 +126,12 @@ end
 
 local function worker_header(input, state)
   local fields = { state.worker, state.profile, "billing unverified" }
+  if state.model then
+    fields[#fields + 1] = state.model
+  end
+  if state.effort then
+    fields[#fields + 1] = state.effort
+  end
   if state.tokens then
     fields[#fields + 1] = tostring(state.tokens) .. " external tokens"
   end
@@ -146,6 +153,12 @@ local function run_worker(worker, input, ctx, on_movable)
     on_state = function(child)
       if type(child) ~= "table" or child.agent ~= worker.id or child.profile ~= worker.profile then
         return
+      end
+      for _, field in ipairs({ "model", "effort" }) do
+        local value = child[field]
+        if type(value) == "string" and #value <= MAX_WORKER_LABEL and value:match("^[%w_./-]+$") then
+          state[field] = value
+        end
       end
       local tokens, review = child.tokens, child.review
       if type(tokens) == "number" and tokens >= 0 and tokens <= MAX_TOKEN_COUNT and tokens % 1 == 0 then

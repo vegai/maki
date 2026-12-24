@@ -496,6 +496,12 @@ maki.api.register_tool({
   name = "bash",
   kind = "execute",
   description = description,
+  describe = function(ctx)
+    if (ctx.only and not table.find(ctx.only, "batch")) or (ctx.except and table.find(ctx.except, "batch")) then
+      return (description:gsub(" Use batch for independent ones%.", ""))
+    end
+    return description
+  end,
   schema = {
     type = "object",
     properties = {

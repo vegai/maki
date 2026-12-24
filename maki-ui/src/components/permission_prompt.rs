@@ -241,7 +241,7 @@ impl ExternalPermission {
     fn answer(self, key: KeyEvent) {
         let decision = match key.code {
             _ if self.visible && key::CONFIRM_EXTERNAL.pressed(key) => Decision::AllowOnce,
-            KeyCode::Char('n') => Decision::RejectOnce,
+            KeyCode::Esc | KeyCode::Char('n') => Decision::RejectOnce,
             _ => Decision::Cancelled,
         };
         let _ = self.reply.send(decision);
@@ -376,10 +376,20 @@ impl PermissionPrompt {
         self.queue.front().map(|request| &request.tool)
     }
 
+    #[cfg(test)]
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<AnsweredRequest> {
-        if matches!(self.queue.front()?.kind, RequestKind::External(_)) {
+        self.handle_permission_key(key, false)
+    }
+
+    pub(crate) fn handle_permission_key(
+        &mut self,
+        key: KeyEvent,
+        cli: bool,
+    ) -> Option<AnsweredRequest> {
+        if let RequestKind::External(prompt) = &self.queue.front()?.kind {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('n'))
-                || (is_ctrl(&key) && matches!(key.code, KeyCode::Char('y' | 'c')))
+                || (is_ctrl(&key) && key.code == KeyCode::Char('c'))
+                || (prompt.visible && key::CONFIRM_EXTERNAL.pressed(key))
             {
                 if let RequestKind::External(prompt) = self.queue.pop_front()?.kind {
                     prompt.answer(key);
@@ -388,7 +398,11 @@ impl PermissionPrompt {
             }
             return None;
         }
-        let answer = self.key_answer(key)?;
+        let answer = if cli && self.state == PromptState::Normal && key.code == KeyCode::Esc {
+            PermissionAnswer::Deny
+        } else {
+            self.key_answer(key)?
+        };
         let request = self.queue.pop_front()?;
         self.reset_entry();
         Some(AnsweredRequest {
@@ -787,10 +801,14 @@ mod tests {
             }
             let approve = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
             assert!(prompt.handle_key(approve).is_none());
-            assert_eq!(
-                matches!(decision.try_recv().unwrap(), Decision::AllowOnce),
-                visible
-            );
+            if visible {
+                assert!(matches!(decision.try_recv(), Ok(Decision::AllowOnce)));
+            } else {
+                assert!(decision.try_recv().is_err());
+                assert!(prompt.is_asking(MAIN_ID));
+                prompt.handle_key(key(KeyCode::Esc));
+                assert!(matches!(decision.try_recv(), Ok(Decision::RejectOnce)));
+            }
         } else {
             drop(decision);
             prompt.discard_expired();

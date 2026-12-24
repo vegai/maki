@@ -9,6 +9,7 @@
 //! probe.
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use maki_config::ModelPolicy;
@@ -210,6 +211,33 @@ async fn replay(path: &Path, policy: &ModelPolicy, fingerprint: &str, now_ms: u6
     let Some(cache) = load_from(path).await else {
         return Vec::new();
     };
+    validated(cache, policy, fingerprint, now_ms)
+}
+
+pub(crate) fn startup_specs<'a>(
+    policy: &ModelPolicy,
+    available: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let Some(cache) = cache_path()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|data| serde_json::from_slice(&data).ok())
+    else {
+        return Vec::new();
+    };
+    validated(
+        cache,
+        policy,
+        &fingerprint(available),
+        maki_storage::auth::now_millis(),
+    )
+}
+
+fn validated(
+    cache: ModelsCache,
+    policy: &ModelPolicy,
+    fingerprint: &str,
+    now_ms: u64,
+) -> Vec<String> {
     if cache.fingerprint != fingerprint {
         debug!("discovered-models cache belongs to other credentials; ignoring");
         return Vec::new();

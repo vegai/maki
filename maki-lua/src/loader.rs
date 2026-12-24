@@ -15,7 +15,6 @@ use maki_agent::permissions::{PluginRuleStore, carries_builtin_defaults};
 use maki_agent::tools::ToolRegistry;
 use maki_agent::{Cutter, SessionEndReason};
 use maki_config::{GatedFile, PluginsConfig, ProjectConfig, RawConfig};
-use maki_providers::model::EXTERNAL_PREFIX;
 use maki_providers::plugin::{DeclAuthority, keep_granted};
 use tokio::runtime::{Builder, EnterGuard, Handle, Runtime, RuntimeFlavor};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -24,7 +23,6 @@ use tokio::sync::oneshot;
 use tokio::time::{timeout, timeout_at};
 
 use crate::agent_autocmd::HostEvent;
-use crate::api::external::EXTERNAL_DEFAULT_SCOPE;
 use crate::api::keymap::{KeybindTicket, KeymapReader};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::slot::{LayeredTools, PLAN_FORM_ACTIONS_SLOT, PLAN_FORM_SLOT};
@@ -294,6 +292,9 @@ impl BundledPlugin {
 /// A repository can commit a symlink, so each entry is resolved and checked to
 /// be inside the package before it is read.
 fn package_entrypoints(root: &Path) -> Result<Vec<PathBuf>, PluginError> {
+    if let Some(bundle) = crate::bundle::pinned(root) {
+        return Ok(bundle.entrypoints());
+    }
     let entrypoint_dir = root.join("plugin");
     let entries = match fs::read_dir(&entrypoint_dir) {
         Ok(entries) => entries,
@@ -499,17 +500,6 @@ impl PluginHost {
             // this point and a hard error would brick the folder the user
             // just trusted over an ignored setting.
             if !global {
-                if raw
-                    .provider
-                    .default_model
-                    .as_deref()
-                    .is_some_and(|spec| spec.starts_with(EXTERNAL_PREFIX))
-                {
-                    return Err(PluginError::Lua {
-                        plugin: owner,
-                        source: mlua::Error::runtime(EXTERNAL_DEFAULT_SCOPE),
-                    });
-                }
                 if std::mem::take(&mut raw.trust).is_set() {
                     warnings.push(format!("{TRUST_SCOPE_WARNING} {owner}"));
                 }
@@ -850,9 +840,9 @@ impl PluginHost {
 
         let mut chunks = Vec::with_capacity(files.len());
         for path in files {
-            let source = fs::read_to_string(&path).map_err(|e| PluginError::Io {
+            let source = crate::bundle::read(&root, &path).map_err(|source| PluginError::Io {
                 path: path.clone(),
-                source: e,
+                source,
             })?;
             chunks.push(LoadChunk::new(path.display().to_string(), source));
         }
@@ -1134,6 +1124,11 @@ impl EventHandle {
     }
 
     pub async fn external_agents(&self) -> Result<Vec<Descriptor>, SessionError> {
+        Ok(self.permitted_external_agents().await?.unwrap_or_default())
+    }
+
+    /// None when either config restricts CLI models, even if merging the two cleared the list.
+    pub async fn permitted_external_agents(&self) -> Result<Option<Vec<Descriptor>>, SessionError> {
         self.external_request(Request::ExternalAgents).await
     }
 

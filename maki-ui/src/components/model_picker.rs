@@ -41,7 +41,7 @@ const FOOTER: &[(&str, &str)] = &[
     ("Enter", "select"),
     (key::REFRESH.label, "refresh"),
     ("!", "strong"),
-    ("^", "medium"),
+    ("@", "medium"),
     ("#", "weak"),
     ("$", "compaction"),
     ("%", "fold"),
@@ -50,9 +50,10 @@ const FOOTER: &[(&str, &str)] = &[
 const FOLD_KEY: KeyCode = KeyCode::Char('%');
 const FOLD_ALL_KEY: KeyCode = KeyCode::Char('*');
 
-fn tier_for_shortcut(key: KeyEvent) -> Option<ModelTier> {
+fn tier_for_shortcut(key: KeyEvent, filtering: bool) -> Option<ModelTier> {
     match key.code {
         KeyCode::Char('!' | '¡') => Some(ModelTier::Strong),
+        KeyCode::Char('@') if !filtering => Some(ModelTier::Medium),
         KeyCode::Char('^' | '"' | '™') => Some(ModelTier::Medium),
         KeyCode::Char('#' | '§' | '£') => Some(ModelTier::Weak),
         KeyCode::Char('$' | '€' | '¤') => Some(ModelTier::Compaction),
@@ -340,6 +341,7 @@ impl ModelPicker {
 
     pub fn open(&mut self, current_spec: &str) {
         self.catalog_notice = None;
+        self.picker.set_error_text(None);
         self.current_spec = current_spec.to_owned();
         self.anchor = None;
         self.needs_rebuild = false;
@@ -387,8 +389,14 @@ impl ModelPicker {
         });
     }
 
-    pub(crate) fn finish_refresh(&mut self, success: bool) {
-        self.catalog_notice = Some(if success { REFRESHED } else { REFRESH_FAILED });
+    pub(crate) fn finish_refresh(&mut self, warnings: Option<&[String]>) {
+        self.catalog_notice = Some(if matches!(warnings, Some([])) {
+            REFRESHED
+        } else {
+            REFRESH_FAILED
+        });
+        self.picker
+            .set_error_text(warnings.and_then(|items| items.first()).cloned());
         self.needs_rebuild = true;
     }
 
@@ -573,6 +581,7 @@ impl ModelPicker {
             if self.catalog_notice == Some(REFRESHING) {
                 return ModelPickerAction::Consumed;
             }
+            self.picker.set_error_text(None);
             self.catalog_notice = Some(REFRESHING);
             self.show_loading();
             return ModelPickerAction::Refresh;
@@ -596,7 +605,7 @@ impl ModelPicker {
             }
             return self.toggle_fold(slug);
         }
-        if let Some(tier) = tier_for_shortcut(key)
+        if let Some(tier) = tier_for_shortcut(key, self.picker.filtering())
             && let Some(entry) = selected
         {
             let assigned = entry.override_tiers.contains(&tier);
@@ -755,7 +764,7 @@ mod tests {
         picker
     }
 
-    #[test_case(CLI_SPEC; "selector")]
+    #[test_case("fixture/read"; "selector")]
     #[test_case("haiku"; "model_label")]
     fn typing_external_selector_does_not_assign_a_tier(query: &str) {
         let mut picker = cli_picker(
@@ -767,7 +776,7 @@ mod tests {
             }),
         );
         assert!(
-            matches!(picker.handle_key(key(KeyCode::Char('^'))), ModelPickerAction::AssignTier(s, ModelTier::Medium) if s == CLI_SPEC)
+            matches!(picker.handle_key(key(KeyCode::Char('@'))), ModelPickerAction::AssignTier(s, ModelTier::Medium) if s == CLI_SPEC)
         );
         for ch in query.chars() {
             assert!(!matches!(
@@ -1122,6 +1131,7 @@ mod tests {
 
     #[test]
     fn picker_coalesces_refreshes_and_retries_after_failure() {
+        const ERROR: &str = "fixture: offline";
         let mut picker = cli_picker(Vec::new(), Some(ExternalChoice::default()));
         picker.handle_paste(CLI_SPEC);
         let refresh = kb::REFRESH.to_key_event();
@@ -1133,13 +1143,20 @@ mod tests {
             picker.handle_key(refresh),
             ModelPickerAction::Consumed
         ));
-        picker.finish_refresh(false);
+        picker.finish_refresh(Some(&[ERROR.into()]));
+        assert!(
+            picker
+                .picker
+                .alert_text()
+                .is_some_and(|text| text.contains(ERROR))
+        );
         assert_eq!(picker.refresh(), Dirty::YES);
         assert!(matches!(
             picker.handle_key(refresh),
             ModelPickerAction::Refresh
         ));
-        picker.finish_refresh(true);
+        assert!(picker.picker.alert_text().is_none());
+        picker.finish_refresh(Some(&[]));
         assert_eq!(picker.refresh(), Dirty::YES);
         assert!(
             matches!(picker.handle_key(key(KeyCode::Enter)), ModelPickerAction::Select(s) if s == CLI_SPEC)

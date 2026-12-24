@@ -26,7 +26,7 @@ Type `/` in the input box to open the command palette.
 | `/login` | Authenticate with an LLM provider |
 | `/cd` | Change working directory |
 | `/btw` | Ask a quick question (no tools, no history pollution) |
-| `/yolo` | Toggle YOLO mode for this session |
+| `/yolo` | Toggle YOLO mode to skip permission prompts for this session |
 | `/fast` | Toggle fast mode (Anthropic Opus or Codex subscription models) |
 | `/context` | Show or cap the context window (N: this session, model N: this model, default: clear) |
 | `/workflow` | Toggle workflow mode (task callable inside code_execution) |

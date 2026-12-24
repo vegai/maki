@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::fmt::{Arguments, Write};
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,8 @@ const MAX_ENTRIES: usize = 16_384;
 const SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
 const TOO_BROAD: &str = "Search limit reached. Narrow the path, pattern or result limit.";
+const SKIPPED: &str = "[Skipped inaccessible, mounted, hard-linked, oversized or non-text entries]";
+const CLIPPED: &str = "… [line clipped]";
 const INVALID: &str = "Invalid search pattern or limit";
 const SKIP: [&str; 4] = ["target", "node_modules", ".venv", "__pycache__"];
 
@@ -131,7 +134,8 @@ impl Query {
         };
         let mut remaining = SCAN_BYTES + 1;
         let mut hits = Hits::default();
-        walk(source, &prefix, check, |path, name| {
+        let mut skipped = false;
+        let skipped_dir = walk(source, &prefix, check, |path, name| {
             let candidate = if basename {
                 name
             } else {
@@ -141,6 +145,7 @@ impl Query {
                 return Ok(false);
             }
             let Ok(file) = source_file(&source.dir, path, flags) else {
+                skipped = true;
                 return Ok(false);
             };
             let Some(regex) = &regex else {
@@ -150,21 +155,32 @@ impl Query {
             if remaining == 0 {
                 return Err(TOO_BROAD);
             }
-            let Ok(text) = text else { return Ok(false) };
+            let Ok(text) = text else {
+                skipped = true;
+                return Ok(false);
+            };
             for (i, line) in text.lines().enumerate() {
                 check()?;
                 if !regex.is_match(line) {
                     continue;
                 }
-                if line.len() > LINE_BYTES as usize {
-                    return Err(TOO_BROAD);
-                }
-                if hits.push(format_args!("{path}:{}:{line}", i + 1), self.limit)? {
+                let end = line.floor_char_boundary(LINE_BYTES as usize);
+                let suffix = if end < line.len() { CLIPPED } else { "" };
+                if hits.push(
+                    format_args!("{path}:{}:{}{suffix}", i + 1, &line[..end]),
+                    self.limit,
+                )? {
                     return Ok(true);
                 }
             }
             Ok(false)
         })?;
+        if skipped || skipped_dir {
+            if !hits.output.is_empty() {
+                hits.output.push('\n');
+            }
+            hits.output.push_str(SKIPPED);
+        }
         Ok(hits.output)
     }
 }
@@ -174,14 +190,29 @@ fn walk(
     prefix: &str,
     check: impl Fn() -> Result<(), &'static str>,
     mut visit: impl FnMut(&str, &str) -> Result<bool, &'static str>,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
+    let mut skipped = false;
     let mut pending = VecDeque::from([prefix.to_owned()]);
     let mut entries = 0;
     while let Some(dir) = pending.pop_front() {
         check()?;
         let path = if dir.is_empty() { "." } else { &dir };
-        let file = open_relative(&source.dir, path, OFlags::RDONLY | OFlags::DIRECTORY)
-            .map_err(|_| UNAVAILABLE)?;
+        let file = match open_relative(&source.dir, path, OFlags::RDONLY | OFlags::DIRECTORY) {
+            Ok(file) => file,
+            Err(err)
+                if dir != prefix
+                    && matches!(
+                        err.kind(),
+                        ErrorKind::NotFound
+                            | ErrorKind::PermissionDenied
+                            | ErrorKind::CrossesDevices
+                    ) =>
+            {
+                skipped = true;
+                continue;
+            }
+            Err(_) => return Err(UNAVAILABLE),
+        };
         let mut children = Vec::new();
         for entry in Dir::new(file).map_err(|_| UNAVAILABLE)? {
             check()?;
@@ -205,9 +236,12 @@ fn walk(
                 continue;
             }
             if kind == FileType::Unknown {
-                let meta = open_relative(&source.dir, &path, OFlags::PATH)
+                let Ok(meta) = open_relative(&source.dir, &path, OFlags::PATH)
                     .and_then(|file| file.metadata())
-                    .map_err(|_| UNAVAILABLE)?;
+                else {
+                    skipped = true;
+                    continue;
+                };
                 if meta.is_dir() {
                     kind = FileType::Directory;
                 }
@@ -218,11 +252,13 @@ fn walk(
             if kind == FileType::Directory && !SKIP.contains(&name.as_str()) {
                 pending.push_back(format!("{path}/"));
             } else if kind == FileType::RegularFile && visit(&path, &name)? {
-                return check();
+                check()?;
+                return Ok(skipped);
             }
         }
     }
-    check()
+    check()?;
+    Ok(skipped)
 }
 
 pub(super) async fn view(
@@ -276,12 +312,52 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        INVALID, MAX_LINES, Query, SCAN_BYTES, Source, TOO_BROAD, Tool, UNAVAILABLE, view,
+        INVALID, MAX_LINES, Query, SCAN_BYTES, Source, TOO_BROAD, Tool, UNAVAILABLE, view, walk,
     };
     use crate::api::workspace::source::FILE_BYTES;
 
     const FILE: &str = "src/main.rs";
     const TEXT: &str = "pub fn first() {}\r\npub fn second() {}\n";
+
+    #[test]
+    fn search_skips_a_disappearing_child_but_requires_the_selected_root() {
+        let project = tempdir().unwrap();
+        let root = project.path();
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::write(root.join("visible"), TEXT).unwrap();
+        let source = Source::open(root.into(), Vec::new()).unwrap();
+        walk(
+            &source,
+            "",
+            || Ok(()),
+            |_, _| {
+                fs::remove_dir(&child).unwrap();
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            walk(&source, "child/", || Ok(()), |_, _| Ok(false)),
+            Err(UNAVAILABLE)
+        );
+    }
+
+    #[test]
+    fn matching_long_utf8_line_does_not_hide_later_matches() {
+        let dir = tempdir().unwrap();
+        let text = format!(
+            "match {}\nmatch again",
+            "🦀".repeat(super::LINE_BYTES as usize)
+        );
+        fs::write(dir.path().join("file"), text).unwrap();
+        let source = Source::open(dir.path().into(), Vec::new()).unwrap();
+        let query: Query =
+            serde_json::from_value(json!({"tool":"grep","pattern":"match"})).unwrap();
+        let result = query.run(&source, &CancellationToken::new()).unwrap();
+        assert!(result.contains(super::CLIPPED));
+        assert!(result.ends_with("file:2:match again"));
+    }
 
     #[test_case(json!({"tool":"glob","pattern":"*.rs"}), Ok("lib.rs\nsrc/main.rs"); "file_names_at_any_depth")]
     #[test_case(json!({"tool":"glob","pattern":"src/**/*.rs"}), Ok(FILE); "recursive_glob")]
@@ -325,7 +401,14 @@ mod tests {
         let source = Source::open(root.into(), vec!["**/.env*".into(), "private".into()]).unwrap();
         let query: Query = serde_json::from_value(request).unwrap();
         let result = query.run(&source, &CancellationToken::new());
-        assert_eq!(result.as_deref().map_err(|e| *e), expected);
+        let result = result.as_deref().map_err(|e| *e);
+        if matches!(expected, Ok("lib.rs\nsrc/main.rs" | "")) {
+            assert!(result.unwrap().ends_with(super::SKIPPED));
+        }
+        assert_eq!(
+            result.map(|text| text.trim_end_matches(super::SKIPPED).trim_end()),
+            expected
+        );
     }
 
     #[test_case(GREP_TOOL_NAME, false; "grep_checkout")]

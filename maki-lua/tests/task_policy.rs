@@ -674,7 +674,7 @@ const WORKER_PLUGIN: &str = r#"
 maki.agent.register({
   name = "worker", display_name = "Worker", selectable = true, sandbox_checks = true,
   profiles = { "read", "code" }, profile_scopes = { read = "study", code = "change" },
-  task_tool = "delegate", task_args = { profile = "read" }, task_edit_args = { profile = "code" },
+  task_thinking = true, task_tool = "delegate", task_args = { profile = "read" }, task_edit_args = { profile = "code" },
   open = function() error("unexpected direct launch") end, review = function() end,
 })
 maki.api.register_tool({
@@ -682,9 +682,10 @@ maki.api.register_tool({
   permission_scopes = function(input)
     return { scopes = { input.profile == "code" and "change" or "study" } }
   end,
-  schema = { type = "object", properties = { task = { type = "string" }, profile = { type = "string" } } },
+  schema = { type = "object", properties = { task = { type = "string" }, profile = { type = "string" }, effort = { type = "string" } } },
   handler = function(input, ctx)
     ctx:on_background(function() return "worker moved" end)
+    if input.task == "level" then return input.effort end
     if input.task == "gate" then return input.profile end
     if input.task == "capabilities" then
       local tools = ctx:external_search_tools() or {}
@@ -754,6 +755,21 @@ fn worker_input(prompt: &str, background: bool) -> Value {
         "description": SCENARIO_PLAIN, "model": EXTERNAL_MODEL,
         "subagent_type": "general", "prompt": prompt, "background": background,
     })
+}
+
+#[test_case::test_case("research", "high")]
+#[test_case::test_case("general", "max")]
+fn named_worker_receives_exact_level(profile: &str, level: &str) {
+    let dir = tempdir().unwrap();
+    let chat = Chat::live();
+    let (_host, ctx, _events) = worker_context(dir.path(), &chat, DefaultEffect::Allow);
+    let mut input = worker_input("level", false);
+    input["subagent_type"] = json!(profile);
+    input["thinking"] = json!(level);
+    let result = exec(&ctx.registry, TASK_TOOL, input, &ctx);
+    let (text, error) = done_text(&result);
+    assert!(!error, "{text}");
+    assert_eq!(text, level);
 }
 
 #[cfg(target_os = "linux")]

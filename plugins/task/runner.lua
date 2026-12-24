@@ -101,7 +101,7 @@ local schema = {
         .. ', capped at current tier):\n- "strong" (e.g. Opus): Deep reasoning, complex architecture, subtle bugs, most critical sections. ~5x cost of medium.\n- "medium" (e.g. Sonnet): Balanced. Refactors, features, multi-file changes.\n- "weak" (e.g. Haiku): Fast/cheap. Search, summarize, boilerplate, simple edits.',
     },
     thinking = {
-      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
+      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Native tasks inherit the parent cap. Named CLI workers require an offered level when specified.",
     },
     output_schema = {
       type = "object",
@@ -158,7 +158,7 @@ end
 
 local function prepare_worker(model, subagent_type, input, ctx)
   for key in pairs(input) do
-    if key == "thinking" or key == "output_schema" or not schema.properties[key] then
+    if (key == "thinking" and not model.task_thinking) or key == "output_schema" or not schema.properties[key] then
       return nil, "External workers do not support task option " .. key
     end
   end
@@ -172,6 +172,12 @@ local function prepare_worker(model, subagent_type, input, ctx)
   end
   model.profile = edit and "code" or "read"
   model.task_args = edit and model.task_edit_args or model.task_args
+  if input.thinking ~= nil then
+    if type(input.thinking) ~= "string" or not input.thinking:match("^[a-z][a-z0-9_-]*$") then
+      return nil, "Specify a thinking level offered by this CLI model"
+    end
+    model.task_args.effort = input.thinking
+  end
   model.task_args.task = input.prompt
   return { worker = model }
 end

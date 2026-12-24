@@ -224,8 +224,8 @@ Toggle YOLO with `/yolo` in the current session. The status bar shows
 Explicit deny rules still apply. Tools without permission scopes run
 without prompting in either mode.
 
-In an interactive [CLI model tab](/docs/cli/#cli-models) with
-[Maki project tools](/docs/cli/#maki-project-tools), YOLO allows eligible
+In an interactive [CLI model tab](/docs/cli-models/) with
+[Maki project tools](/docs/cli-models/#maki-project-tools), YOLO allows eligible
 writes and Bash commands on the host. In a private copy, YOLO approves
 eligible private edits, sandboxed commands and checks. Importing those
 changes still requires Ctrl+Y. Plan stays read-only. Commands and checks
@@ -340,7 +340,7 @@ The native `acp` tool can delegate work when its plugin and tool permissions
 allow it. A scope such as `acp:vibe:read` controls dispatch. Review any
 returned artifact before approving a separate import.
 
-With [Maki project tools](/docs/cli/#maki-project-tools), each edit and
+With [Maki project tools](/docs/cli-models/#maki-project-tools), each edit and
 Bash command uses Maki's permission checks, session grants and saved
 rules. A deny on a single write path or command leaves other operations
 available. Maki still blocks the session if a read restriction cannot
@@ -370,7 +370,7 @@ conversations.
 
 ### Compact source tools
 
-The [compact source tools](/docs/cli/#compact-source-tools) check folder
+The [compact source tools](/docs/cli-models/#compact-source-tools) check folder
 trust and Maki read permissions during each call. They accept regular
 UTF-8 files up to 2 MiB. They reject links, nested mounts, Git metadata,
 common credential paths and the ACP plugin's `deny_read` patterns.
@@ -390,7 +390,7 @@ tool interface. Neither receives the parent session's MCP configuration.
 
 ### Offline commands
 
-The ACP plugin offers [offline commands in Build](/docs/cli/#review-changes)
+The ACP plugin offers [offline commands in Build](/docs/cli-models/#review-changes)
 by default. Interactive tabs use the built-in Bash permission parser.
 For example, an allow rule for `git status` leaves `echo other` subject
 to approval in `git status && echo other`. [YOLO mode](#yolo-mode)
@@ -426,7 +426,7 @@ CLI remain available for separate review.
 ### Offline Cargo checks
 
 The two fixed Cargo checks are off by default. To [enable checks for Claude
-or Vibe](/docs/cli/#review-changes), use Linux with
+or Vibe](/docs/cli-models/#review-changes), use Linux with
 Bubblewrap, a systemd user manager with cgroup v2 limits, and the system
 Rust toolchain with Clippy in `/usr/bin`. A command denial, including a
 scoped `bash` denial, disables checks. A task grant covers the private

@@ -743,8 +743,8 @@ impl UserData for LuaCtx {
                 let loaded = agent.loaded_instructions.clone();
                 let call = agent.call_instructions.clone();
                 let files = Arc::clone(&agent.instruction_files);
+                let cwd = agent.permissions.cwd();
                 let blocks = spawn_blocking(move || {
-                    let cwd = std::env::current_dir().unwrap_or_default();
                     let abs = cwd.join(dir_path);
                     maki_agent::find_subdirectory_instructions(&abs, &cwd, &loaded, &files)
                 })

@@ -9,7 +9,7 @@ mod tools;
 
 use self::review::{Discard, Review, ReviewMode};
 use self::tools::ToolRow;
-use maki_agent::agent::load_instruction_text;
+use maki_agent::agent::load_instructions;
 use maki_agent::permissions::PermissionManager;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -21,10 +21,13 @@ use arc_swap::ArcSwapOption;
 use color_eyre::eyre::{bail, eyre};
 use color_eyre::{Report, Result};
 use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures::future::join_all;
 use maki_agent::external::{
     CODE, Choice, Choices, Descriptor, Event, Fork, Open, Operation, Outcome, Progress,
     ProjectTools, READ, RESEARCH, Session, SessionError, SessionInfo, Status, Turn, Usage,
+    sha256_hex,
 };
+use maki_agent::tools::ToolFilter;
 use maki_agent::{
     AgentConfig, CancelToken, Envelope, McpCommand, McpConfigErrors, McpHandle, McpSession,
     McpSnapshotReader, ModelSlot, UiWaker, mcp,
@@ -45,7 +48,9 @@ use maki_storage::StateDir;
 use maki_storage::id::MakiId;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::{read_expanded_providers, read_recents};
-use maki_storage::sessions::{ExternalIdentity, ExternalMeta, NATIVE_AGENT, StoredMode};
+use maki_storage::sessions::{
+    ExternalIdentity, ExternalMeta, ExternalStatus, NATIVE_AGENT, StoredMode,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Style};
@@ -99,6 +104,9 @@ const DISCONNECTED: &str = "Disconnected. Choose a model with /model.";
 
 pub(crate) const HISTORY_ONLY: &str = "Start a fresh session with /model.";
 const HISTORY_REVIEW: &str = "/review to inspect changes";
+const RECONNECT_DETAIL_LIMIT: usize = 160;
+const CONTINUE: &str = "Cancelled. Send a message to continue in a fresh session.";
+const RECOVERED: &str = "Reconnected. Last turn interrupted. Check changes before continuing.";
 
 pub enum Handoff {
     Native {
@@ -152,7 +160,9 @@ fn shutdown_unconfirmed(error: &Report) -> bool {
 }
 
 enum Launch {
-    Print,
+    Print {
+        reviewer: Option<String>,
+    },
     Interactive(Option<String>),
     Fork {
         request: Fork,
@@ -216,6 +226,7 @@ impl Connection {
                 .iter()
                 .any(|(id, choice)| meta.identity.options.get(id) != Some(&choice.current))
         {
+            warn!("CLI session identity or options changed during reconnect");
             self.shutdown().await?;
             return Ok(None);
         }
@@ -226,10 +237,18 @@ impl Connection {
 enum ConnectionState {
     Blank(Option<Choice>),
     Connected(Connection),
-    History,
+    History(String),
+    Continuation(String),
 }
 
 impl ConnectionState {
+    fn unavailable(&self) -> &str {
+        match self {
+            Self::History(message) | Self::Continuation(message) if !message.is_empty() => message,
+            _ => HISTORY_ONLY,
+        }
+    }
+
     fn connected(&self) -> Option<&Connection> {
         match self {
             Self::Connected(connection) => Some(connection),
@@ -238,7 +257,7 @@ impl ConnectionState {
     }
 
     fn take(&mut self) -> Option<Connection> {
-        match mem::replace(self, Self::History) {
+        match mem::replace(self, Self::History(String::new())) {
             Self::Connected(connection) => Some(connection),
             _ => None,
         }
@@ -248,6 +267,7 @@ impl ConnectionState {
 pub(crate) struct Cli {
     agent: Option<Descriptor>,
     mcp: Option<McpSession>,
+    mcp_signatures: Option<String>,
     review: Review,
     alternate: Option<AlternateMode>,
     discard: Option<Discard>,
@@ -340,7 +360,12 @@ impl AlternateMode {
         permissions: &PermissionManager,
         connection: &ConnectionState,
     ) -> Option<Self> {
-        if !agent.selectable || matches!(connection, ConnectionState::History) {
+        if !agent.selectable
+            || matches!(
+                connection,
+                ConnectionState::History(_) | ConnectionState::Continuation(_)
+            )
+        {
             return None;
         }
         let profile = match local
@@ -389,7 +414,7 @@ fn fresh_meta(agent: &Descriptor, profile: &str, cwd: &str, info: SessionInfo) -
         },
         project: cwd.into(),
         remote_id: info.remote_id,
-        status: "idle".into(),
+        status: ExternalStatus::Idle,
         ..Default::default()
     };
     remember_choices(&mut meta, info.choices);
@@ -458,7 +483,7 @@ pub fn history(tab: &OpenSession) -> Result<()> {
         "{}  {}  {}",
         visible(&meta.identity.agent),
         meta.identity.profile,
-        visible(&meta.status)
+        visible(meta.status.as_str())
     );
     for tool in &meta.last_tools {
         println!("{}", visible(tool));
@@ -476,6 +501,73 @@ pub fn history(tab: &OpenSession) -> Result<()> {
     Ok(())
 }
 
+pub enum PrintRequest<'a> {
+    Prompt(String),
+    Check(&'a str),
+    Review {
+        level: &'a str,
+        expected: Value,
+        prompt: String,
+    },
+}
+
+async fn verify_reviewer(tab: &App, name: &str, level: &str) -> Result<Value> {
+    let session = tab.live()?;
+    let before = session.info();
+    let installation = before
+        .review_installation
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            eyre!("The plugin cannot verify the reviewer installation. Upgrade the ACP plugin")
+        })?;
+    let tools = &before.review_tools;
+    if tools.is_empty()
+        || tools
+            .iter()
+            .any(|t| !matches!(t.as_str(), "read" | "glob" | "grep" | "index" | "list"))
+    {
+        bail!(
+            "This plugin did not confirm a restricted reviewer tool list. Upgrade the ACP plugin"
+        );
+    }
+    let choice = before
+        .choices
+        .get("thinking")
+        .ok_or_else(|| eyre!("No verified thinking levels"))?;
+    if choice.current != level {
+        if !choice.values.iter().any(|v| v == level) {
+            let levels = if choice.values.is_empty() {
+                choice.current.clone()
+            } else {
+                choice.values.join(", ")
+            };
+            bail!("Unsupported thinking level {level}. Available levels are {levels}");
+        }
+        session.configure("thinking", level).await?;
+    }
+    let after = session.info();
+    let model = after
+        .choices
+        .get("model")
+        .ok_or_else(|| eyre!("No verified reviewer model"))?;
+    if before.choices.get("model") != Some(model)
+        || after.review_tools != *tools
+        || after.review_installation != before.review_installation
+        || after
+            .choices
+            .get("thinking")
+            .is_none_or(|v| v.current != level)
+    {
+        bail!("Reviewer model, tools or thinking changed");
+    }
+    Ok(json!({
+        "type": "reviewer", "requested": tab.state.cli().model_alias().unwrap_or(name), "model": model.current, "thinking": level,
+        "supported": choice.values, "tools": tools, "profile": READ,
+        "cwd": tab.state.session.cwd, "installation": installation,
+    }))
+}
+
 impl Project<'_> {
     async fn open(
         &self,
@@ -485,11 +577,12 @@ impl Project<'_> {
         stop: CancelToken,
         launch: Launch,
     ) -> Result<App> {
-        let interactive = !matches!(launch, Launch::Print);
-        let (fork, original, thinking) = match launch {
-            Launch::Fork { request, original } => (Some(request), Some(original), None),
-            Launch::Interactive(thinking) => (None, None, thinking),
-            Launch::Print => (None, None, None),
+        let interactive = !matches!(launch, Launch::Print { .. });
+
+        let (fork, original, thinking, reviewer) = match launch {
+            Launch::Fork { request, original } => (Some(request), Some(original), None, None),
+            Launch::Interactive(thinking) => (None, None, thinking, None),
+            Launch::Print { reviewer } => (None, None, None, reviewer),
         };
         let agent = self.agents.iter().find(|a| a.name == name).ok_or_else(|| {
             eyre!("CLI model {name:?} unavailable. Check the plugin and its run permission")
@@ -508,12 +601,24 @@ impl Project<'_> {
                 || meta.identity.plugin != agent.plugin
                 || meta.identity.profile != profile
                 || meta.project != local.session.cwd
-                || meta.status == "imported")
+                || meta.status == ExternalStatus::Imported)
         {
             bail!("This history cannot be attached to the selected model");
         }
         let permissions = Arc::new(self.permissions.fork());
         App::restore_permissions(&permissions, &local.session.meta);
+        let history = |reason: &str| {
+            if saved.is_some_and(|meta| meta.status == ExternalStatus::Cancelled) {
+                return ConnectionState::Continuation(format!("{reason}. {CONTINUE}"));
+            }
+            let action = if profile == CODE && saved.is_some_and(|meta| !meta.artifacts.is_empty())
+            {
+                HISTORY_REVIEW
+            } else {
+                HISTORY_ONLY
+            };
+            ConnectionState::History(format!("{reason}. {action}"))
+        };
         let connect = async {
             if !permissions.project_still_trusted(Path::new(&local.session.cwd)) {
                 bail!(TRUST_CHANGED);
@@ -522,40 +627,77 @@ impl Project<'_> {
                 .check_access(&permissions, profile)
                 .map_err(|reason| eyre!(reason))?;
             let resume_id = match saved {
-                Some(meta) if !interactive || meta.status != "completed" => return Ok(None),
-                Some(meta) => Some(
-                    meta.remote_id
-                        .clone()
-                        .filter(|id| !id.is_empty())
-                        .ok_or_else(|| eyre!("Missing remote session ID"))?,
-                ),
+                Some(meta)
+                    if !matches!(
+                        meta.status,
+                        ExternalStatus::Completed | ExternalStatus::Cancelled
+                    ) && !(meta.status == ExternalStatus::Interrupted
+                        && agent.resume_interrupted) =>
+                {
+                    return Ok(history("Last turn did not finish"));
+                }
+                Some(meta) if meta.remote_id.as_deref().is_none_or(str::is_empty) => {
+                    return Ok(history("No saved CLI session"));
+                }
+                Some(_) if !interactive => {
+                    return Ok(history("Resume requires an interactive session"));
+                }
+                Some(meta) => meta.remote_id.clone(),
                 None => None,
             };
+            let interrupted = saved.filter(|meta| {
+                agent.resume_interrupted
+                    && matches!(
+                        meta.status,
+                        ExternalStatus::Interrupted | ExternalStatus::Cancelled
+                    )
+            });
+            let interrupted_prompt = interrupted
+                .and_then(|_| local.session.messages().last())
+                .filter(|message| message.role == Role::User)
+                .and_then(Message::user_text)
+                .map(str::to_owned);
             let (session, closed) = self
                 .services
                 .lua_event_handle
                 .open_external(Open {
                     stop,
                     interactive,
+                    reviewer,
                     tool_output_lines: self.services.ui_config.tool_output_lines,
+                    tool_filter: ToolFilter::configured(self.config),
                     resume_id,
+                    interrupted_prompt,
+                    interrupted_digest: interrupted.and_then(|m| m.prompt_digest.clone()),
                     fork,
                     agent: agent.clone(),
                     session: local.session.id,
                     profile: profile.into(),
                     cwd: PathBuf::from(&local.session.cwd),
                     permissions: Arc::clone(&permissions),
-                    instructions: load_instruction_text(
-                        &local.session.cwd,
-                        &self.config.instructions,
-                    ),
+                    instructions: load_instructions(&local.session.cwd, &self.config.instructions),
                 })
                 .await?;
-            Ok(Some(Connection { session, closed }))
+            Ok(ConnectionState::Connected(Connection { session, closed }))
         };
         let connection = match connect.await {
-            Ok(Some(connection)) => match saved {
-                Some(meta) => connection.reconnect(meta).await?,
+            Ok(ConnectionState::Connected(connection)) => match saved {
+                Some(meta) => match connection.reconnect(meta).await? {
+                    Some(connection) => {
+                        notice = if matches!(
+                            meta.status,
+                            ExternalStatus::Interrupted | ExternalStatus::Cancelled
+                        ) {
+                            RECOVERED.into()
+                        } else if profile == CODE && !agent.project_tools {
+                            "Reconnected to private copy".into()
+                        } else {
+                            "Reconnected".into()
+                        };
+                        ConnectionState::Connected(connection)
+                    }
+                    None => history("Session or model settings changed"),
+                },
                 None if let Some(mut parent) = original => {
                     let mut child = connection.session.info();
                     parent.choices.remove("fast");
@@ -568,7 +710,7 @@ impl Project<'_> {
                         bail!("The CLI did not confirm an independent fork with the same settings");
                     }
                     notice = format!("Forked, {} to switch back", key::SESSIONS.label);
-                    Some(connection)
+                    ConnectionState::Connected(connection)
                 }
                 None => {
                     if let Some(level) = thinking
@@ -582,71 +724,97 @@ impl Project<'_> {
                             "Could not set thinking to {level}: {err}. Choose a level with /thinking"
                         );
                     }
-                    Some(connection)
+                    ConnectionState::Connected(connection)
                 }
             },
-            Ok(None) => None,
+            Ok(state) => state,
             Err(err) if shutdown_unconfirmed(&err) => return Err(err),
-            Err(_) if saved.is_some() => None,
+            Err(err) if saved.is_some() => {
+                warn!(agent = %agent.name, %err, "CLI reconnect failed");
+                let error = err.to_string();
+                let detail = error.lines().next().unwrap_or_default();
+                let detail = detail.strip_prefix("runtime error: ").unwrap_or(detail);
+                let reason: String = detail
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(RECONNECT_DETAIL_LIMIT)
+                    .collect();
+                history(if reason.is_empty() {
+                    "Could not reconnect"
+                } else {
+                    reason.trim_end_matches('.')
+                })
+            }
             Err(err) => return Err(err),
         };
-        if let Some(meta) = saved {
-            if connection.is_some() {
-                notice = if profile == CODE && !agent.project_tools {
-                    "Reconnected to private copy".into()
-                } else {
-                    "Reconnected".into()
-                };
-            } else if profile == CODE {
-                notice = if meta.artifacts.is_empty() {
-                    HISTORY_ONLY.into()
-                } else {
-                    HISTORY_REVIEW.into()
-                };
-            } else {
-                notice = "Could not reconnect. Choose a model with /model.".into();
-            }
-        } else {
+        if saved.is_none()
+            && let ConnectionState::Connected(active) = &connection
+        {
             if let Some(spec) = agent.model_spec(self.policy) {
                 local.session.set_model(spec);
             }
-            let info = connection
-                .as_ref()
-                .map(|c| c.session.info())
-                .unwrap_or_default();
             local.session.meta.mode = Some(if profile == CODE {
                 StoredMode::Build
             } else {
                 StoredMode::Plan
             });
-            local.session.meta.external =
-                Some(fresh_meta(agent, profile, &local.session.cwd, info));
+            local.session.meta.external = Some(fresh_meta(
+                agent,
+                profile,
+                &local.session.cwd,
+                active.session.info(),
+            ));
         }
-        Ok(App::for_cli(
+        let mut tab = App::for_cli(
             local,
             self.services,
             permissions,
             Some(agent.clone()),
-            connection.map_or(ConnectionState::History, ConnectionState::Connected),
+            connection,
             notice,
-        ))
+        );
+        if interactive && tab.is_cli_history() && tab.cancelled_session() {
+            tab.offer_continuation();
+        }
+        Ok(tab)
     }
 
     pub async fn print(
         &self,
         local: OpenSession,
         name: &str,
-        text: String,
+        request: PrintRequest<'_>,
         stop: CancelToken,
     ) -> Result<()> {
-        let mut tab = self
-            .open(local, name, READ, stop.clone(), Launch::Print)
-            .await?;
+        let launch = Launch::Print {
+            reviewer: match &request {
+                PrintRequest::Prompt(_) => None,
+                PrintRequest::Check(level) | PrintRequest::Review { level, .. } => {
+                    Some((*level).to_owned())
+                }
+            },
+        };
+        let mut tab = self.open(local, name, READ, stop.clone(), launch).await?;
         let result = async {
             if stop.is_cancelled() {
                 bail!("external startup interrupted");
             }
-            tab.send(text)?;
+            let prompt = match request {
+                PrintRequest::Prompt(prompt) => prompt,
+                PrintRequest::Check(level) => return Ok(verify_reviewer(&tab, name, level).await?.to_string()),
+                PrintRequest::Review { level, expected, prompt } => {
+                    let metadata = verify_reviewer(&tab, name, level).await?;
+                    if metadata != expected {
+                        bail!("Reviewer installation, checkout or settings changed. Repeat --reviewer check");
+                    }
+                    eprintln!("{metadata}");
+                    prompt
+                }
+            };
+            if stop.is_cancelled() {
+                bail!("external startup interrupted");
+            }
+            tab.send(prompt)?;
             loop {
                 tokio::select! {
                     _ = stop.cancelled() => {
@@ -793,6 +961,11 @@ impl Project<'_> {
             ..Tabs::default()
         };
         let result = async {
+            let mut ui = Startup {
+                terminal,
+                input,
+                stop: &stop,
+            };
             let initial = match selection {
                 Selection::Start {
                     tab,
@@ -810,11 +983,6 @@ impl Project<'_> {
                                 .default_profile(&self.permissions)
                         })
                         .unwrap_or(READ);
-                    let mut ui = Startup {
-                        terminal,
-                        input,
-                        stop: &stop,
-                    };
                     let Some(first) = self
                         .open_interactive(*tab, &name, profile, Launch::Interactive(None), &mut ui)
                         .await?
@@ -829,7 +997,7 @@ impl Project<'_> {
                     initial
                 }
                 Selection::Reload(saved) => {
-                    saved.restore(&mut tabs, self, &stop).await?;
+                    saved.restore(&mut tabs, self, &stop, ui.terminal).await?;
                     None
                 }
             };
@@ -844,11 +1012,7 @@ impl Project<'_> {
             }
             let mut workspace = Direct {
                 project: self,
-                ui: Startup {
-                    terminal,
-                    input,
-                    stop: &stop,
-                },
+                ui,
                 state,
                 tabs: &mut tabs,
                 actions,
@@ -1222,11 +1386,11 @@ pub async fn choose_initial_model(
         })?;
         let event = tokio::select! {
             catalogs = driver.state.refreshed_catalogs() => {
-                let success = catalogs.is_some_and(|(agents, warnings)| {
+                let warnings = catalogs.map(|(agents, warnings)| {
                     picker.update_catalog(&agents, policy, permissions);
-                    warnings.is_empty()
+                    warnings
                 });
-                picker.finish_refresh(success);
+                picker.finish_refresh(warnings.as_deref());
                 continue;
             }
             event = driver.input.next() => event,
@@ -1579,9 +1743,12 @@ impl Tabs {
         ui: &mut Startup<'_>,
     ) -> Result<()> {
         let tab = self.entries[index].app();
+        if self.shutdown_failed {
+            bail!("CLI shutdown unconfirmed. Restart Maki before opening a session.");
+        }
         let agent = tab.check_trust()?;
         if sent_text(tab.input_box.buffer.value()).is_empty()
-            || !matches!(tab.state.cli().connection, ConnectionState::Blank(_))
+            || !tab.needs_open()
             || tab.state.session.cwd != cwd
             || !project.agents.iter().any(|a| {
                 same_registration(a, agent)
@@ -1590,19 +1757,75 @@ impl Tabs {
         {
             bail!(MODEL_UNAVAILABLE);
         }
-        let mut local = tab.open_session();
-        local.session.meta.external = None;
-        if let Some(started) = project
-            .open_interactive(
-                local,
-                &tab.state.cli().name,
-                tab.profile(),
-                Launch::Interactive(tab.cli_thinking_choice().map(|choice| choice.current)),
-                ui,
-            )
+        let cancelled = tab.cancelled_session();
+        let retry = cancelled && !tab.is_cli_history() && tab.has_remote_session();
+        let fresh = cancelled && !retry;
+        let mut local = if fresh {
+            let mut local =
+                OpenSession::fresh(&tab.state.session.model, cwd, &project.services.storage);
+            local.session.meta.yolo = tab.permissions.persisted_yolo();
+            local.session.meta.workflow = tab.state.workflow;
+            local
+        } else {
+            tab.open_session()
+        };
+        if !retry {
+            local.session.meta.external = None;
+        }
+        let name = tab.state.cli().name.clone();
+        let profile = tab.profile().to_owned();
+        let thinking = tab.cli_thinking_value().map(str::to_owned);
+        if cancelled {
+            let cli = self.entries[index].app_mut().state.cli_mut();
+            if cli.connection.connected().is_some()
+                && let Some(connection) = cli.connection.take()
+            {
+                let choice = connection.thinking();
+                if let Err(err) = connection.shutdown().await {
+                    self.shutdown_failed = true;
+                    return Err(err);
+                }
+                cli.connection = if retry {
+                    ConnectionState::Blank(choice)
+                } else {
+                    ConnectionState::Continuation(CONTINUE.into())
+                };
+            }
+        }
+        let Some(mut started) = project
+            .open_interactive(local, &name, &profile, Launch::Interactive(thinking), ui)
             .await?
-        {
-            self.entries[index].app_mut().activate(started)?;
+        else {
+            return Ok(());
+        };
+        let tab = self.entries[index].app_mut();
+        if started.is_cli_history() {
+            mem::swap(
+                &mut tab.state.cli_mut().connection,
+                &mut started.state.cli_mut().connection,
+            );
+            tab.input_box.handle_paste(started.input_box.buffer.value());
+            tab.offer_continuation();
+            return Ok(());
+        }
+        if fresh {
+            if tab.state.cli_identity() != started.state.cli_identity() {
+                tab.input_box.handle_paste(started.input_box.buffer.value());
+                started.close().await?;
+                bail!("Model or workspace settings changed. Choose a session with /model.");
+            }
+            started.state.handoff = tab.state.handoff.take();
+            let input = started
+                .input_box
+                .swap_draft(tab.input_box.swap_draft(Default::default()));
+            let sent = started.submit_cli_input(None);
+            if sent.is_ok() {
+                started.input_box.swap_draft(input);
+            }
+            self.push_external(started);
+            sent?;
+        } else {
+            tab.activate(started)?;
         }
         Ok(())
     }
@@ -1919,21 +2142,61 @@ impl Tabs {
             .iter()
             .filter(|rt| matches!(rt, Runtime::Native(_)))
             .count();
-        for rt in self
+        let closing = self
             .entries
             .extract_if(.., |rt| matches!(rt, Runtime::External(_)))
-        {
-            if let Runtime::External(tab) = rt {
-                result = result.and(tab.app.close().await);
-            }
+            .filter_map(|rt| match rt {
+                Runtime::External(tab) => Some(tab.app.close()),
+                Runtime::Native(_) => None,
+            });
+        for closed in join_all(closing).await {
+            result = result.and(closed);
         }
         result
     }
 }
 
 impl App {
+    fn cancelled_session(&self) -> bool {
+        self.state
+            .session
+            .meta
+            .external
+            .as_ref()
+            .is_some_and(|meta| meta.status == ExternalStatus::Cancelled)
+    }
+
+    fn has_remote_session(&self) -> bool {
+        self.state
+            .session
+            .meta
+            .external
+            .as_ref()
+            .is_some_and(|meta| meta.remote_id.is_some())
+    }
+
+    fn needs_open(&self) -> bool {
+        match &self.state.cli().connection {
+            ConnectionState::Blank(_) | ConnectionState::Continuation(_) => true,
+            ConnectionState::Connected(c) => self.cancelled_session() && c.session.is_closed(),
+            ConnectionState::History(_) => false,
+        }
+    }
+
+    fn offer_continuation(&mut self) {
+        self.state.handoff = self.cancelled_handoff();
+        self.state.cli_mut().notice = if self.is_cli_history() {
+            String::new()
+        } else {
+            CONTINUE.into()
+        };
+    }
+
     fn activate(&mut self, mut started: App) -> Result<()> {
         started.state.handoff = self.state.handoff.take();
+        if started.live()?.info().can_mcp {
+            started.state.cli_mut().mcp = self.state.cli_mut().mcp.take();
+        }
         if let Some(mode) = &mut started.state.cli_mut().alternate {
             mode.pair(self.state.cli().partner());
         }
@@ -1971,13 +2234,37 @@ impl App {
     }
 
     pub(crate) fn is_cli_history(&self) -> bool {
-        self.state
-            .as_cli()
-            .is_some_and(|cli| matches!(cli.connection, ConnectionState::History))
+        self.state.as_cli().is_some_and(|cli| {
+            matches!(
+                cli.connection,
+                ConnectionState::History(_) | ConnectionState::Continuation(_)
+            )
+        })
     }
 
     pub(crate) fn is_cli(&self) -> bool {
         self.state.as_cli().is_some()
+    }
+
+    fn history_tab(
+        open: OpenSession,
+        services: &AppServices,
+        permissions: &PermissionManager,
+        review: Option<Descriptor>,
+    ) -> Self {
+        let notice = if review.is_some() {
+            HISTORY_REVIEW
+        } else {
+            HISTORY_ONLY
+        };
+        Self::for_cli(
+            open,
+            services,
+            Arc::new(permissions.fork()),
+            review,
+            ConnectionState::History(notice.into()),
+            String::new(),
+        )
     }
 
     fn for_cli(
@@ -2002,6 +2289,7 @@ impl App {
             .unwrap_or_default();
         let cli = Cli {
             mcp: None,
+            mcp_signatures: None,
             alternate: agent.as_ref().and_then(|agent| {
                 AlternateMode::available(&local, agent, &permissions, &connection)
             }),
@@ -2211,12 +2499,11 @@ impl App {
     }
 
     fn live(&self) -> Result<&Session> {
-        self.state
-            .cli()
-            .connection
+        let connection = &self.state.cli().connection;
+        connection
             .connected()
             .map(|c| &c.session)
-            .ok_or_else(|| eyre!(HISTORY_ONLY))
+            .ok_or_else(|| eyre!("{}", connection.unavailable()))
     }
 
     async fn configure(&mut self, id: &str, value: &str) -> Result<()> {
@@ -2387,6 +2674,7 @@ impl App {
                 let gauge = outcome.usage.and_then(|usage| usage.used.zip(usage.size));
                 let before = self.usage().and_then(|usage| usage.used);
                 self.set_cli_window(gauge);
+                self.state.cli_mut().mcp_signatures = None;
                 self.save()?;
                 match (before, gauge) {
                     (Some(old), Some((new, _))) => format!("{COMPACTED}   {old} → {new} tokens"),
@@ -2449,7 +2737,22 @@ impl App {
             self.queue.push(text, writers);
             return Ok(());
         }
-        self.save_prompt(&text)?;
+        let prompt = match self.pending_handoff() {
+            Some(context) => format!("{context}\n\nCurrent request\n{text}"),
+            None => text.clone(),
+        };
+        let tools = ProjectTools {
+            workflow: self.state.workflow,
+            mcp: self.state.cli().mcp.clone(),
+        };
+        let (prompt, signatures) = tools.prompt(
+            self.shell.cli_prompt(prompt),
+            self.state.cli().mcp_signatures.as_deref(),
+        );
+        self.save_prompt(
+            &text,
+            (prompt != text).then(|| sha256_hex(prompt.as_bytes())),
+        )?;
         let cli = self.state.cli_mut();
         cli.review.text.clear();
         cli.review.offer = None;
@@ -2458,18 +2761,9 @@ impl App {
         self.chats[0]
             .messages_panel
             .push(DisplayMessage::new(DisplayRole::User, visible(&text)));
-        let prompt = match self.pending_handoff() {
-            Some(context) => format!("{context}\n\nCurrent request\n{text}"),
-            None => text,
-        };
-        let tools = ProjectTools {
-            workflow: self.state.workflow,
-            mcp: self.state.cli().mcp.clone(),
-        };
-        let turn = self
-            .live()?
-            .prompt_with_tools(self.shell.cli_prompt(prompt), tools)?;
+        let turn = self.live()?.prompt_with_tools(prompt, tools)?;
         self.shell.drain_results();
+        self.state.cli_mut().mcp_signatures = signatures;
         self.state.cli_mut().turn = Some(turn);
         self.notifications.on_queue_item_consumed();
         self.state.cli_mut().allowance = None;
@@ -2479,13 +2773,14 @@ impl App {
         Ok(())
     }
 
-    fn save_prompt(&mut self, text: &str) -> Result<()> {
+    fn save_prompt(&mut self, text: &str, digest: Option<String>) -> Result<()> {
         let session = self.state.session_mut();
         let previous = session.messages().len();
         let title = session.title.clone();
         let prior = session.meta.external.as_mut().map(|meta| {
             (
-                mem::replace(&mut meta.status, "interrupted".into()),
+                mem::replace(&mut meta.status, ExternalStatus::Interrupted),
+                mem::replace(&mut meta.prompt_digest, digest),
                 meta.last_usage.take(),
                 mem::take(&mut meta.last_tools),
             )
@@ -2497,12 +2792,24 @@ impl App {
             session.truncate_messages(previous);
             session.set_title(title);
             if let (Some(meta), Some(prior)) = (&mut session.meta.external, prior) {
-                (meta.status, meta.last_usage, meta.last_tools) = prior;
+                (
+                    meta.status,
+                    meta.prompt_digest,
+                    meta.last_usage,
+                    meta.last_tools,
+                ) = prior;
             }
         })
     }
 
     fn progress(&mut self, event: Event) {
+        self.permission_prompt.discard_expired();
+        if self.answer_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+            self.answer_tx = None;
+            if self.permission_prompt.external_request().is_none() {
+                self.permission_prompt.close();
+            }
+        }
         match event {
             Event::ProjectTool(event) => self.project_tool(*event),
             Event::ToolPermission {
@@ -2560,6 +2867,7 @@ impl App {
                 }
             }
             Event::Progress(Progress::Compaction { active }) => {
+                self.state.cli_mut().mcp_signatures = None;
                 if active {
                     self.set_cli_window(None);
                     self.state.cli_mut().notice = COMPACTING.into();
@@ -2593,13 +2901,14 @@ impl App {
             }
         };
         self.status = UiStatus::Idle;
-        if turn.operation == Operation::Compact {
+        let stopped = matches!(result, Ok(Err(SessionError::Cancelled)));
+        if turn.operation == Operation::Compact && !stopped {
             let cancelled = turn.cancel.is_cancelled();
             self.state.cli_mut().turn = None;
             self.finish_compact(result.ok().and_then(Result::ok), cancelled)?;
             return Ok(None);
         }
-        if turn.operation == Operation::Usage {
+        if turn.operation == Operation::Usage && !stopped {
             self.state.cli_mut().turn = None;
             let summary = match &result {
                 Ok(Ok(outcome))
@@ -2633,6 +2942,20 @@ impl App {
                 self.notifications.cli_done(None);
                 self.chats[0].messages_panel.finish_external_text("");
                 self.stop();
+                if stopped {
+                    if let Some(meta) = self.state.session_mut().meta.external.as_mut() {
+                        meta.status = ExternalStatus::Cancelled;
+                    }
+                    self.recover_queue(None);
+                    self.save()?;
+                    if self.has_remote_session() {
+                        self.state.cli_mut().notice =
+                            "Cancelled. Send a message to reconnect.".into();
+                    } else {
+                        self.offer_continuation();
+                    }
+                    return Ok(None);
+                }
                 self.state.cli_mut().notice = match other {
                     Ok(Err(err)) => err.to_string(),
                     _ => DISCONNECTED.into(),
@@ -2677,6 +3000,7 @@ impl App {
                 return Err(err);
             }
         } else {
+            self.state.cli_mut().mcp_signatures = None;
             self.recover_queue(None);
         }
         Ok(Some(outcome))
@@ -2717,7 +3041,10 @@ impl App {
             .meta
             .external
             .as_mut()?;
-        meta.status = format!("{:?}", outcome.status).to_lowercase();
+        meta.status = ExternalStatus::from(&outcome.status);
+        if meta.status != ExternalStatus::Cancelled {
+            meta.prompt_digest = None;
+        }
         if meta.identity.profile == CODE
             && let Some(id) = &outcome.artifact
             && !id.is_empty()
@@ -2737,7 +3064,11 @@ impl App {
         if let Some(usage) = &outcome.usage {
             meta.last_usage.get_or_insert_default().update(usage);
         }
-        meta.last_tools = cli.tools.iter().map(|row| row.label.clone()).collect();
+        let start = cli.tools.len().saturating_sub(TOOL_LIMIT);
+        meta.last_tools = cli.tools[start..]
+            .iter()
+            .map(|row| row.label.clone())
+            .collect();
         preview
     }
 
@@ -2827,6 +3158,8 @@ impl App {
             } else {
                 "Ready   Enter to review and apply · Esc later"
             }
+        } else if self.cancelled_session() && self.needs_open() {
+            "Cancelled"
         } else if history {
             "History only"
         } else if self.live().is_ok_and(Session::is_closed) {
@@ -2861,10 +3194,13 @@ impl App {
         if !reviewing && !cli.notice.is_empty() {
             notice.push_str("   ");
             notice.push_str(&visible(&cli.notice));
+        } else if !reviewing && history {
+            notice.push_str("   ");
+            notice.push_str(cli.connection.unavailable());
         } else if !reviewing
             && self.profile() == CODE
             && let Some(meta) = &self.state.session.meta.external
-            && meta.status == "idle"
+            && meta.status == ExternalStatus::Idle
         {
             let options = &meta.identity.options;
             if cli
@@ -2946,8 +3282,8 @@ impl App {
 mod tests {
     use super::{
         ALLOWANCE_UNAVAILABLE, AgentChoice, App, AppServices, COMPACT_UNAVAILABLE, COMPACTING,
-        CONTROL_BUSY, Command, ConnectionState, DISCONNECTED, EDIT_HINT, Project, Reopen,
-        TOOL_LIMIT, Tabs, Usage, agent_picker, model_picker, usage_summary,
+        CONTROL_BUSY, Command, ConnectionState, DISCONNECTED, EDIT_HINT, HISTORY_ONLY, Launch,
+        Project, Reopen, TOOL_LIMIT, Tabs, Usage, agent_picker, model_picker, usage_summary,
     };
     use crate::app::shell::ShellEvent;
     use crate::components::permissions_picker::{PermissionEntry, RuleLayer};
@@ -2957,7 +3293,7 @@ mod tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
     use maki_agent::CancelToken;
     use maki_agent::command::{CommandScope, CustomCommand};
-    use maki_agent::external::{Event as AgentEvent, Progress, SessionError};
+    use maki_agent::external::{Event as AgentEvent, Progress, Session, SessionError};
     use maki_agent::permissions::PermissionManager;
     use maki_agent::tools::ToolRegistry;
     use maki_config::project::{self, TrustMode};
@@ -3370,7 +3706,7 @@ maki.agent.register({
         let saved = AppSession::load_claimed(&tab.state.claim, &storage).unwrap();
         let meta = saved.meta.external.unwrap();
         assert_eq!(meta.identity.model.as_deref(), Some(model));
-        assert_eq!(meta.status, status);
+        assert_eq!(meta.status.as_str(), status);
         tabs.shutdown().await.unwrap();
     }
 
@@ -3640,6 +3976,36 @@ maki.agent.register({
         tabs.shutdown().await.unwrap();
     }
 
+    #[test_case(true; "compact")]
+    #[test_case(false; "usage")]
+    #[tokio::test]
+    async fn cancelled_control_can_continue_when_cli_stops(compact: bool) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.focused_app();
+        tab.send("first".into()).unwrap();
+        tab.next().await.unwrap().unwrap();
+        let (session, mut driver, _closed) = Session::channel(tab.state.session.id);
+        let turn = if compact {
+            session.compact(String::new())
+        } else {
+            session.usage()
+        }
+        .unwrap();
+        tab.state.cli_mut().turn = Some(turn);
+        driver
+            .prompts
+            .try_recv()
+            .unwrap()
+            .result
+            .send(Err(SessionError::Cancelled))
+            .unwrap();
+        tab.next().await.unwrap();
+        assert!(tab.needs_open());
+        assert!(tab.pending_handoff().unwrap().contains("first"));
+        assert_eq!(tab.state.session.messages().len(), 2);
+        tabs.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn pending_commands_do_not_follow_focus() {
         let (_host, _dir, mut tabs) = echo_tabs().await;
@@ -3660,11 +4026,12 @@ maki.agent.register({
         let open = |tabs: &mut Tabs| {
             let session = OpenSession::fresh("", dir.path().to_str().unwrap(), &storage);
             let id = session.session.id;
-            tabs.open_history(
+            tabs.push_external(App::history_tab(
                 session,
                 &AppServices::from_host(&host, &storage, &UiConfig::default(), 100, Vec::new()),
                 &permissions,
-            );
+                None,
+            ));
             id
         };
         let origin = open(&mut tabs);
@@ -3737,6 +4104,99 @@ maki.agent.register({
         assert_eq!(tab.status_bar.flash_text(), Some(cause));
         assert_eq!(tab.input_box.buffer.value(), DRAFT);
         assert!(tab.state.session.messages().is_empty());
+        tabs.shutdown().await.unwrap();
+    }
+
+    async fn reopened_tabs(
+        source: &str,
+        profile: &str,
+        interrupted: bool,
+    ) -> (PluginHost, TempDir, Tabs) {
+        let (host, _dir, mut tabs) = fixture_tabs(source, &[profile]).await;
+        let tab = tabs.focused_app();
+        tab.send(if interrupted { "disconnect" } else { "first" }.into())
+            .unwrap();
+        assert_eq!(tab.next().await.is_err(), interrupted);
+        tab.test_meta().remote_id = Some("saved".into());
+        let saved = tab.open_session();
+        let project = Project {
+            services: &AppServices::from_host(
+                &host,
+                &tab.storage,
+                &UiConfig::default(),
+                100,
+                Vec::new(),
+            ),
+            agents: host.event_handle().external_agents().await.unwrap(),
+            permissions: tab.permissions.clone(),
+            config: &Default::default(),
+            max_log_bytes: 0,
+            timeouts: Default::default(),
+            policy: &ModelPolicy::default(),
+        };
+        tabs.shutdown().await.unwrap();
+        let restored = project
+            .open(
+                saved,
+                "echo",
+                profile,
+                CancelToken::none(),
+                Launch::Interactive(None),
+            )
+            .await
+            .unwrap();
+        let mut tabs = Tabs::default();
+        tabs.push_external(restored);
+        (host, _dir, tabs)
+    }
+
+    #[test_case(true; "verified_recovery")]
+    #[test_case(false; "completed_only")]
+    #[tokio::test]
+    async fn interrupted_resume_requires_opt_in_and_never_resends(enabled: bool) {
+        let source = editable_echo()
+            .replace("maki.agent.register({", "local spec = {")
+            .replace("})\n", "}\n");
+        let source = format!("{source}\nspec.resume_build = spec.open\nspec.resume_interrupted = {enabled}\nmaki.agent.register(spec)")
+            .replace("open = function()", "open = function(_, opts) assert(opts.interrupted_prompt == (opts.resume_id and 'disconnect' or nil))")
+            .replace("options = { model", "remote_id = opts.resume_id, options = { model");
+        let (_host, _dir, mut tabs) = reopened_tabs(&source, "code", true).await;
+        let tab = tabs.focused_app();
+        assert_eq!(tab.is_cli_history(), !enabled);
+        assert!(tab.state.cli().turn.is_none());
+        assert_eq!(tab.test_meta().status, super::ExternalStatus::Interrupted);
+        assert_eq!(tab.state.session.messages().len(), 1);
+        if enabled {
+            assert_eq!(tab.state.cli().notice, super::RECOVERED);
+            tab.send("followup".into()).unwrap();
+            assert_eq!(tab.next().await.unwrap().unwrap().text, "followup");
+            assert_eq!(tab.test_meta().status, super::ExternalStatus::Completed);
+        }
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("read", "resume"; "plan")]
+    #[test_case("code", "resume_build"; "build")]
+    #[tokio::test]
+    async fn failed_reconnect_keeps_the_reason_and_draft(profile: &str, callback: &str) {
+        const DRAFT: &str = "continue";
+        const REASON: &str = "Saved session changed";
+        let source = editable_echo().replace(
+            "open = function()",
+            &format!(
+                r#"{callback} = function() return nil, "{REASON}\27\nprivate details" end,
+                open = function()"#
+            ),
+        );
+        let (_host, _dir, mut tabs) = reopened_tabs(&source, profile, false).await;
+        assert!(tabs.focused_app().is_cli_history());
+        tabs.notice("Another notice".into());
+        paste_and_enter(&mut tabs, DRAFT);
+        let tab = tabs.focused_app();
+        let message = format!("{REASON}. {HISTORY_ONLY}");
+        assert_eq!(tab.status_bar.flash_text(), Some(message.as_str()));
+        assert_eq!(tab.input_box.buffer.value(), DRAFT);
+        assert_eq!(tab.state.session.messages().len(), 2);
         tabs.shutdown().await.unwrap();
     }
 
@@ -3848,12 +4308,36 @@ maki.agent.register({
         tabs.shutdown().await.unwrap();
     }
 
-    #[test_case(true; "blank_tab")]
-    #[test_case(false; "plugin_unavailable")]
+    #[test_case(true, None; "blank_tab")]
+    #[test_case(false, None; "plugin_unavailable")]
+    #[test_case(true, Some(false); "cleared_continuation")]
+    #[test_case(true, Some(true); "pending_continuation")]
     #[tokio::test]
-    async fn reload_keeps_another_tabs_draft_without_submitting_it(available: bool) {
+    async fn reload_keeps_another_tabs_draft_without_submitting_it(
+        available: bool,
+        attached: Option<bool>,
+    ) {
         const DRAFT: &str = "unfinished\nsecond line";
         let (host, _dir, mut tabs) = fixture_tabs(ECHO, &["read", "read"]).await;
+        if let Some(attached) = attached {
+            let tab = tabs.focused_app();
+            tab.send("first".into()).unwrap();
+            tab.next().await.unwrap().unwrap();
+            tab.test_meta().status = super::ExternalStatus::Cancelled;
+            tab.state
+                .cli_mut()
+                .connection
+                .take()
+                .unwrap()
+                .shutdown()
+                .await
+                .unwrap();
+            tab.state.cli_mut().connection = ConnectionState::Continuation(super::CONTINUE.into());
+            tab.offer_continuation();
+            if !attached {
+                tab.clear_handoff();
+            }
+        }
         tabs.input(Event::Paste(DRAFT.into()));
         let tab = tabs.focused_app();
         let project = Project {
@@ -3880,8 +4364,9 @@ maki.agent.register({
         let saved = Reopen::capture(&tabs);
         tabs.shutdown().await.unwrap();
         let mut restored = Tabs::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         saved
-            .restore(&mut restored, &project, &CancelToken::none())
+            .restore(&mut restored, &project, &CancelToken::none(), &mut terminal)
             .await
             .unwrap();
         assert!(restored.focused_app().input_box.is_empty());
@@ -3889,8 +4374,10 @@ maki.agent.register({
         let tab = restored.focused_app();
         assert_eq!(tab.input_box.buffer.value(), DRAFT);
         assert_eq!(tab.input_box.buffer.cursor_byte(), DRAFT.len());
-        assert_eq!(tab.is_cli_history(), !available);
-        assert!(tab.state.session.messages().is_empty());
+        assert_eq!(tab.is_cli_history(), !available || attached.is_some());
+        assert_eq!(tab.needs_open(), available);
+        assert_eq!(tab.pending_handoff().is_some(), attached == Some(true));
+        assert_eq!(tab.state.session.messages().is_empty(), attached.is_none());
         assert!(tab.state.cli().turn.is_none());
         restored.shutdown().await.unwrap();
     }
@@ -4133,7 +4620,7 @@ maki.agent.register({
         assert!(tab.queue.is_empty());
         assert_eq!(tab.state.session.messages().len(), messages);
         if first == "disconnect" {
-            assert_eq!(tab.test_meta().status, "interrupted");
+            assert_eq!(tab.test_meta().status, super::ExternalStatus::Interrupted);
         }
         assert_eq!(tab.input_box.buffer.value(), "second\nthird\ndraft");
         for key in [KeyCode::Left, KeyCode::Backspace, KeyCode::Enter] {
@@ -4229,7 +4716,23 @@ maki.agent.register({
           assert(turn:emit(call))
           return result, err
         end
-        if path == "parallel" then
+        assert(not pcall(turn.emit, turn, {kind="tool", id="bad", title="read", state="in_progress", locations={true}}))
+        assert(not turn:project_tool("bad", "read", {path="visible.txt"}))
+        if path == "auto" then
+          assert(turn:emit({kind="compaction", active=false}))
+          path = "2"
+        end
+        if tonumber(path) then
+          local reads = 0
+          local args = {path=ctx.cwd .. "/src/visible.txt", limit=1}
+          for i = 1, tonumber(path) do
+            local result, err = run(tostring(i), "read", args)
+            assert(result, tostring(i) .. ": " .. tostring(err))
+            if result:find("local guidance", 1, true) then reads += 1 end
+          end
+          assert(not run("1", "read", args))
+          return {status="completed", text=tostring(reads)}
+        elseif path == "parallel" then
           local function bash(id)
             return function()
               return assert(run(id, "bash", {command="printf " .. id}))
@@ -4242,6 +4745,7 @@ maki.agent.register({
         end
         return { status = "completed", text = "done" }
       end,
+      compact = function() return {status="completed", text=""} end,
       close = function() return true end,
       cancel = function() return true end,
     }
@@ -4254,6 +4758,42 @@ maki.agent.register({
         let mut ui = UiConfig::default();
         ui.tool_output_lines.read = 1;
         fixture_tabs_with(host, PLUGIN, &["code"], &ui).await
+    }
+
+    #[tokio::test]
+    async fn long_project_turn_shows_every_call_and_attaches_instructions_once() {
+        const CALLS: usize = 300;
+        let (_host, dir, mut tabs) = project_tabs().await;
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("AGENTS.md"), "local guidance").unwrap();
+        fs::write(src.join("visible.txt"), "hello").unwrap();
+        let tab = tabs.focused_app();
+        tab.send(CALLS.to_string()).unwrap();
+        while tab.next().await.unwrap().is_none() {}
+        let chat = &tab.chats[0];
+        assert_eq!(chat.message_count(), CALLS + 2);
+        for i in 1..=CALLS {
+            let row = chat.message_at(i).unwrap();
+            assert!(row.tool_output.is_some(), "missing result for call {i}");
+        }
+        assert_eq!(chat.messages_panel.last_message_text(), "1");
+        assert_eq!(tab.test_meta().last_tools.len(), TOOL_LIMIT);
+        for (command, expected) in [("2", "0"), ("auto", "1"), ("2", "0"), ("manual", "1")] {
+            let prompt = if command == "manual" {
+                tab.compact(String::new()).unwrap();
+                while tab.state.cli().turn.is_some() {
+                    tab.next().await.unwrap();
+                }
+                "2"
+            } else {
+                command
+            };
+            tab.send(prompt.to_owned()).unwrap();
+            while tab.next().await.unwrap().is_none() {}
+            assert_eq!(tab.chats[0].messages_panel.last_message_text(), expected);
+        }
+        tabs.shutdown().await.unwrap();
     }
 
     #[test_case(true, ToolStatus::Success, "read  completed"; "rendered")]

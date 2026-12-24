@@ -10,13 +10,14 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use maki_pack::approvals::Entry;
+use maki_pack::approvals::{ApprovalKey, Approvals, Entry};
 use maki_storage::blocking;
 
 use crate::error::PluginError;
 use crate::loader::is_bundled;
 use crate::plugin_permissions::{
-    Permission, Requested, load_requested_permissions, requested_permissions_from_text,
+    Permission, PluginPermissions, Requested, load_requested_permissions,
+    requested_permissions_from_text,
 };
 
 const REVIEW_REVISION_LEN: usize = 12;
@@ -82,9 +83,12 @@ pub fn site_dir() -> Result<PathBuf, std::io::Error> {
 pub enum Origin {
     /// The user put the files under `pack/<group>/`. Trusted like `init.lua`.
     Manual,
+    Bundled,
     /// Maki cloned it from this source. The source is part of the approval key,
     /// so re-pointing a name at another repository does not inherit its grants.
-    Fetched { src: String },
+    Fetched {
+        src: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -128,11 +132,11 @@ pub fn approvals_path() -> Option<PathBuf> {
 /// An unreadable store yields no approvals rather than a default-open one. The
 /// failure mode is then a package that loads with nothing granted, which is
 /// visible and recoverable, instead of one that loads with everything granted.
-pub fn read_approvals() -> maki_pack::approvals::Approvals {
+pub fn read_approvals() -> Approvals {
     try_read_approvals().unwrap_or_default()
 }
 
-fn read_approvals_file(path: &Path) -> Option<maki_pack::approvals::Approvals> {
+fn read_approvals_file(path: &Path) -> Option<Approvals> {
     read_json(path, "pack approvals")
 }
 
@@ -140,10 +144,10 @@ fn read_approvals_file(path: &Path) -> Option<maki_pack::approvals::Approvals> {
 ///
 /// Granting is the caller's decision to make: approving on top of a store that
 /// failed to parse would write back a file missing everyone else's entries.
-fn try_read_approvals() -> Option<maki_pack::approvals::Approvals> {
+fn try_read_approvals() -> Option<Approvals> {
     match approvals_path() {
         Some(path) => read_approvals_file(&path),
-        None => Some(maki_pack::approvals::Approvals::default()),
+        None => Some(Approvals::default()),
     }
 }
 
@@ -152,10 +156,12 @@ fn try_read_approvals() -> Option<maki_pack::approvals::Approvals> {
 ///
 /// The whole point of `Origin`: a fetched package's own manifest is a request,
 /// and a request is not a grant.
-pub fn effective_grant(
-    pkg: &DiscoveredPackage,
-) -> (crate::plugin_permissions::PluginPermissions, Vec<String>) {
-    granted(pkg, &read_approvals())
+pub fn effective_grant(pkg: &DiscoveredPackage) -> (PluginPermissions, Vec<String>) {
+    match try_read_approvals() {
+        Some(approvals) => granted(pkg, &approvals),
+        None if matches!(pkg.origin, Origin::Bundled) => (PluginPermissions::denied(), Vec::new()),
+        None => granted(pkg, &Approvals::default()),
+    }
 }
 
 /// The rule itself, with the store passed in.
@@ -163,17 +169,28 @@ pub fn effective_grant(
 /// Separated from the disk read so it can be tested against a store built in
 /// the test rather than against whatever the person running the tests happens
 /// to have approved.
-pub fn granted(
-    pkg: &DiscoveredPackage,
-    approvals: &maki_pack::approvals::Approvals,
-) -> (crate::plugin_permissions::PluginPermissions, Vec<String>) {
+pub fn granted(pkg: &DiscoveredPackage, approvals: &Approvals) -> (PluginPermissions, Vec<String>) {
     match &pkg.origin {
         Origin::Manual => (
             pkg.requested.clone().granted(),
             pkg.requested.providers().to_vec(),
         ),
+        Origin::Bundled => {
+            let key = ApprovalKey::new(format!("@bundle/{}", pkg.name), "installed");
+            let ceiling = approvals
+                .get(&key)
+                .map(Entry::permissions)
+                .or_else(|| approvals.permission_ceiling(&pkg.name));
+            let grant = match ceiling {
+                Some(names) => pkg.requested.intersect(&PluginPermissions::from_approved(
+                    names.iter().map(String::as_str),
+                )),
+                None => pkg.requested.clone().granted(),
+            };
+            (grant, Vec::new())
+        }
         Origin::Fetched { src } => {
-            let key = maki_pack::approvals::ApprovalKey::new(pkg.name.clone(), src);
+            let key = ApprovalKey::new(pkg.name.clone(), src);
             let approved = approvals.get(&key);
             let permissions = crate::plugin_permissions::PluginPermissions::from_approved(
                 approved
@@ -1623,7 +1640,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use maki_pack::approvals::Entry;
+    use maki_pack::approvals::{ApprovalKey, Approvals, Entry};
     use test_case::test_case;
 
     use crate::error::PluginError;
@@ -1749,6 +1766,26 @@ mod tests {
             );
         }
         assert_eq!(takeovers, ["greenpt".to_owned()]);
+    }
+
+    #[test]
+    fn bundled_grants_keep_managed_restrictions_until_explicit_consent() {
+        let pkg = greedy("acp", Origin::Bundled);
+        let mut approvals = Approvals::default();
+        let key = ApprovalKey::new("acp", "/previous");
+        let run = |store: &Approvals| granted(&pkg, store).0.is_allowed(Permission::Run);
+        assert!(run(&approvals));
+        approvals.approve(&key, vec!["fs_read".into()], None, vec![]);
+        assert!(!run(&approvals));
+        approvals.approve(
+            &ApprovalKey::new("@bundle/acp", "installed"),
+            vec!["run".into()],
+            None,
+            vec![],
+        );
+        assert!(run(&approvals));
+        assert_eq!(approvals.get(&key).unwrap().permissions(), ["fs_read"]);
+        assert!(granted(&pkg, &approvals).1.is_empty());
     }
 
     /// The negative half of the pair above, and the defect this exists to

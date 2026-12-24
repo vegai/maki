@@ -445,7 +445,7 @@ pub enum MoveOutcome {
 /// plugin environment while a tool call is still running.
 pub enum Request {
     ReviewExternal(Box<ReviewRequest>),
-    ExternalAgents(oneshot::Sender<Vec<Descriptor>>),
+    ExternalAgents(oneshot::Sender<Option<Vec<Descriptor>>>),
     RefreshCatalogs(oneshot::Sender<(Vec<Descriptor>, Vec<String>)>),
     ModelAlias {
         spec: String,
@@ -1905,6 +1905,9 @@ impl ModuleLoader {
             });
         if !normalized.starts_with(dir) {
             return Err(sandbox_escape(modname));
+        }
+        if let Some(bundle) = dir.parent().and_then(crate::bundle::pinned) {
+            return Ok(bundle.module(&normalized));
         }
         // External packages are downloaded, and git carries symlinks, so the
         // lexical fold above is not enough: a link inside the package can still
@@ -6121,7 +6124,7 @@ pub fn spawn(
                                     biased;
                                     _ = reply.closed() => {}
                                     warnings = crate::api::model::refresh_catalogs(&lua) => {
-                                        let _ = reply.send((external::list(&lua), warnings));
+                                        let _ = reply.send((external::list(&lua).unwrap_or_default(), warnings));
                                     }
                                 }
                             });

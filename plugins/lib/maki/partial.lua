@@ -7,7 +7,7 @@ local M = {}
 local TIMEOUT_REASON = "timeout"
 local TIMED_OUT_ANNOTATION = "timed out"
 local STOPPED_REASON = "stopped"
-local CANCELLED_FMT = "[cancelled by user after %s, %s]"
+local CANCELLED_FMT = "[cancelled after %s, %s]"
 local STOPPED_FMT = "[stopped by task_stop after %s, %s]"
 local TIMEOUT_FMT = "[timed out after %ds, %s]"
 -- Never claim output the model cannot see above the marker: it would go

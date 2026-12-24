@@ -1,4 +1,5 @@
 use maki_agent::AgentEvent;
+use maki_agent::external::MAX_TOOL_ID_BYTES;
 use maki_storage::id::MakiId;
 
 use super::{App, TOOL_LABEL_LIMIT, TOOL_LIMIT};
@@ -6,7 +7,6 @@ use crate::components::ToolStatus;
 use crate::components::messages::MessagesPanel;
 
 const MAX_LOCATIONS: usize = 32;
-const MAX_ID_BYTES: usize = 16 * 1024;
 const UNCONFIRMED: &str = "unconfirmed";
 const SEPARATOR: &str = "  ";
 
@@ -123,7 +123,7 @@ impl App {
         state: &str,
         locations: Option<Vec<String>>,
     ) {
-        if id.is_empty() || id.len() > MAX_ID_BYTES {
+        if id.is_empty() || id.len() > MAX_TOOL_ID_BYTES {
             return;
         }
         let messages = &mut self.chats[0].messages_panel;
@@ -131,13 +131,19 @@ impl App {
         let index = if let Some(index) = cli.tools.iter().position(|row| row.remote == id) {
             index
         } else {
-            let index = cli.tools.len();
-            if index >= TOOL_LIMIT {
-                return;
-            }
             let key = key.to_string();
             messages.tool_pending(key.clone(), cli.tool_source());
-            self.state.cli_mut().tools.push(ToolRow {
+            let tools = &mut self.state.cli_mut().tools;
+            // Keep active rows addressable. Finished rows stay in the messages panel.
+            if tools.len() >= TOOL_LIMIT
+                && let Some(old) = tools
+                    .iter()
+                    .position(|row| matches!(row.status, ToolStatus::Success | ToolStatus::Error))
+            {
+                tools.remove(old);
+            }
+            let index = tools.len();
+            tools.push(ToolRow {
                 remote: id,
                 key,
                 label: String::new(),

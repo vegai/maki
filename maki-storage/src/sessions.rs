@@ -473,6 +473,38 @@ impl ExternalUsage {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalStatus {
+    #[default]
+    Idle,
+    Imported,
+    Completed,
+    Interrupted,
+    Cancelled,
+    Failed,
+    Refused,
+    Limited,
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+impl ExternalStatus {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Idle => "idle",
+            Self::Imported => "imported",
+            Self::Completed => "completed",
+            Self::Interrupted => "interrupted",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Refused => "refused",
+            Self::Limited => "limited",
+            Self::Unknown(value) => value,
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExternalMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -483,7 +515,9 @@ pub struct ExternalMeta {
     pub last_tools: Vec<String>,
     pub identity: ExternalIdentity,
     pub project: String,
-    pub status: String,
+    pub status: ExternalStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1758,7 +1792,8 @@ where
     // Each append ends with metadata. A torn tail invalidates the previous turn's resume ID.
     if !ends_with_meta && let Some(saved) = &mut meta.external {
         saved.remote_id = None;
-        saved.status = "interrupted".into();
+        saved.status = ExternalStatus::Interrupted;
+        saved.prompt_digest = None;
     }
     rekey_bare_usage(&model, &mut usage_by_spec, usage_by_model);
 
@@ -3055,10 +3090,11 @@ mod tests {
         next_epoch, update_cwd_index, write_full_session,
     };
     use super::{
-        ArchiveWindow, EXTERNAL_LOG_FORMAT, ExternalIdentity, ExternalMeta, HistorySnapshot,
-        LOG_FORMAT_VERSION, NATIVE_LOG_FORMAT, NEWER_LOG_FORMAT, OLDEST_LOG_FORMAT_VERSION,
-        SCAN_CACHE_FILE, Session, SessionClaim, SessionError, SessionLog, SessionMeta,
-        StorageError, StoredWriters, TitleSource, check_log_format, scan_usage,
+        ArchiveWindow, EXTERNAL_LOG_FORMAT, ExternalIdentity, ExternalMeta, ExternalStatus,
+        HistorySnapshot, LOG_FORMAT_VERSION, NATIVE_LOG_FORMAT, NEWER_LOG_FORMAT,
+        OLDEST_LOG_FORMAT_VERSION, SCAN_CACHE_FILE, Session, SessionClaim, SessionError,
+        SessionLog, SessionMeta, StorageError, StoredWriters, TitleSource, check_log_format,
+        scan_usage,
     };
     use crate::StateDir;
     use crate::frame::PromptFacts;
@@ -3779,6 +3815,14 @@ mod tests {
         let fork_plan = PathBuf::from(forked.meta.plan_path.unwrap());
         assert_ne!(fork_plan, original_plan);
         assert_eq!(fs::read_to_string(&fork_plan).ok().as_deref(), plan);
+    }
+
+    #[test]
+    fn future_cli_status_remains_history_and_roundtrips() {
+        let wire = r#""future_state""#;
+        let status: ExternalStatus = serde_json::from_str(wire).unwrap();
+        assert_eq!(status, ExternalStatus::Unknown("future_state".into()));
+        assert_eq!(serde_json::to_string(&status).unwrap(), wire);
     }
 
     #[test]
@@ -5366,7 +5410,7 @@ mod tests {
                 ..Default::default()
             },
             project: cwd.into(),
-            status: "completed".into(),
+            status: ExternalStatus::Completed,
             remote_id: Some("local-only".into()),
             ..Default::default()
         }
@@ -5450,7 +5494,7 @@ mod tests {
         assert_eq!(loaded.messages().first(), session.messages().first());
         let meta = loaded.meta.external.unwrap();
         assert_eq!(meta.remote_id, None);
-        assert_eq!(meta.status, "interrupted");
+        assert_eq!(meta.status, ExternalStatus::Interrupted);
     }
 
     #[test_case(true; "external")]

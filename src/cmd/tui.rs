@@ -142,7 +142,11 @@ struct Launch<'a> {
     interaction: Interaction,
 }
 
-pub(super) type LoadedHost = (PluginHost, Config, Vec<String>);
+pub(super) struct LoadedHost {
+    pub(super) plugin_host: PluginHost,
+    pub(super) config: Config,
+    pub(super) warnings: Vec<String>,
+}
 
 pub(super) fn session_permissions(
     host: &PluginHost,
@@ -180,6 +184,7 @@ async fn load_host(
             super::BuiltinFailure::Fatal
         },
         launch.interaction,
+        cli.print && cli.model.is_none() && cli.agent.is_none(),
         |host, names, warnings| {
             warnings.extend(trust.warning.clone());
             let loaded = load_config(
@@ -195,7 +200,11 @@ async fn load_host(
     )
     .await?;
 
-    Ok((plugin_host, config, warnings))
+    Ok(LoadedHost {
+        plugin_host,
+        config,
+        warnings,
+    })
 }
 
 async fn reload_trusted_host(
@@ -203,7 +212,7 @@ async fn reload_trusted_host(
     trust: &ProjectDecision,
     mut host: LoadedHost,
 ) -> Result<LoadedHost> {
-    host.0.begin_shutdown();
+    host.plugin_host.begin_shutdown();
     ToolRegistry::global().clear_lua();
     drop(host);
     load_env_files(&trust.project_config);
@@ -218,7 +227,11 @@ async fn native_stack(
     session_model: Option<&str>,
 ) -> Result<(Stack, Vec<String>)> {
     let cli = &launch.cli;
-    let (plugin_host, mut config, mut warnings) = loaded;
+    let LoadedHost {
+        plugin_host,
+        mut config,
+        mut warnings,
+    } = loaded;
     let commands = discover_commands(cli.no_commands, launch.cwd);
 
     setup::remember_thinking(&mut config.session_defaults, launch.storage);
@@ -333,7 +346,7 @@ async fn rebuild_host(
     let mut host = load_host(launch, trust, Some(config)).await?;
     if let Some(report) = pack_report {
         let changes = report.changed().then(|| report.summary());
-        host.2
+        host.warnings
             .splice(..0, changes.into_iter().chain(report.failures));
     }
     Ok(host)
@@ -347,7 +360,11 @@ enum StartupModel {
 }
 
 async fn startup_model(
-    (host, config, _): &LoadedHost,
+    LoadedHost {
+        plugin_host,
+        config,
+        ..
+    }: &LoadedHost,
     launch: &Launch<'_>,
     project: &ProjectConfig,
     saved: Option<&str>,
@@ -356,7 +373,7 @@ async fn startup_model(
     let policy = &config.provider.model_policy;
     let default = config.provider.default_model.as_deref();
     if let Some(spec) = saved {
-        if let Some(selector) = host.event_handle().model_alias(spec, false).await? {
+        if let Some(selector) = plugin_host.event_handle().model_alias(spec, false).await? {
             return Ok(StartupModel::External(selector));
         }
         // Only resolve here if a saved native model could preempt a CLI default or picker.
@@ -377,17 +394,17 @@ async fn startup_model(
     if !allow_picker {
         return Ok(StartupModel::Native(None));
     }
-    let agents = host.event_handle().external_agents().await?;
+    let agents = plugin_host.event_handle().external_agents().await?;
     if !agents.iter().any(|a| a.model_spec(policy).is_some())
         || !startup_model_specs(launch.storage, policy).is_empty()
     {
         return Ok(StartupModel::Native(None));
     }
     let picked = choose_initial_model(
-        &host.event_handle(),
+        &plugin_host.event_handle(),
         &agents,
         policy,
-        &session_permissions(host, config, launch.cwd, project),
+        &session_permissions(plugin_host, config, launch.cwd, project),
         launch.storage,
         config.storage.max_log_bytes,
         &config.ui,
@@ -397,15 +414,21 @@ async fn startup_model(
 }
 
 async fn checked_agents(
-    (host, config, warnings): &mut LoadedHost,
+    loaded: &mut LoadedHost,
     spec: Option<&str>,
     tab: &OpenSession,
 ) -> Result<Option<Vec<Descriptor>>> {
-    for warning in warnings.drain(..) {
+    for warning in loaded.warnings.drain(..) {
         eprintln!("warning: {warning}");
     }
-    let agents = host.event_handle().external_agents().await?;
-    let policy = &config.provider.model_policy;
+    let agents = loaded
+        .plugin_host
+        .event_handle()
+        .permitted_external_agents()
+        .await?;
+    let policy = &loaded.config.provider.model_policy;
+    let restricted = agents.is_none() || policy.is_restrictive();
+    let agents = agents.unwrap_or_default();
     let unavailable =
         spec.filter(|&spec| !agents.iter().any(|agent| agent.matches_model(policy, spec)));
     if tab.session.meta.external.is_some()
@@ -417,9 +440,23 @@ async fn checked_agents(
         return Ok(None);
     }
     if let Some(spec) = unavailable {
-        bail!("external model {spec} unavailable or blocked by model policy");
+        if restricted {
+            bail!(
+                "Model policy blocks CLI model {spec}. Check allowed_models and excluded_models."
+            );
+        }
+        bail!(
+            "CLI model {spec} is unavailable. Run `maki models` and choose a listed model with -m."
+        );
     }
     Ok(Some(agents))
+}
+
+fn start_diagnostics(config: &Config, trust: &ProjectDecision) {
+    setup::init_logging(&config.storage, trust.project_config.config_root());
+    setup::init_telemetry(&config.telemetry);
+    setup::install_panic_log_hook();
+    setup::warn_ignored_provider_fields();
 }
 
 pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
@@ -464,7 +501,12 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
         && matches!(Owner::of(slug), Owner::Unknown)
     {
         let host = load_host(&launch, &trust, None).await?;
-        if let Some(selector) = host.0.event_handle().model_alias(model, false).await? {
+        if let Some(selector) = host
+            .plugin_host
+            .event_handle()
+            .model_alias(model, false)
+            .await?
+        {
             launch.cli.model = Some(selector);
         }
         Some(host)
@@ -472,6 +514,9 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
         None
     };
     let mut external_spec = launch.cli.take_external_model()?;
+    if launch.cli.reviewer.is_some() && external_spec.is_none() {
+        bail!("--reviewer requires an available CLI model. Check maki models --refresh");
+    }
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut resolved = resume::resolve(&launch.cli, &cwd_str, &storage, external_spec.as_deref())?;
     let mut picked = None;
@@ -496,7 +541,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
             let mut host = load_host(&launch, &trust, None).await?;
             // A trusted project may supply the key that makes a saved native
             // model available ahead of a CLI default or the initial picker.
-            if let Some(answer) = automatic_trust(&trust, &host.1) {
+            if let Some(answer) = automatic_trust(&trust, &host.config) {
                 trust = project::apply_answer(&storage, trust, answer);
                 host = reload_trusted_host(&launch, &trust, host).await?;
             }
@@ -524,7 +569,10 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     }
     let cli = &launch.cli;
     let mut external = Default::default();
-    let mut host = if let Some(name) = resolved.external_agent(cli)? {
+    let first_agent = resolved.external_agent(cli)?;
+    let starts_native = first_agent.is_none();
+    let mut host = if let Some(name) = first_agent {
+        let start_type = resolved.start_type;
         let tab = resolved.into_session("", &cwd_str);
         if super::external::history_only(&tab, cli, interactive, &cwd_str)? {
             return super::external::history(tab, cli);
@@ -541,7 +589,7 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
         else {
             return super::external::history(tab, cli);
         };
-        let config = &startup.1;
+        let config = &startup.config;
         let answer = automatic_trust(&trust, config).or_else(|| {
             if interactive
                 && config.trust.prompt
@@ -578,6 +626,9 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
             };
             agents = reloaded;
         }
+        start_diagnostics(&startup.config, &trust);
+        setup::report_session_start(start_type, Some(&tab.session.id));
+        tracing::info!(agent = %name, "starting CLI session");
         let profile = cli
             .agent_profile
             .clone()
@@ -599,8 +650,12 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
             initial: read_initial_prompt(cli.initial_prompt.clone())?,
         };
         loop {
-            let permissions =
-                session_permissions(&startup.0, &startup.1, &cwd, &trust.project_config);
+            let permissions = session_permissions(
+                &startup.plugin_host,
+                &startup.config,
+                &cwd,
+                &trust.project_config,
+            );
             permissions.set_cwd(env::current_dir().context("resolve session directory")?);
             match super::external::run(cli, &mut startup, agents, selection, &storage, permissions)
                 .await?
@@ -622,15 +677,15 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
                     }
                     startup = rebuild_host(
                         &launch,
-                        startup.0,
-                        startup.1,
+                        startup.plugin_host,
+                        startup.config,
                         &mut teardown,
                         &trust,
                         was_trusted,
                         pack,
                     )
                     .await?;
-                    agents = startup.0.event_handle().external_agents().await?;
+                    agents = startup.plugin_host.event_handle().external_agents().await?;
                     selection = Selection::Reload(tabs);
                 }
             }
@@ -644,11 +699,11 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     // the panic hook claim it, and while the process is still single-threaded.
     // Every mode settles the question here, so a policy grant reaches `-p` and
     // the SDK exactly as it reaches the UI; only the card is TUI-only.
-    let answer = automatic_trust(&trust, &host.1).or_else(|| {
+    let answer = automatic_trust(&trust, &host.config).or_else(|| {
         trust
             .state
             .unanswered()
-            .filter(|_| can_ask && host.1.trust.prompt)
+            .filter(|_| can_ask && host.config.trust.prompt)
             .map(maki_ui::ask_trust)
     });
     match answer {
@@ -659,11 +714,11 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
                 host = reload_trusted_host(&launch, &trust, host).await?;
                 saved_native = None;
             } else {
-                host.2.extend(trust.warning.clone());
+                host.warnings.extend(trust.warning.clone());
             }
         }
         // A run that cannot ask says so instead of silently dropping the files.
-        None => host.2.extend(trust.state.restricted_warning()),
+        None => host.warnings.extend(trust.state.restricted_warning()),
     }
 
     let (mut stack, startup_warnings) = native_stack(
@@ -675,10 +730,9 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
     )
     .await?;
 
-    setup::init_logging(&stack.config.storage, trust.project_config.config_root());
-    setup::init_telemetry(&stack.config.telemetry);
-    setup::install_panic_log_hook();
-    setup::warn_ignored_provider_fields();
+    if starts_native {
+        start_diagnostics(&stack.config, &trust);
+    }
 
     // Discovery runs before logging is initialized, so a package problem has
     // no log to reach either. The TUI shows these in its first generation; a
@@ -998,6 +1052,7 @@ mod tests {
             model_alias: None,
             alternate_alias: None,
             inline_review: false,
+            resume_interrupted: false,
             model_label: None,
             model_hint: None,
             task_tool: None,

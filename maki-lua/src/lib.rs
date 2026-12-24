@@ -1,6 +1,7 @@
 pub mod agent_autocmd;
 mod api;
 mod background;
+pub mod bundle;
 pub mod chunks;
 mod compact;
 pub mod docs;

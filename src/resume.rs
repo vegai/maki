@@ -367,7 +367,7 @@ mod tests {
 
     use clap::Parser;
     use maki_providers::{Message, TokenUsage};
-    use maki_storage::sessions::{ExternalIdentity, ExternalMeta, SESSIONS_DIR};
+    use maki_storage::sessions::{ExternalIdentity, ExternalMeta, ExternalStatus, SESSIONS_DIR};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -476,7 +476,7 @@ mod tests {
                     ..Default::default()
                 },
                 project: cwd.clone(),
-                status: "completed".into(),
+                status: ExternalStatus::Completed,
                 remote_id: Some("private-id".into()),
                 ..Default::default()
             });

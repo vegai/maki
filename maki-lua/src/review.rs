@@ -16,6 +16,7 @@ use serde_json::json;
 use tokio::sync::{Mutex, mpsc::unbounded_channel, oneshot};
 
 use crate::PluginPermissions;
+use tokio::task::spawn_blocking;
 
 const UNAVAILABLE: &str = "the selected import is no longer available";
 const DECLINED: &str = "import declined or unattended";
@@ -96,7 +97,12 @@ pub(crate) struct Reviewer {
 }
 
 impl Reviewer {
-    fn validate(&self, plan: &ImportPlan) -> Result<(), String> {
+    async fn validate(&self, plan: &ImportPlan) -> Result<(), String> {
+        let permissions = Arc::clone(&self.permissions);
+        let checkout = plan.checkout.clone();
+        let trusted = spawn_blocking(move || permissions.project_still_trusted(&checkout))
+            .await
+            .map_err(|_| UNAVAILABLE)?;
         self.permissions
             .check_external_tools(true, &self.registry)?;
         plan.agent.check_profile_scope(&self.permissions, CODE)?;
@@ -110,7 +116,7 @@ impl Reviewer {
             || plan.timeout.as_secs() == 0
             || plan.paths.is_empty()
             || !plan.paths.iter().all(|path| relative(path))
-            || !self.permissions.project_still_trusted(&plan.checkout)
+            || !trusted
             || self
                 .registry
                 .get(BASH_TOOL_NAME)
@@ -127,7 +133,7 @@ impl Reviewer {
         ask: oneshot::Sender<Approval>,
         cancel: CancelToken,
     ) -> Result<(), String> {
-        self.validate(&plan)?;
+        self.validate(&plan).await?;
         let plan = Arc::new(plan);
         let (answer, decision) = oneshot::channel();
         ask.send(Approval {
@@ -138,7 +144,7 @@ impl Reviewer {
         if !cancel.race(decision).await?.unwrap_or(false) {
             return Err(DECLINED.into());
         }
-        self.validate(&plan)?;
+        self.validate(&plan).await?;
         if cancel.is_cancelled() {
             return Err(DECLINED.into());
         }

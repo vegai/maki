@@ -13,7 +13,7 @@ use std::env;
 use std::future::{pending, ready};
 use std::mem;
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Once, Weak};
 use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -99,6 +99,9 @@ use ratatui::Frame;
 
 use crate::storage_writer::StorageWriter;
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
+
+static HIGHLIGHT_WARMUP: Once = Once::new();
+static UPDATE_CHECK: Once = Once::new();
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
@@ -1165,6 +1168,7 @@ impl UiDriver {
                 Err(e) => state.theme_warnings.push(format!("config ui.theme: {e}")),
             }
         }
+        HIGHLIGHT_WARMUP.call_once(|| maki_highlight::pool::spawn(crate::highlight::warmup));
 
         let input = InputReader::new().context("watch terminal input")?;
         Ok(Self {
@@ -1919,12 +1923,14 @@ pub(crate) trait Workspace {
     async fn dispatch_wake(&mut self, event: Wake) -> Result<bool> {
         match event {
             Wake::Catalogs(result) => {
-                let success = result.is_some_and(|(agents, warnings)| {
+                let warnings = result.map(|(agents, warnings)| {
                     self.update_catalog(agents);
-                    warnings.is_empty()
+                    warnings
                 });
                 for tab in &mut self.tabs().entries {
-                    tab.app_mut().model_picker.finish_refresh(success);
+                    tab.app_mut()
+                        .model_picker
+                        .finish_refresh(warnings.as_deref());
                 }
             }
             Wake::Input(Some(event)) => {
@@ -2573,11 +2579,7 @@ impl<'t> EventLoop<'t> {
             host_prompt,
         } = params;
         startup_warnings.append(&mut state.theme_warnings);
-        static PROCESS_WARMUP: std::sync::Once = std::sync::Once::new();
-        PROCESS_WARMUP.call_once(|| {
-            maki_highlight::pool::spawn(crate::highlight::warmup);
-            crate::update::spawn_check();
-        });
+        UPDATE_CHECK.call_once(crate::update::spawn_check);
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
         let (mcp_handle, mcp_config_errors) = external
@@ -2658,7 +2660,7 @@ impl<'t> EventLoop<'t> {
             let trusted = matches!(ctx.trust, TrustState::Trusted) && ctx.in_launch_project(&cwd);
             let project = ctx.cli_project(if trusted { agents } else { Vec::new() });
             reopen
-                .restore(&mut external, &project, &CancelToken::none())
+                .restore(&mut external, &project, &CancelToken::none(), terminal)
                 .await?;
         }
         if external.entries.is_empty() {
@@ -3198,7 +3200,7 @@ impl<'t> EventLoop<'t> {
                     self.tabs.entries[idx]
                         .app_mut()
                         .model_picker
-                        .finish_refresh(true);
+                        .finish_refresh(Some(&[]));
                     self.refresh_models();
                 } else if self
                     .state
@@ -3309,11 +3311,6 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Prepares a package command as a task.
-    ///
-    /// Preparation fetches over the network, and inline it would freeze drawing
-    /// and input for as long as the slowest remote takes, so the answer comes
-    /// back as a wake instead.
     fn refresh_models(&self) {
         fetch_models(
             Arc::clone(&self.ctx.available_models),
@@ -3416,7 +3413,8 @@ impl<'t> EventLoop<'t> {
             Reopen::default()
         };
         let sessions: Vec<_> = self.tabs.entries.iter().map(Runtime::id).collect();
-        if let Err(error) = self.tabs.shutdown().await {
+        let shutdown = self.tabs.shutdown().await;
+        if let Err(error) = &shutdown {
             tracing::warn!(%error, "external session shutdown failed");
             if reload {
                 exit = ExitRequest::Error;
@@ -3499,6 +3497,9 @@ impl<'t> EventLoop<'t> {
         );
         let unsaved = unsaved?;
         stored?;
+        if reload {
+            shutdown.wrap_err("Reload stopped because a CLI tab failed to close. Check running processes before restarting Maki")?;
+        }
         let resume_id = match external {
             Some((claim, cwd)) => claim.mark_latest(&cwd).unwrap_or_else(|error| {
                 warn!(%error, "could not record the focused external session");
@@ -3541,6 +3542,11 @@ impl Ui<'_> {
         }
     }
 
+    /// Prepares a package command as a task.
+    ///
+    /// Preparation fetches over the network, and inline it would freeze drawing
+    /// and input for as long as the slowest remote takes, so the answer comes
+    /// back as a wake instead.
     fn start_pack(&mut self, index: usize, command: PackCommand) {
         let app = self.tabs.entries[index].app_mut();
         if self.state.pack.is_some() {

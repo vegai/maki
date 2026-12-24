@@ -19,6 +19,7 @@ use maki_storage::id::SessionRef;
 
 use crate::model::{EXTERNAL_PREFIX, Model, ModelInfo};
 use crate::model_registry::{discovery_complete, set_known_models};
+use crate::models_cache::startup_specs;
 use crate::providers::catalog::{
     ProviderData, available_if_warm, catalog_providers_if_available, shared_catalog, try_create,
 };
@@ -232,15 +233,23 @@ pub(crate) fn retain_native_models(specs: &mut Vec<String>, policy: &ModelPolicy
 
 /// Local picker candidates before native services start. No provider, hook or network access.
 pub fn startup_model_specs(storage: &StateDir, policy: &ModelPolicy) -> Vec<String> {
-    let mut specs = registry_model_specs(|provider| {
-        plugin::startup_candidate(provider.slug).unwrap_or_else(|| {
-            env::var_os(provider.api_key_env).is_some_and(|key| !key.is_empty())
-                || load_provider_credentials(storage, provider.slug).is_some()
-                || load_tokens(storage, provider.slug).is_some()
+    let available: Vec<_> = ProviderRegistry::all()
+        .into_iter()
+        .filter(|provider| {
+            plugin::startup_candidate(provider.slug).unwrap_or_else(|| {
+                env::var_os(provider.api_key_env).is_some_and(|key| !key.is_empty())
+                    || load_provider_credentials(storage, provider.slug).is_some()
+                    || load_tokens(storage, provider.slug).is_some()
+            })
         })
-    });
+        .map(|provider| provider.slug)
+        .collect();
+    let mut specs = registry_model_specs(|provider| available.contains(&provider.slug));
     specs.extend(custom::declared_model_specs());
+    specs.extend(startup_specs(policy, available));
     retain_native_models(&mut specs, policy);
+    specs.sort_unstable();
+    specs.dedup();
     specs
 }
 

@@ -53,7 +53,7 @@ const BOOM_ERR: &str = "stub tool exploded";
 const BOOM_LINES_TOOL: &str = "boom_lines";
 const BOOM_DETAIL: &str = "while reading the second line";
 const PARTIAL_TOOL: &str = "partial";
-const PARTIAL_ERR: &str = "half the output [cancelled by user after 3s, output above is partial]";
+const PARTIAL_ERR: &str = "half the output [cancelled after 3s, output above is partial]";
 const STOPPED_TOOL: &str = "stopped";
 /// Opens with `ToolView.STOPPED_LEAD`, the way the task plugin words a
 /// subagent someone stopped on purpose.

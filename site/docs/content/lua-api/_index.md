@@ -1630,6 +1630,8 @@ Reuse the call ID for updates. If `turn.tool_locations` is true, the event
 can include `locations`, a list of project-relative paths for the live
 display. Omit the list to keep earlier locations or pass an empty list
 to clear them. Keep raw tool arguments and results out of the list.
+If `emit` returns false, Maki did not accept the event. Do not start
+a project tool for a rejected request.
 
 Set `selectable = true` to offer a read profile in the model picker.
 Only opt in after isolating launch settings and enforcing profile denials.
@@ -1648,7 +1650,9 @@ model in `options.model.current` before the first prompt. Set
 
 To delegate through the task plugin, name a tool owned by this plugin
 in `task_tool`. The task plugin adds the prompt as `task` to a fresh copy
-of the string fields in `task_args`. The tool still needs permission.
+of the string fields in `task_args`. Set `task_thinking` to accept a requested
+thinking level as `effort`. Verify it before sending the prompt.
+The tool still needs permission.
 With a code profile and a review callback, supply `task_edit_args` for
 general tasks. These replace `task_args`. Keep research tasks read-only.
 To show external token usage and a review ID in the task row, return
@@ -1705,7 +1709,13 @@ This one-off call has no turn handle. Maki closes it after the answer.
 
 Optional `resume(ctx, opts)` restores a read session by `opts.resume_id`.
 Use `resume_build(ctx, opts)` for interactive Build sessions. Verify the
-private copy, its baseline and the completed CLI session before reconnecting.
+CLI session and any private copy and baseline before reconnecting.
+Set `resume_interrupted = true` only if these callbacks can verify a
+checkpoint after a lost reply. The original turn stays interrupted.
+For an interrupted turn, `opts.interrupted_prompt` holds the last saved
+user text, when available. If Maki attached context, use
+`opts.interrupted_digest` instead. This is the lowercase SHA-256 hex
+digest of the complete prompt. Use it only to verify the local transcript.
 Return the same `remote_id` and confirmed options or fail without opening
 a new conversation. Do not replay saved messages or send a prompt.
 
@@ -5506,7 +5516,7 @@ Use `maki.agent.on_refresh` to publish the updated list in a running UI.
 
 **Parameters:**
 
-- `{callback}` (`function`) Refresh the plugin's cached model list.
+- `{callback}` (`function`) Refresh the plugin's cached model list. Return an optional diagnostic string for stderr in the CLI.
 
 **Example:**
 

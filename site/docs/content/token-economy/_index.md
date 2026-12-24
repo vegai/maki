@@ -65,7 +65,7 @@ The same line shows dimmed under the output, so you see what the model was told.
 ## CLI models
 
 Claude Code and Vibe run their own agent loops. On supported versions,
-[compact source tools](/docs/cli/#compact-source-tools) let either CLI
+[compact source tools](/docs/cli-models/#compact-source-tools) let either CLI
 ask Maki for an outline and a few lines by default. For several files,
 `code_execution` can find files with `glob`, search lines with `grep`
 and compute a result locally. Only the answer goes back to the CLI.

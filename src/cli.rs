@@ -105,6 +105,10 @@ pub struct Cli {
     #[arg(short, long)]
     pub print: bool,
 
+    /// Check a read-only reviewer or run it against a saved check file
+    #[arg(long, value_name = "check|FILE", requires_all = ["print", "model", "thinking"], conflicts_with_all = ["loaded", "agent", "exit_on_done"])]
+    pub reviewer: Option<PathBuf>,
+
     /// Attach an image to the prompt in --print mode as vision content (repeatable)
     #[arg(long = "image", value_name = "PATH")]
     pub images: Vec<PathBuf>,
@@ -257,7 +261,8 @@ pub struct Cli {
     pub effort: Option<String>,
     #[arg(long, hide = true)]
     pub json_schema: Option<String>,
-    #[arg(long, hide = true)]
+    /// Requested thinking level for --reviewer
+    #[arg(long)]
     pub thinking: Option<String>,
     #[arg(long, hide = true)]
     pub thinking_display: Option<String>,
@@ -306,27 +311,36 @@ impl Cli {
     }
 
     pub fn check_external_switch(&self) -> Result<()> {
-        if self.is_sdk_mode()
-            || !matches!(self.output_format, OutputFormat::Text)
-            || self.no_plugins
-            || (self.print && self.yolo)
-            || self.verbose
-            || self.system_prompt.is_some()
-            || self.append_system_prompt.is_some()
-            || !self.images.is_empty()
-            || self.max_turns.is_some()
-            || self.max_budget_usd.is_some()
-            || !self.allowed_tools.is_empty()
-            || !self.disallowed_tools.is_empty()
-            || self.permission_mode.is_some()
-            || self.permission_prompt_tool.is_some()
-            || self.include_partial_messages
-            || self.background_timeout.is_some()
-            || self.ignored_flags().any(|(_, set)| set)
+        let unsupported = [
+            ("input-format", self.is_sdk_mode()),
+            (
+                "output-format",
+                !matches!(self.output_format, OutputFormat::Text),
+            ),
+            ("no-plugins", self.no_plugins),
+            ("yolo", self.print && self.yolo),
+            ("verbose", self.verbose),
+            ("system-prompt", self.system_prompt.is_some()),
+            ("append-system-prompt", self.append_system_prompt.is_some()),
+            ("image", !self.images.is_empty()),
+            ("max-turns", self.max_turns.is_some()),
+            ("max-budget-usd", self.max_budget_usd.is_some()),
+            ("allowed-tools", !self.allowed_tools.is_empty()),
+            ("disallowed-tools", !self.disallowed_tools.is_empty()),
+            ("permission-mode", self.permission_mode.is_some()),
+            (
+                "permission-prompt-tool",
+                self.permission_prompt_tool.is_some(),
+            ),
+            ("include-partial-messages", self.include_partial_messages),
+            ("background-timeout", self.background_timeout.is_some()),
+        ];
+        if let Some((flag, _)) = unsupported
+            .into_iter()
+            .chain(self.ignored_flags())
+            .find(|(_, set)| *set)
         {
-            bail!(
-                "CLI models support plain text without native model, tool, permission, system or budget overrides"
-            );
+            bail!("CLI models support plain text. Remove --{flag} to continue.");
         }
         Ok(())
     }
@@ -345,7 +359,10 @@ impl Cli {
             ("max-thinking-tokens", self.max_thinking_tokens.is_some()),
             ("effort", self.effort.is_some()),
             ("json-schema", self.json_schema.is_some()),
-            ("thinking", self.thinking.is_some()),
+            (
+                "thinking",
+                self.thinking.is_some() && self.reviewer.is_none(),
+            ),
             ("thinking-display", self.thinking_display.is_some()),
         ]
         .into_iter()
@@ -408,7 +425,7 @@ impl Cli {
     /// `--verbose` stay out, because Claude Code wrappers pass them on every
     /// path. `every_visible_flag_is_placed` makes each new flag pick a side,
     /// and the matrix in `site/docs/content/cli/_index.md` is a copy by hand.
-    fn scoped_flags(&self) -> [ScopedFlag; 8] {
+    fn scoped_flags(&self) -> [ScopedFlag; 10] {
         let host_prompt = self.host_prompt();
         [
             ScopedFlag {
@@ -445,6 +462,16 @@ impl Cli {
                 name: "permission-mode",
                 set: self.permission_mode.is_some(),
                 paths: &[RunPath::Sdk],
+            },
+            ScopedFlag {
+                name: "reviewer",
+                set: self.reviewer.is_some(),
+                paths: &[RunPath::Print],
+            },
+            ScopedFlag {
+                name: "thinking",
+                set: self.thinking.is_some(),
+                paths: &[RunPath::Print, RunPath::Sdk],
             },
             ScopedFlag {
                 name: "image",
@@ -855,6 +882,8 @@ mod tests {
     #[test_case(&["--system-prompt", REPLACE, "prompt", "--tools"], Some("system-prompt") ; "tools_prompt_replace")]
     #[test_case(&["--max-turns", "3"], Some("max-turns") ; "tui_max_turns")]
     #[test_case(&["-p", "--permission-mode", "plan"], Some("permission-mode") ; "print_permission_mode")]
+    #[test_case(&["-p", "-m", "vibe/test", "--reviewer", "check", "--thinking", "high"], None ; "reviewer_check")]
+    #[test_case(&["-p", "-m", "vibe/test", "--reviewer", "check.json", "--thinking", "high", "--input-format", "stream-json"], Some("reviewer") ; "no_reviewer_sdk")]
     #[test_case(&["--image", "a.png"], Some("image") ; "tui_image")]
     fn run_path_flag_check(args: &[&str], rejected: Option<&'static str>) {
         let checked = parse(args).check_run_path_flags();

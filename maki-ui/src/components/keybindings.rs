@@ -270,7 +270,11 @@ const fn single(label: &'static str, description: &'static str, context: Ctx) ->
 
 pub(crate) const CLI_KEYS: &[Keybind] = &[
     single(key::SESSIONS.label, "Switch sessions", Ctx::General),
-    single("Esc", "Cancel the current turn", Ctx::Streaming),
+    single(
+        "Esc",
+        "Decline the request or stop the turn",
+        Ctx::Streaming,
+    ),
     single(
         key::CONFIRM_EXTERNAL.label,
         "Approve the displayed request once",

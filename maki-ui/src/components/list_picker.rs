@@ -467,6 +467,12 @@ impl<T: PickerItem> ListPicker<T> {
         }
     }
 
+    pub(crate) fn filtering(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| !s.search.value().is_empty())
+    }
+
     pub fn selected_item(&self) -> Option<&T> {
         let s = self.state.as_ref()?;
         s.selected_item_index().map(|i| &s.items[i])

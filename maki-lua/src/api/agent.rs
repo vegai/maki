@@ -30,7 +30,7 @@ use maki_agent::{
 };
 use maki_config::InstructionsConfig;
 use maki_lua_macro::{lua_class, lua_fn, lua_table};
-use maki_providers::model::{ExecutionTarget, ModelTier};
+use maki_providers::model::{EXTERNAL_PREFIX, ExecutionTarget, ModelTier};
 use maki_providers::model_registry;
 use maki_providers::provider;
 use maki_providers::{
@@ -114,13 +114,16 @@ async fn resolve_model_from_ctx(
         return Ok((Some(model_to_lua_table(lua, current)?), None));
     };
     let tier = try_pair!(tier.parse::<ModelTier>()).capped_at(current.tier);
-    if let Some(spec) = model_registry::assigned(tier) {
+    if let Some(spec) =
+        model_registry::assigned(tier).map(|s| super::external::resolve_spec(lua, s))
+        && (spec.starts_with(EXTERNAL_PREFIX) || ctx.model_policy.allows(&spec))
+    {
         return resolve_named_model(lua, ctx, spec, Some(tier)).await;
     }
     if tier == current.tier {
         return Ok((Some(model_to_lua_table(lua, current)?), None));
     }
-    // A curated default can fall back if it no longer resolves. An assignment cannot.
+    // A blocked native assignment falls back to the provider’s permitted tier.
     let slug = &current.provider;
     let model = if let Some(spec) = model_registry::resolve_tier(Some(slug), tier)
         && let Ok(model) = Model::from_spec_with_policy(&spec, &ctx.model_policy).await
@@ -1783,6 +1786,8 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 /// can include `locations`, a list of project-relative paths for the live
 /// display. Omit the list to keep earlier locations or pass an empty list
 /// to clear them. Keep raw tool arguments and results out of the list.
+/// If `emit` returns false, Maki did not accept the event. Do not start
+/// a project tool for a rejected request.
 ///
 /// Set `selectable = true` to offer a read profile in the model picker.
 /// Only opt in after isolating launch settings and enforcing profile denials.
@@ -1801,7 +1806,9 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 ///
 /// To delegate through the task plugin, name a tool owned by this plugin
 /// in `task_tool`. The task plugin adds the prompt as `task` to a fresh copy
-/// of the string fields in `task_args`. The tool still needs permission.
+/// of the string fields in `task_args`. Set `task_thinking` to accept a requested
+/// thinking level as `effort`. Verify it before sending the prompt.
+/// The tool still needs permission.
 /// With a code profile and a review callback, supply `task_edit_args` for
 /// general tasks. These replace `task_args`. Keep research tasks read-only.
 /// To show external token usage and a review ID in the task row, return
@@ -1858,7 +1865,13 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 ///
 /// Optional `resume(ctx, opts)` restores a read session by `opts.resume_id`.
 /// Use `resume_build(ctx, opts)` for interactive Build sessions. Verify the
-/// private copy, its baseline and the completed CLI session before reconnecting.
+/// CLI session and any private copy and baseline before reconnecting.
+/// Set `resume_interrupted = true` only if these callbacks can verify a
+/// checkpoint after a lost reply. The original turn stays interrupted.
+/// For an interrupted turn, `opts.interrupted_prompt` holds the last saved
+/// user text, when available. If Maki attached context, use
+/// `opts.interrupted_digest` instead. This is the lowercase SHA-256 hex
+/// digest of the complete prompt. Use it only to verify the local transcript.
 /// Return the same `remote_id` and confirmed options or fail without opening
 /// a new conversation. Do not replay saved messages or send a prompt.
 ///
@@ -2859,7 +2872,7 @@ mod tests {
         BackgroundNotice, Cutter, DoneReason, MovedTrigger, SessionMailbox, SharedBuf,
         SnapshotSpan, SpanStyle, TaskEnd, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
-    use maki_config::{DefaultEffect, PermissionsConfig, ProjectConfig, ToolKey};
+    use maki_config::{DefaultEffect, ModelPolicy, PermissionsConfig, ProjectConfig, ToolKey};
     use maki_providers::model::ThinkingSupport;
     use maki_providers::provider::{BoxFuture, Provider};
     use maki_providers::{
@@ -4689,12 +4702,19 @@ mod tests {
         }
     }
 
-    #[test_case(None ; "unassigned_default_has_no_provenance")]
-    #[test_case(Some(ASSIGNED_SPEC) ; "assignment_beats_the_session_provider")]
-    #[test_case(Some(STALE_SPEC) ; "stale_assignment_fails_instead_of_falling_back")]
+    #[test_case(None, false ; "unassigned_default_has_no_provenance")]
+    #[test_case(Some(ASSIGNED_SPEC), true ; "excluded_native_assignment_uses_parent_provider")]
+    #[test_case(Some(ASSIGNED_SPEC), false ; "assignment_beats_the_session_provider")]
+    #[test_case(Some(STALE_SPEC), false ; "stale_assignment_fails_instead_of_falling_back")]
     #[tokio::test]
-    async fn task_model_selection_follows_the_tier_assignment(assigned: Option<&str>) {
+    async fn task_model_selection_follows_the_tier_assignment(
+        assigned: Option<&str>,
+        blocked: bool,
+    ) {
         let mut ctx = stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+        if blocked {
+            ctx.model_policy = Arc::new(ModelPolicy::new(&[], &["zai/*".into()]).unwrap());
+        }
         ctx.inference.as_mut().unwrap().model = Arc::new(Model::from_spec(SESSION_SPEC).unwrap());
         let ctx = AgentContext::from(&ctx);
         if let Some(spec) = assigned {
@@ -4706,6 +4726,7 @@ mod tests {
         let (resolved, err) = resolve_model_from_ctx(&lua, &ctx, None, Some(&tier))
             .await
             .unwrap();
+        let assigned = assigned.filter(|_| !blocked);
         if let Some(spec) = assigned
             && let Err(cause) = Model::from_spec(spec)
         {

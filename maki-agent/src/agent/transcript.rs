@@ -16,7 +16,8 @@ use maki_providers::model::EXTERNAL_PREFIX;
 use maki_providers::{ContentBlock, Message, Role, TokenUsage};
 use maki_storage::frame::{PromptFacts, StoredFrame};
 use maki_storage::sessions::{
-    ExternalIdentity, ExternalMeta, StoredMode, StoredThinking, ThinkingParseError, normalize_title,
+    ExternalIdentity, ExternalMeta, ExternalStatus, StoredMode, StoredThinking, ThinkingParseError,
+    normalize_title,
 };
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -182,7 +183,7 @@ impl Transcript {
             base.meta.external = Some(ExternalMeta {
                 identity,
                 project: base.cwd.clone(),
-                status: "imported".into(),
+                status: ExternalStatus::Imported,
                 ..ExternalMeta::default()
             });
         } else if let Some(model) = model {
@@ -851,7 +852,7 @@ mod tests {
                 ..Default::default()
             },
             project: session.cwd.clone(),
-            status: "completed".into(),
+            status: ExternalStatus::Completed,
             remote_id: Some("private-id".into()),
             artifacts: vec!["private-review".into()],
             ..Default::default()

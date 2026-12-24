@@ -345,7 +345,7 @@ the billing account. If the CLI cannot resume, open a fresh tab with
 `/model`. Imported history stays local. To view a saved CLI conversation
 without reconnecting, run `maki -r ID </dev/null`.
 
-With [Maki project tools](/docs/cli/#maki-project-tools), Build reads the
+With [Maki project tools](/docs/cli-models/#maki-project-tools), Build reads the
 current project files when it reconnects. New direct Build sessions keep
 their recovery records until you delete the Maki session. Reconnecting
 also requires the matching transcript in the CLI's own storage. Switching
@@ -381,12 +381,14 @@ Maki saves the workflow setting. Reopen `/mcp` to use MCP tools again.
 Use the same project, login and model selector, for example
 `maki -m claude-code/haiku -c`. If the saved conversation or its settings
 no longer match, Maki opens history only. For a read tab saved before
-[compact source tools](/docs/cli/#compact-source-tools) became the default,
+[compact source tools](/docs/cli-models/#compact-source-tools) became the default,
 set `compact_tools = false` to reconnect with the original tool set.
 A Claude tab opened with outlines and reads keeps those two tools on
 resume. Start a new tab to add Python.
 
 If the agent exits before replying, the saved turn stays `interrupted`.
 The prompt may already have reached the agent. Maki never retries it
-automatically. Start a fresh conversation with `maki -m vibe/current` and
-choose what to send again.
+automatically. With persistence enabled, Claude Plan and direct Build
+can recover a verified transcript, including a prompt sent with a handoff
+or shell output. Changes to AGENTS.md, model settings or tools can block
+recovery. Check the checkout before deciding what to send next.

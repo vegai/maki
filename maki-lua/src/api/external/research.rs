@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures::{StreamExt, channel::mpsc};
-use maki_agent::agent::tool_dispatch;
+use maki_agent::agent::{LoadedInstructions, tool_dispatch};
 use maki_agent::external::{Descriptor, Open, READ, RESEARCH, Research};
 use maki_agent::permissions::{PermissionAnswer, TaggedAnswer};
 use maki_agent::tools::{
@@ -19,7 +21,9 @@ use serde_json::json;
 use tokio::sync::{Mutex, mpsc::unbounded_channel, oneshot};
 use tokio::time::{sleep, timeout};
 
-use super::{ACCESS_INTERVAL, Access, AccessScope, TurnPermissions, with_registration};
+use super::{
+    ACCESS_INTERVAL, ALLOW_ONCE, Access, AccessScope, CANCELLED, TurnPermissions, with_registration,
+};
 use crate::api::util::pair::{Pair, pair};
 
 const MAX_PROMPT: usize = 512;
@@ -28,13 +32,18 @@ const MAX_REQUESTS: usize = 4;
 const LIMIT: Duration = Duration::from_secs(180);
 const STOP_GRACE: Duration = Duration::from_secs(1);
 const RUN_ID: u64 = 0;
-const UNAVAILABLE: &str = "Read-only research is unavailable or declined. Do not retry.";
+const UNAVAILABLE: &str = "Read-only research is unavailable. Do not retry.";
+const INVALID_PROMPT: &str = "Use one nonempty research question on one line, up to 512 bytes.";
+const QUOTA: &str = "Four research requests have already been sent this turn.";
 const FAILED: &str = "Research did not finish. Do not retry.";
 
 pub(super) struct Parent {
     pub(super) session: MakiId,
     pub(super) tool_output_lines: ToolOutputLines,
     instructions: Arc<str>,
+    pub(super) loaded: LoadedInstructions,
+    pub(super) startup: HashSet<PathBuf>,
+    pub(super) instruction_files: Arc<Vec<String>>,
 }
 
 impl Parent {
@@ -42,7 +51,10 @@ impl Parent {
         Self {
             session: request.session,
             tool_output_lines: request.tool_output_lines,
-            instructions: request.instructions.as_str().into(),
+            instructions: request.instructions.text.as_str().into(),
+            startup: request.instructions.loaded.snapshot(),
+            loaded: request.instructions.loaded.clone(),
+            instruction_files: Arc::clone(&request.instructions.files),
         }
     }
 }
@@ -172,12 +184,14 @@ impl TurnPermissions {
         prompt: String,
     ) -> Result<Answer, &'static str> {
         let model = self.research_model.as_ref().ok_or(UNAVAILABLE)?;
-        if self.research_requests.fetch_add(1, Ordering::Relaxed) >= MAX_REQUESTS
-            || prompt.trim().is_empty()
+        if prompt.trim().is_empty()
             || prompt.len() > MAX_PROMPT
             || prompt.contains(char::is_control)
         {
-            return Err(UNAVAILABLE);
+            return Err(INVALID_PROMPT);
+        }
+        if self.research_requests.load(Ordering::Relaxed) >= MAX_REQUESTS {
+            return Err(QUOTA);
         }
         let access = &self.access;
         let agent = access.research_target(lua).ok_or(UNAVAILABLE)?.agent;
@@ -185,8 +199,10 @@ impl TurnPermissions {
         let version = model.label.as_ref().unwrap_or(&model.current);
         let target =
             format!("{label} ({version}) · read-only checkout, excludes private edits · {prompt}");
-        if self.approve(lua, id, RESEARCH.into(), target, false).await != "allow_once" {
-            return Err(UNAVAILABLE);
+        match self.approve(lua, id, RESEARCH.into(), target, false).await {
+            ALLOW_ONCE => {}
+            CANCELLED => return Err("Research request cancelled."),
+            _ => return Err("Research request declined. Do not retry."),
         }
         let Target {
             parent,
@@ -215,6 +231,11 @@ impl TurnPermissions {
             instructions: Arc::clone(&parent.instructions),
         }));
         let input = json!({"description": "Read-only research", "subagent_type": RESEARCH, "prompt": prompt});
+        self.research_requests
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < MAX_REQUESTS).then_some(count + 1)
+            })
+            .map_err(|_| QUOTA)?;
         let call = tool_dispatch::run(
             MakiId::generate().to_string(),
             TASK_TOOL_NAME,

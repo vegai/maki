@@ -260,7 +260,7 @@ maki -m vibe/current -p "Summarize this project"
 printf '%s\n' "List the entry points" | maki -m claude-code/haiku -p
 ```
 
-Choose the name from `maki models`. [CLI models](/docs/cli/#cli-models)
+Choose the name from `maki models`. [CLI models](/docs/cli-models/)
 use the corresponding CLI account. Claude requires the local edition.
 
 Maki prints the completed answer once. A failed or interrupted turn exits
@@ -271,7 +271,7 @@ Use plain text. Print mode is read-only. Images, JSON output, SDK
 input, native model and prompt overrides, tool filters, permission overrides
 and cost or turn limits are unsupported.
 
-Supported CLIs can use [compact source tools](/docs/cli/#compact-source-tools)
+Supported CLIs can use [compact source tools](/docs/cli-models/#compact-source-tools)
 in print mode, including Python searches. Research requests,
 [offline commands](/docs/permissions/#offline-commands) and Cargo checks
 require interactive approval. Print mode leaves those tools disabled

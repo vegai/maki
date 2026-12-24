@@ -110,6 +110,11 @@ impl Approvals {
         );
     }
 
+    /// A previous installation can limit a bundled package, never grant rights to a fetched source.
+    pub fn permission_ceiling(&self, name: &str) -> Option<&[String]> {
+        self.entries.get(name).map(Entry::permissions)
+    }
+
     /// Drops a package's approval, so reinstalling it asks again.
     pub fn revoke(&mut self, name: &str) -> bool {
         self.entries.remove(name).is_some()

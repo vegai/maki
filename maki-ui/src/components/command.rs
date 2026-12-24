@@ -187,7 +187,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     },
     BuiltinCommand {
         name: "/yolo",
-        description: "Toggle YOLO mode for this session",
+        description: "Toggle YOLO mode to skip permission prompts for this session",
         max_args: 0,
         bang: false,
         plugin_access: PluginAccess::UserOnly,

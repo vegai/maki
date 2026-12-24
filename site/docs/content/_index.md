@@ -30,6 +30,7 @@ The docs are sorted by what you came here to do:
     <a class="card" href="/docs/plugins/"><span class="card-title">Plugins</span><span class="card-desc">Add your own tools and commands in Lua, or let the agent write them.</span></a>
     <a class="card" href="/docs/language-packs/"><span class="card-title">Language Packs</span><span class="card-desc">Teach the index tool a new language with a Wasm grammar and a spec.</span></a>
     <a class="card" href="/docs/background-tasks/"><span class="card-title">Background Tasks</span><span class="card-desc">Press Ctrl+B to keep a build or subagent running while the agent carries on.</span></a>
+    <a class="card" href="/docs/cli-models/"><span class="card-title">CLI models</span><span class="card-desc">Choose Claude Code or Vibe and review private edits.</span></a>
     <a class="card" href="/docs/headless/"><span class="card-title">Headless Mode</span><span class="card-desc">--print for scripts and CI. Drop-in Claude Code compatible.</span></a>
     <a class="card" href="/docs/acp/"><span class="card-title">ACP</span><span class="card-desc">Drive Maki from your editor, like Zed, over the Agent Client Protocol.</span></a>
   </div>

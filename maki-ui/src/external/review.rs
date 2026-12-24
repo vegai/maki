@@ -54,6 +54,7 @@ enum Output {
 }
 
 struct Import {
+    pages: prompt::Pages,
     command: String,
     answer: oneshot::Sender<bool>,
     visible: bool,
@@ -116,7 +117,7 @@ impl Review {
                 frame,
                 area,
                 &self.text,
-                Some((&import.command, &mut self.scroll)),
+                Some((&import.command, &mut self.scroll, &mut import.pages)),
                 input_ready,
             );
         } else {
@@ -179,6 +180,7 @@ impl Review {
                         plan.revision, plan.agent.plugin, plan.timeout.as_secs(), plan.checkout, plan.paths
                     );
                     active.confirm = Some(Import {
+                        pages: prompt::Pages::default(),
                         command: prompt::command_text(&plan.command),
                         answer,
                         visible: false,
@@ -324,9 +326,14 @@ impl App {
         paths: &[String],
         mode: &ReviewMode,
     ) -> Result<()> {
+        let (agent, meta) = self.review_context()?;
+        let mode = if agent.inline_review && paths.is_empty() && matches!(mode, ReviewMode::Apply) {
+            &ReviewMode::Inline
+        } else {
+            mode
+        };
         let apply = matches!(mode, ReviewMode::Apply);
         let inline = matches!(mode, ReviewMode::Inline);
-        let (agent, meta) = self.review_context()?;
         if !meta.artifacts.iter().any(|id| id == revision) {
             bail!("No revision with that ID in this tab");
         }
@@ -494,18 +501,23 @@ mod tests {
     }
 
     fn paint(tabs: &mut Tabs, height: u16, ready: bool) -> String {
+        paint_at(tabs, WIDTH, height, ready)
+    }
+
+    fn paint_at(tabs: &mut Tabs, width: u16, height: u16, ready: bool) -> String {
         let review = &mut tabs.entries[0].app_mut().state.cli_mut().review;
-        let mut terminal = Terminal::new(TestBackend::new(WIDTH, height)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| review.view(frame, frame.area(), ready))
             .unwrap();
         terminal.backend().to_string()
     }
 
-    #[test_case(true; "approve_after_scrolling")]
-    #[test_case(false; "decline_even_when_clipped")]
+    #[test_case(true, false; "approve_after_scrolling")]
+    #[test_case(false, false; "decline_even_when_clipped")]
+    #[test_case(true, true; "page_through_large_selection")]
     #[tokio::test]
-    async fn import_requires_a_visible_selection_and_fresh_input(approve: bool) {
+    async fn import_requires_a_visible_selection_and_fresh_input(approve: bool, large: bool) {
         let (_host, _dir, mut tabs) = echo_tabs().await;
         let tab = tabs.entries[0].app_mut();
         let (send, approval) = oneshot::channel();
@@ -523,7 +535,14 @@ mod tests {
             agent: tab.state.cli().agent.clone().unwrap(),
             checkout: "/project".into(),
             revision: REVISION.into(),
-            paths: vec!["first".into(), LAST_FILE.into()],
+            paths: if large {
+                (0..100)
+                    .map(|i| format!("subdirectory/file-{i}.txt").into())
+                    .chain([LAST_FILE.into()])
+                    .collect()
+            } else {
+                vec!["first".into(), LAST_FILE.into()]
+            },
             command: "step\n".repeat(usize::from(HEIGHT)) + LAST_COMMAND,
             timeout: Duration::from_secs(30),
         });
@@ -538,7 +557,28 @@ mod tests {
         assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
 
         let first = paint(&mut tabs, HEIGHT, true);
-        assert!(first.contains(LAST_FILE) && !first.contains(LAST_COMMAND));
+        assert_eq!(first.contains(LAST_FILE), !large);
+        assert!(!first.contains(LAST_COMMAND));
+        if large {
+            tabs.input(yes.clone());
+            assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));
+            const NARROW: u16 = 34;
+            let mut shown = paint_at(&mut tabs, NARROW, HEIGHT, true);
+            for _ in 0..100 {
+                if shown.contains(LAST_FILE) {
+                    break;
+                }
+                assert!(shown.contains("review files"), "{shown}");
+                tabs.input(Event::Key(KeyCode::PageDown.into()));
+                shown = paint_at(&mut tabs, NARROW, HEIGHT, true);
+            }
+            assert!(shown.contains(LAST_FILE));
+            tabs.input(yes);
+            assert_eq!(decision.try_recv(), Ok(true));
+            finish.send(Err(String::new())).unwrap();
+            tabs.shutdown().await.unwrap();
+            return;
+        }
         tabs.entries[0].app_mut().hide_confirmations();
         tabs.input(yes.clone());
         assert_eq!(decision.try_recv(), Err(TryRecvError::Empty));

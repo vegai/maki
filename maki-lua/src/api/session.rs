@@ -1354,7 +1354,8 @@ mod tests {
     use maki_providers::{ImageMediaType, ImageSource, MessageKind, Role};
     use maki_storage::frame::{FactsUpdate, PromptFacts, StoredFrame};
     use maki_storage::sessions::{
-        ExternalIdentity, ExternalMeta, SessionClaim, StoredMode, StoredSubagent, StoredThinking,
+        ExternalIdentity, ExternalMeta, ExternalStatus, SessionClaim, StoredMode, StoredSubagent,
+        StoredThinking,
     };
     use tempfile::TempDir;
     use tokio::sync::mpsc::UnboundedSender;
@@ -2368,7 +2369,7 @@ mod tests {
             identity: identity.clone(),
             project: FACTS_CWD.into(),
             remote_id: Some(PRIVATE.into()),
-            status: "completed".into(),
+            status: ExternalStatus::Completed,
             ..Default::default()
         });
         session.push_message(Message::user(TEXT.into()));
@@ -2392,7 +2393,7 @@ mod tests {
         let meta = imported.meta.external.unwrap();
         assert_eq!(meta.identity, identity);
         assert_eq!(meta.remote_id, None);
-        assert_eq!(meta.status, "imported");
+        assert_eq!(meta.status, ExternalStatus::Imported);
     }
 
     #[tokio::test]

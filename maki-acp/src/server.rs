@@ -1509,7 +1509,9 @@ mod tests {
     use maki_config::{AgentConfig, Effect, ToolKey, TrustFileConfig};
     use maki_providers::{ContentBlock as MsgBlock, Message, Role, Timeouts, TokenUsage};
     use maki_storage::StateDir;
-    use maki_storage::sessions::{ExternalIdentity, ExternalMeta, Session, StoredTokenUsage};
+    use maki_storage::sessions::{
+        ExternalIdentity, ExternalMeta, ExternalStatus, Session, StoredTokenUsage,
+    };
     use maki_storage::trusted_folders::{CanonicalFolder, TrustStatus, TrustedFolders};
     use std::future;
     use std::iter;
@@ -3703,7 +3705,7 @@ mod tests {
                 ..Default::default()
             },
             project: cwd.into(),
-            status: "completed".into(),
+            status: ExternalStatus::Completed,
             ..Default::default()
         });
         session.push_message(Message::user("external only".into()));

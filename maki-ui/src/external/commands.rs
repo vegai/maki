@@ -6,7 +6,7 @@ use maki_agent::external::Fork;
 use maki_lua::UiReply;
 use maki_providers::model::EXTERNAL_PREFIX;
 use maki_storage::id::MakiId;
-use maki_storage::sessions::NATIVE_AGENT;
+use maki_storage::sessions::{ExternalStatus, NATIVE_AGENT};
 use shell_words::split;
 use tokio::sync::oneshot;
 
@@ -151,7 +151,7 @@ impl Tabs {
                 .meta
                 .external
                 .as_ref()
-                .is_some_and(|meta| meta.status == "completed")
+                .is_some_and(|meta| meta.status == ExternalStatus::Completed)
         {
             bail!("Fork requires a completed turn in a supported live session");
         }
@@ -186,6 +186,13 @@ impl Tabs {
                 source.input_box.handle_paste(tab.input_box.buffer.value());
                 fork.answer_aside(source, question);
             } else {
+                if let Some(meta) = &mut tab.state.session_mut().meta.external {
+                    meta.status = ExternalStatus::Completed;
+                }
+                if let Err(error) = tab.save() {
+                    tab.close().await?;
+                    return Err(error);
+                }
                 self.push_external(tab);
             }
         }
