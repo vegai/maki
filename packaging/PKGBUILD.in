@@ -1,17 +1,18 @@
 pkgname=maki-claude-code-git
-pkgver=@VERSION@.r@STAMP@.g@REVISION@
+pkgver=@VERSION@.r@STAMP@.g@REVISION@.p@PLUGIN_RELEASE@
 pkgrel=1
 pkgdesc="Maki terminal coding agent with ACP model selection"
 arch=('x86_64')
 url="https://github.com/vegai/maki"
 license=('MIT')
-depends=('gcc-libs' 'glibc' 'git')
+depends=('gcc-libs' 'glibc' 'git' 'python')
 makedepends=('cargo' 'cmake')
-optdepends=('bubblewrap: isolate external coding tools and Vibe configuration')
+depends+=('bubblewrap')
+if [[ @EDITION@ == private ]]; then depends+=('nodejs>=22'); fi
 provides=("maki=$pkgver")
 conflicts=('maki')
-options=('!lto' '!debug')
-source=('maki-@REVISION@.tar.gz' '@VENDOR@')
+options=('!lto' '!debug' '!strip')
+source=('maki-@REVISION@.tar.gz' '@VENDOR@' 'maki-acp.tar.xz')
 
 prepare() {
     cd maki-@REVISION@
@@ -22,12 +23,16 @@ prepare() {
 build() {
     cd maki-@REVISION@
     export CARGO_HOME="$PWD/.cargo" CARGO_TARGET_DIR=target
+    export MAKI_ACP_DIGEST=@DIGEST@
     export CARGO_PROFILE_RELEASE_LTO=off MAKI_BUILD_REVISION=@REVISION@
     cargo build --frozen --release -p maki
 }
 
 package() {
     cd maki-@REVISION@
-    install -Dm755 target/release/maki "$pkgdir/usr/bin/maki"
+    install -d "$pkgdir/usr/share/maki"
+    cp -a ../acp "$pkgdir/usr/share/maki/"
+    if [[ @EDITION@ == private ]]; then cp -a ../bridge "$pkgdir/usr/share/maki/"; fi
+    install -Dsm755 target/release/maki "$pkgdir/usr/bin/maki"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

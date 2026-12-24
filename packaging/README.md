@@ -5,7 +5,51 @@ Use `fedora` or `arch` for one target. The output directory defaults to
 `target/packages`. Each build produces binary and source packages and a
 SHA256SUMS file. Existing packages are never overwritten.
 
-The script packages the current Git commit. It uses the commit time for
+The script packages the current Git commit and the committed ACP revision
+in `../maki-acp-agent`. Set `MAKI_ACP_PLUGIN` to use another checkout and
+`MAKI_ACP_REVISION` to select a commit. The default `vibe` edition uses
+the public runtime allowlist. It requires `just` at build time.
+
+For a **private local build**, set `MAKI_ACP_EDITION=private` and use a
+separate output directory. Set `MAKI_CLAUDE_BRIDGE` to the prepared
+`claude-agent-acp-0.115.0` directory if it is outside the standard data
+directory. The build checks its tree hash. Keep the binary packages and
+source packages private. They include the bridge and private adapter code.
+
+Both editions use the provider CLIs on your path. Install the CLI separately
+and sign in. The private edition also requires Node.js 22 or later. A package
+upgrade replaces Maki and the runtime together. Restart Maki after upgrading.
+Check the first lines of `maki --version`, then run `maki models --refresh`.
+The refresh reports the selected CLI. Remove `plugins.acp.executable` to
+stop using an older Claude binary. For Vibe, keep `vibe` and `vibe-acp`
+from the same environment. Clear obsolete `vibe_python` and
+`vibe_thinking_python` overrides. No CLI files need to be removed.
+
+## Switch from a managed pin
+
+Close Maki. Leave the pin in place to keep using your checkout. To inspect
+a switch to the installed runtime, run the helper without `--apply`.
+
+```sh
+helper=/usr/share/maki/acp/migrate-acp.py
+python3 "$helper"
+python3 "$helper" --discover claude-code --discover vibe
+```
+
+Omit `--discover` to preserve an explicit list. Review the diff, the edition
+and any additional permissions. Repeat the chosen command with `--apply`.
+If previous grants were narrower, add `--grant` only after reviewing
+the additional permissions. The helper keeps managed grants intact and
+records the new permissions separately for the packaged plugin.
+
+The helper backs up every file it changes and prints a rollback directory.
+Run `python3 "$helper" --rollback DIRECTORY` before making other changes to
+those files. The helper leaves checkouts, sessions and CLI authentication
+in place. Complex Lua setups require a manual edit.
+
+## Build dependencies
+
+The build uses the selected revision. It uses the commit time for
 version ordering across rebases. Cargo vendors the locked dependencies
 once for both targets. Set `CARGO_NET_OFFLINE=true` to use only cached crates.
 
@@ -17,8 +61,7 @@ default. Set `CARGO_BUILD_JOBS` to change that.
 
 For a standalone CMake installation, set `CMAKE` to the absolute path of
 its executable on both systems. This skips package manager dependency
-checks, so verify the other build tools first. The ACP plugin and CLIs
-are installed separately.
+checks, so verify the other build tools first. Install each provider CLI separately.
 
 ## Verify the fork
 

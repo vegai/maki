@@ -2,42 +2,58 @@
 %global rustflags_debuginfo 0
 %global rustflags_codegen_units 16
 %global _lto_cflags %{nil}
+%global __brp_strip %{nil}
+%global __brp_strip_static_archive %{nil}
+%global __brp_strip_comment_note %{nil}
 
 Name:           maki-claude-code-git
 Version:        @VERSION@^@STAMP@.g@REVISION@
-Release:        1%{?dist}
+Release:        1.p@PLUGIN_RELEASE@%{?dist}
 Summary:        Maki terminal coding agent with ACP model selection
 License:        MIT
 URL:            https://github.com/vegai/maki
 Source0:        maki-@REVISION@.tar.gz
 Source1:        @VENDOR@
+Source2:        maki-acp.tar.xz
 
 BuildRequires:  cargo
 BuildRequires:  rust
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
 BuildRequires:  cmake
-Suggests:       bubblewrap
+Requires:       bubblewrap python3
+%if "@EDITION@" == "private"
+Requires:       nodejs(engine) >= 22
+Requires:       /usr/bin/node
+%endif
 Requires:       git
 Provides:       maki = %{version}-%{release}
 Conflicts:      maki
 
 %description
 Maki is an AI coding agent with a native Rust terminal interface.
-Install the ACP plugin and the corresponding CLI separately to use CLI models.
+Includes the @EDITION@ ACP runtime. Install the provider CLI separately.
 
 %prep
 %autosetup -n maki-@REVISION@ -a 1
+tar -xf %{SOURCE2}
 cat vendor-config.toml >> .cargo/config.toml
 
 %build
 export CARGO_HOME="$PWD/.cargo" CARGO_TARGET_DIR=target
+export MAKI_ACP_DIGEST=@DIGEST@
 export CARGO_PROFILE_RELEASE_LTO=off MAKI_BUILD_REVISION=@REVISION@
 cargo build --frozen --release -p maki -j %{_smp_build_ncpus}
 
 %install
+install -d %{buildroot}%{_datadir}/maki
+cp -a acp %{buildroot}%{_datadir}/maki/
+%if "@EDITION@" == "private"
+cp -a bridge %{buildroot}%{_datadir}/maki/
+%endif
 install -Dpsm755 target/release/maki %{buildroot}%{_bindir}/maki
 
 %files
 %license LICENSE
+%{_datadir}/maki/
 %{_bindir}/maki

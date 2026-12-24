@@ -66,7 +66,7 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} CARGO_INCREMENTAL=0
 
 if [[ -n $output ]]; then
     rm -rf -- "$work/target"
-    ./packaging/build.sh both "$output"
+    MAKI_ACP_PLUGIN="$work/acp" ./packaging/build.sh both "$output"
     (
         cd "$work/acp"
         name=maki-acp-vibe-$acp
