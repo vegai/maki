@@ -99,7 +99,7 @@ local schema = {
       description = 'Subagent type: "research" (read-only, default) or "general" (can modify files)',
     },
     thinking = {
-      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Native tasks inherit the parent cap. Named CLI workers require an offered level when specified.",
+      description = "Thinking: off|adaptive|minimal|low|medium|high|xhigh|max|int budget. Omit to inherit parent; capped at parent.",
     },
     output_schema = {
       type = "object",

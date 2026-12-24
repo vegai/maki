@@ -48,7 +48,7 @@ local description = [[Launch an autonomous subagent to perform tasks independent
 
 Subagent types (set via `subagent_type`):
 - `research` (default): Read-only tools. For codebase exploration or gathering context.
-- `general`: Can edit files. External workers return changes for review.
+- `general`: Full tool access. For delegating implementation work.
 
 Notes:
 1. Launch multiple tasks concurrently when possible.
@@ -499,6 +499,13 @@ end
 maki.api.register_tool({
   name = "task",
   description = description,
+  describe = function(ctx)
+    if ctx.external_workers then
+      return description
+        .. "External workers return changes for review. Named CLI workers require an offered thinking level when specified."
+    end
+    return description
+  end,
   kind = "execute",
   audiences = { "main", "workflow" },
   examples = examples,

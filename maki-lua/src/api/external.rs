@@ -415,6 +415,15 @@ pub(crate) fn clear(lua: &Lua, owner: Option<&str>) {
     }
 }
 
+pub(crate) fn has_workers(lua: &Lua) -> bool {
+    !model_restricted(lua)
+        && lua.app_data_ref::<Registry>().is_some_and(|registry| {
+            registry
+                .values()
+                .any(|entry| !entry.withdrawn && entry.agent.task_tool.is_some())
+        })
+}
+
 pub(crate) fn list(lua: &Lua) -> Option<Vec<Descriptor>> {
     if model_restricted(lua) {
         return None;

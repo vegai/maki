@@ -26,8 +26,8 @@ use maki_agent::prompt::{PromptId, ResolvedPrompts, Slot, SlotEntry};
 use maki_agent::tools::hook::Verdict;
 use maki_agent::tools::schema::{ParamSchema, validate};
 use maki_agent::tools::{
-    HeaderResult, MovedCall, PermissionScopes, RegistryError, Tool, ToolLive, ToolRegistry,
-    ToolSource,
+    HeaderResult, MovedCall, PermissionScopes, RegistryError, TASK_TOOL_NAME, Tool, ToolLive,
+    ToolRegistry, ToolSource,
 };
 use maki_agent::{
     AgentSeed, BufferSnapshot, CallScope, Cutter, SessionEndReason, SessionMailbox, SharedBuf,
@@ -5230,6 +5230,12 @@ fn run_describe(
             return None;
         }
     };
+    if tool == TASK_TOOL_NAME
+        && let LuaValue::Table(ctx) = &arg
+    {
+        ctx.set("external_workers", external::has_workers(lua))
+            .ok()?;
+    }
     // Runs inline on the dispatcher, so no ScopedFuture publishes the task or
     // starts its slice. Both by hand, or a spinning callback would never be
     // stopped.
