@@ -739,6 +739,17 @@ impl MessagesPanel {
         self.messages.iter().any(|m| m.role == DisplayRole::User)
     }
 
+    pub(crate) fn discard_unsent_prompt(&mut self) {
+        if self
+            .messages
+            .last()
+            .is_some_and(|msg| msg.role == DisplayRole::User)
+        {
+            self.messages.pop();
+            self.cache.clear();
+        }
+    }
+
     pub fn last_message_text(&self) -> &str {
         self.messages.last().map(|m| m.text.as_str()).unwrap_or("")
     }

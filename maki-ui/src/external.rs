@@ -50,7 +50,8 @@ use maki_storage::id::MakiId;
 use maki_storage::input_history::InputHistory;
 use maki_storage::model::{read_expanded_providers, read_recents};
 use maki_storage::sessions::{
-    ExternalIdentity, ExternalMeta, ExternalStatus, NATIVE_AGENT, StoredMode,
+    EXTERNAL_TOOL_LIMIT as TOOL_LIMIT, ExternalIdentity, ExternalMeta, ExternalStatus,
+    NATIVE_AGENT, StoredMode,
 };
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -87,7 +88,6 @@ use crate::text_buffer::{Writers, sanitize};
 
 const EDIT_HINT: &str = "Ready   Tab for Build · private copy";
 const PLAN_HINT: &str = "Ready   Private copy · Tab for Plan";
-const TOOL_LIMIT: usize = 64;
 const TOOL_LABEL_LIMIT: usize = 256;
 const ALLOWANCE_UNAVAILABLE: &str = "Allowance unavailable";
 const COMPACT_UNAVAILABLE: &str = "Compaction unavailable for this session";
@@ -110,6 +110,7 @@ const HISTORY_REVIEW: &str = "/review to inspect changes";
 const RECONNECT_DETAIL_LIMIT: usize = 160;
 const CANCELLED_NO_RESUME: &str = "Cancelled. No saved CLI session. Use /model to start a new one.";
 const RECOVERED: &str = "Reconnected. Last turn interrupted. Check changes before continuing.";
+const UNSENT: &str = "Prompt not sent. Review the draft before sending.";
 
 pub enum Handoff {
     Native {
@@ -770,6 +771,10 @@ impl Project<'_> {
             }
             Err(err) => return Err(err),
         };
+        let unsent = saved.is_some()
+            && connection
+                .connected()
+                .is_some_and(|c| c.session.info().unsent);
         if saved.is_none()
             && let ConnectionState::Connected(active) = &connection
         {
@@ -788,14 +793,18 @@ impl Project<'_> {
                 active.session.info(),
             ));
         }
-        Ok(App::for_cli(
+        let mut app = App::for_cli(
             local,
             self.services,
             permissions,
             Some(agent.clone()),
             connection,
             notice,
-        ))
+        );
+        if unsent {
+            app.restore_unsent()?;
+        }
+        Ok(app)
     }
 
     pub async fn print(
@@ -943,9 +952,13 @@ impl Project<'_> {
                 }
             }
         };
-        first
-            .input_box
-            .swap_draft(draft.swap_draft(Default::default()));
+        if first.input_box.is_empty() {
+            first
+                .input_box
+                .swap_draft(draft.swap_draft(Default::default()));
+        } else {
+            first.append_opening_draft(draft.buffer.value());
+        }
         Ok(Some(first))
     }
 
@@ -2230,6 +2243,12 @@ impl App {
         self.command_palette = started.command_palette;
         self.state = started.state;
         self.permissions = started.permissions;
+        if self.live()?.info().unsent {
+            self.chats[0].messages_panel.discard_unsent_prompt();
+            let text = started.input_box.buffer.value();
+            self.recover_queue(Some((text.to_owned(), Self::recovered_writers(text))));
+            return Ok(());
+        }
         let draft = &started.input_box.buffer;
         let result = if submit {
             self.submit_cli_input(None)
@@ -2709,6 +2728,12 @@ impl App {
 
     fn compact(&mut self, instructions: String) -> Result<()> {
         self.check_trust()?;
+        if self.can_reconnect() {
+            bail!("Send a message to reconnect before using /compact");
+        }
+        if self.live()?.is_closed() && !self.has_remote_session() {
+            bail!(DISCONNECTED);
+        }
         if self.cli_working() || !self.queue.is_empty() {
             bail!("Finish the current turn or review before compacting");
         }
@@ -2825,6 +2850,14 @@ impl App {
             &text,
             (prompt != text).then(|| sha256_hex(prompt.as_bytes())),
         )?;
+        let turn = match self.live()?.prompt_with_tools(prompt, tools) {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.take_unsent();
+                self.save()?;
+                return Err(error.into());
+            }
+        };
         let cli = self.state.cli_mut();
         cli.review.text.clear();
         cli.review.offer = None;
@@ -2833,7 +2866,6 @@ impl App {
         self.chats[0]
             .messages_panel
             .push(DisplayMessage::new(DisplayRole::User, visible(&text)));
-        let turn = self.live()?.prompt_with_tools(prompt, tools)?;
         self.shell.drain_results();
         self.state.cli_mut().mcp_signatures = signatures;
         self.state.cli_mut().turn = Some(turn);
@@ -2843,6 +2875,46 @@ impl App {
         self.state.handoff = None;
         self.state.cli_mut().notice.clear();
         Ok(())
+    }
+
+    fn take_unsent(&mut self) -> Option<String> {
+        let session = self.state.session_mut();
+        let last = session.messages().last()?;
+        if last.role != Role::User {
+            return None;
+        }
+        let text = last.user_text()?.to_owned();
+        session.truncate_messages(session.messages().len() - 1);
+        if let Some(meta) = &mut session.meta.external {
+            meta.status = ExternalStatus::Cancelled;
+            meta.prompt_digest = None;
+        }
+        self.state.cli_mut().mcp_signatures = None;
+        Some(text)
+    }
+
+    fn restore_unsent(&mut self) -> Result<()> {
+        if self.state.cli().tools.is_empty()
+            && let Some(text) = self.take_unsent()
+        {
+            self.chats[0].messages_panel.discard_unsent_prompt();
+            let writers = Self::recovered_writers(&text);
+            self.recover_queue(Some((text, writers)));
+            self.state.cli_mut().notice = UNSENT.into();
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn append_opening_draft(&mut self, draft: &str) {
+        if draft.is_empty() {
+            return;
+        }
+        self.input_box.buffer.move_to_end();
+        if !self.input_box.is_empty() {
+            self.input_box.handle_paste("\n");
+        }
+        self.input_box.handle_paste(draft);
     }
 
     fn save_prompt(&mut self, text: &str, digest: Option<String>) -> Result<()> {
@@ -3058,15 +3130,22 @@ impl App {
                     self.recover_queue(None);
                     self.save()?;
                     if self.has_remote_session() {
-                        self.state.cli_mut().notice =
-                            "Cancelled. Send a message to reconnect.".into();
+                        self.state.cli_mut().notice = "Send a message to reconnect.".into();
                     } else {
-                        self.state.cli_mut().notice = CANCELLED_NO_RESUME.into();
+                        let hint = self.live()?.info().resume_hint;
+                        self.state.cli_mut().notice = match hint {
+                            Some(hint) => format!("{CANCELLED_NO_RESUME} {}", visible(&hint)),
+                            None => CANCELLED_NO_RESUME.into(),
+                        };
                     }
                     return Ok(None);
                 }
                 self.state.cli_mut().notice = match other {
-                    Ok(Err(err)) => clean_error(&err.to_string()).to_owned(),
+                    Ok(Err(err)) => clean_error(&err.to_string())
+                        .lines()
+                        .next()
+                        .unwrap_or(DISCONNECTED)
+                        .to_owned(),
                     _ => DISCONNECTED.into(),
                 };
                 let cli = self.state.cli();
@@ -3076,6 +3155,11 @@ impl App {
                 bail!("{}", self.state.cli().notice);
             }
         };
+        if prompt && outcome.unsent && outcome.status == Status::Cancelled {
+            self.chats[0].messages_panel.finish_external_text("");
+            self.restore_unsent()?;
+            return Ok(Some(outcome));
+        }
         if !cancelled
             && matches!(
                 outcome.status,
@@ -3454,6 +3538,7 @@ maki.agent.register({
         return self.options
       end,
       prompt = function(_, _, text)
+        if text == "unsent" then return {status="cancelled", unsent=true, text=""} end
         if text == "disconnect" then return nil, "connection lost" end
         if text == "cancelled" then return { status = "cancelled", text = "" } end
         if text == "failed" then return { status = "failed", error = "bad\27 reply", text = "" } end
@@ -4329,6 +4414,48 @@ maki.agent.register({
         (host, _dir, tabs)
     }
 
+    #[tokio::test]
+    async fn cancelled_before_dispatch_restores_prompt_before_queue_and_draft() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.focused_app();
+        tab.send("first".into()).unwrap();
+        tab.next().await.unwrap();
+        tab.send("unsent".into()).unwrap();
+        tab.send("queued".into()).unwrap();
+        tab.input_box.set_input("draft");
+        tab.next().await.unwrap();
+        assert_eq!(tab.input_box.buffer.value(), "unsent\nqueued\ndraft");
+        assert_eq!(tab.state.session.messages().len(), 2);
+        assert_eq!(tab.chats[0].messages_panel.last_message_text(), "first");
+        assert_eq!(tab.state.cli().notice, super::UNSENT);
+        let saved = AppSession::load_claimed(&tab.state.claim, &tab.storage).unwrap();
+        assert_eq!(saved.messages().len(), 2);
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_moves_verified_missing_prompt_to_editor() {
+        let source = editable_echo()
+            .replace("maki.agent.register({", "local spec = {")
+            .replace("})\n", "}\n")
+            .replace("open = function()", "open = function(_, opts)")
+            .replace("options = { model", "remote_id = opts.resume_id, unsent = opts.interrupted_prompt ~= nil, options = { model");
+        let source = format!(
+            "{source}\nspec.resume_build = spec.open\nspec.resume_interrupted = true\nmaki.agent.register(spec)"
+        );
+        let (_host, _dir, mut tabs) = reopened_tabs(&source, "code", "disconnect").await;
+        let tab = tabs.focused_app();
+        assert!(tab.state.session.messages().is_empty());
+        assert!(!tab.chats[0].messages_panel.has_user_message());
+        tab.append_opening_draft("typed while reconnecting");
+        assert_eq!(
+            tab.input_box.buffer.value(),
+            "disconnect\ntyped while reconnecting"
+        );
+        assert!(tab.state.cli().turn.is_none());
+        tabs.shutdown().await.unwrap();
+    }
+
     #[test_case(true; "verified_recovery")]
     #[test_case(false; "completed_only")]
     #[tokio::test]
@@ -5095,10 +5222,17 @@ maki.agent.register({
     #[test_case(true; "mixed")]
     #[tokio::test]
     async fn ctrl_c_clears_the_draft_then_cancels_the_turn(native: bool) {
-        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let source = ECHO.replace(
+            "prompt = function(_, _, text)",
+            r#"prompt = function(_, turn, text)
+                assert(turn:emit({kind="text", delta="working"}))"#,
+        );
+        let (_host, _dir, mut tabs) = fixture_tabs(&source, &["read"]).await;
         let tab = tabs.focused_app();
         tab.send("working".into()).unwrap();
-        let cancel = tab.state.cli().turn.as_ref().unwrap().cancel.clone();
+        let turn = tab.state.cli_mut().turn.as_mut().unwrap();
+        turn.events.recv().await.unwrap();
+        let cancel = turn.cancel.clone();
         tabs.input(Event::Paste("draft".into()));
         let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(!tabs.input(ctrl_c.clone()));

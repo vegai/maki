@@ -386,11 +386,15 @@ no longer match, Maki opens history only. For a read tab saved before
 [compact source tools](/docs/cli-models/#compact-source-tools) became the default,
 set `compact_tools = false` to reconnect with the original tool set.
 A Claude tab opened with outlines and reads keeps those two tools on
-resume. Start a new tab to add Python.
+resume. Start a new tab to add Python. Claude transcripts larger than
+256 MiB open as history only. If Maki warns that the transcript has
+reached the limit, use `/model` to start another conversation.
 
 If the agent exits before replying, the saved turn stays `interrupted`.
 The prompt may already have reached the agent. Maki never retries it
 automatically. With persistence enabled, Claude Plan and direct Build
 can recover a verified transcript, including a prompt sent with a handoff
-or shell output. Changes to AGENTS.md, model settings or tools can block
+or shell output. If the check confirms that Claude never recorded the
+prompt, Maki puts it back in the editor for review.
+Changes to AGENTS.md, model settings or tools can block
 recovery. Check the checkout before deciding what to send next.

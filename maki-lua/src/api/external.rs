@@ -906,7 +906,12 @@ fn with_registration<T>(
     read(entry)
 }
 
-async fn open(lua: &Lua, request: Open, access: &Access) -> Result<(Table, CancellationToken)> {
+async fn open(
+    lua: &Lua,
+    request: Open,
+    access: &Access,
+    disconnected: CancellationToken,
+) -> Result<(Table, CancellationToken)> {
     let (callback, unload) = with_registration(lua, &request.agent, &request.profile, |entry| {
         if entry.withdrawn {
             return Err(Error::runtime(UNAVAILABLE));
@@ -923,6 +928,13 @@ async fn open(lua: &Lua, request: Open, access: &Access) -> Result<(Table, Cance
     access.check(lua)?;
     let ctx = lua.create_table()?;
     ctx.set("session_id", request.session.to_string())?;
+    ctx.set(
+        "disconnect",
+        lua.create_function(move |_, ()| {
+            disconnected.cancel();
+            Ok(())
+        })?,
+    )?;
     ctx.set("cwd", request.cwd)?;
     ctx.set("trusted", true)?;
     ctx.set("interactive", request.interactive)?;
@@ -1313,12 +1325,19 @@ fn turn_table(
 fn empty_outcome(status: Status) -> Outcome {
     Outcome {
         status,
+        unsent: false,
         text: String::new(),
         usage: None,
         artifact: None,
         checks: None,
         error: None,
     }
+}
+
+fn cancel_unsent(prompt: Prompt) {
+    let mut outcome = empty_outcome(Status::Cancelled);
+    outcome.unsent = prompt.operation == Operation::Prompt;
+    let _ = prompt.result.send(Ok(outcome));
 }
 
 pub(crate) async fn drive(
@@ -1351,7 +1370,8 @@ pub(crate) async fn drive(
         registry,
         background: BackgroundFor::None,
     });
-    let opened = open(&lua, request, &access).await;
+    let disconnected = CancellationToken::new();
+    let opened = open(&lua, request, &access, disconnected.clone()).await;
     let (session, unload) = match opened {
         Ok(pair) => pair,
         Err(err) => {
@@ -1387,7 +1407,7 @@ pub(crate) async fn drive(
         }
     }
     if ready.send(Ok(())).is_ok() {
-        connection.run(&mut driver).await;
+        connection.run(&mut driver, disconnected).await;
     }
     driver.close.cancel();
     if close_session(&lua, connection.session).await {
@@ -1432,6 +1452,8 @@ impl Connection<'_> {
             return Err(Error::runtime(UNCONFIRMED_MODEL));
         }
         Ok(SessionInfo {
+            unsent: self.session.opt_bool("unsent").unwrap_or(false),
+            resume_hint: self.session.opt("resume_hint")?,
             can_fork: self.session.opt_bool("can_fork").unwrap_or(false),
             can_workflow: matches!(self.access.checks, Checks::Project(_))
                 && self.session.opt_bool("can_workflow").unwrap_or(false),
@@ -1465,11 +1487,19 @@ impl Connection<'_> {
         Ok(())
     }
 
-    async fn run(&self, driver: &mut Driver) {
+    async fn run(&self, driver: &mut Driver, disconnected: CancellationToken) {
         loop {
             let prompt = tokio::select! {
                 biased;
                 _ = driver.close.cancelled() => break,
+                _ = disconnected.cancelled() => {
+                    // Enter can race an idle disconnect on the Lua thread.
+                    driver.prompts.close();
+                    while let Some(prompt) = driver.prompts.recv().await {
+                        cancel_unsent(prompt);
+                    }
+                    break;
+                }
                 _ = self.unload.cancelled() => break,
                 _ = self.access.revoked(self.lua) => break,
                 Some(change) = driver.config.recv() => {
@@ -1499,7 +1529,7 @@ impl Connection<'_> {
                 break;
             };
             if prompt.cancel.is_cancelled() {
-                let _ = prompt.result.send(Ok(empty_outcome(Status::Cancelled)));
+                cancel_unsent(prompt);
                 continue;
             }
             if let Err(err) = self.validate(driver, None) {

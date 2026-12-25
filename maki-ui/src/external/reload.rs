@@ -149,10 +149,7 @@ impl Reopen {
             let Some((index, draft, partner, mut app)) = restoring.next().await else {
                 break;
             };
-            if !draft.is_empty() {
-                app.input_box.set_input(&draft);
-                app.input_box.buffer.move_to_end();
-            }
+            app.append_opening_draft(&draft);
             if let Some((partner, seen)) = partner {
                 pairs.push((app.state.session.id, partner, seen));
             }

@@ -205,6 +205,8 @@ impl Status {
 #[derive(Debug, Deserialize)]
 pub struct Outcome {
     pub status: Status,
+    #[serde(default)]
+    pub unsent: bool,
     pub text: String,
     pub usage: Option<Usage>,
     pub artifact: Option<String>,
@@ -313,6 +315,8 @@ pub type Choices = BTreeMap<String, Choice>;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SessionInfo {
+    pub unsent: bool,
+    pub resume_hint: Option<String>,
     pub can_fork: bool,
     pub can_workflow: bool,
     pub can_mcp: bool,

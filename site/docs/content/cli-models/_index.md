@@ -295,7 +295,10 @@ above your draft. It does the same if the connection drops or the reply
 cannot be saved. Copy the draft before closing the tab with `/close`.
 At an approval prompt, Esc declines the current request.
 
-If cancellation stops the CLI, check for partial changes before continuing.
+In Plan and in Build with Maki project tools, Esc asks Claude Code to
+cancel the turn. You can continue in the same tab when Claude confirms
+cancellation, even with resume disabled. If the CLI does not respond,
+Maki stops it. Check for partial changes before continuing.
 With resume enabled, select the tab in `/sessions` or send a new message
 to reconnect. Maki never retries the cancelled prompt or its tools.
 

@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,9 +60,9 @@ const FILE_CHANGED_UNDERNEATH: &str = "file changed underneath";
 const CURSOR_AHEAD: &str = "cursor ahead of session";
 const FRAME_DROPPED: &str = "frame was dropped";
 const LOG_BLOATED: &str = "too many stale meta records";
-/// Every append leaves a whole meta record behind and only the last one is ever
-/// read. Past this many, the log is rewritten and they all go away at once.
+/// A rewrite drops stale metadata and folds tool summaries into the last turn.
 const MAX_APPENDS: usize = 512;
+pub const EXTERNAL_TOOL_LIMIT: usize = 64;
 /// Where a rewrite that drops turns parks the log first, as `archive/<id>/`.
 const ARCHIVE_DIR: &str = "archive";
 /// Beside `<seq>.jsonl`, what sealed that window.
@@ -315,6 +316,39 @@ impl SessionClaim {
         Ok(())
     }
 
+    /// The prompt is already durable. Append each header once and let the next
+    /// regular checkpoint sync the turn, without stalling the UI on every tool.
+    pub fn checkpoint_tool<M, U, T>(
+        &self,
+        session: &mut Session<M, U, T>,
+        summary: String,
+    ) -> Result<(), SessionError>
+    where
+        M: Serialize + DeserializeOwned,
+        U: Serialize,
+        T: Serialize,
+    {
+        self.allows(session.id)?;
+        let Some(meta) = session.meta.external.as_mut() else {
+            return Err(SessionError::ExternalIdentity);
+        };
+        meta.push_tool(summary.clone());
+        let mut cursor = self.0.cursor.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(log) = cursor.as_mut()
+            && log.external
+            && log.saved_msg_count == session.messages.len()
+            && log.ensure_appendable(session).is_ok()
+        {
+            let mut buf = Vec::new();
+            append_record(&mut buf, &LogRecord::<(), (), ()>::ExternalTool { summary })?;
+            log.write_append(&buf, false)?;
+            log.saved_meta.clear();
+            return Ok(());
+        }
+        drop(cursor);
+        self.persist(session)
+    }
+
     /// For writes that bypass [`Self::persist`], which leave the cursor
     /// pointing at a file that is gone.
     fn forget_cursor(&self) {
@@ -525,6 +559,14 @@ pub struct ExternalMeta {
 }
 
 impl ExternalMeta {
+    fn push_tool(&mut self, summary: String) {
+        if self.last_tools.len() >= EXTERNAL_TOOL_LIMIT {
+            self.last_tools
+                .drain(..=self.last_tools.len() - EXTERNAL_TOOL_LIMIT);
+        }
+        self.last_tools.push(summary);
+    }
+
     fn valid_for(meta: Option<&Self>, cwd: &str, model: &str) -> bool {
         let Some(meta) = meta else {
             return !model.starts_with(EXTERNAL_PREFIX);
@@ -997,6 +1039,8 @@ enum LogRecord<M, U, T> {
     Msg { d: M },
     #[serde(rename = "out")]
     Out { id: String, d: T },
+    #[serde(rename = "cli_tool")]
+    ExternalTool { summary: String },
     #[serde(rename = "sub_msg")]
     SubMsg { sub: String, d: M },
     /// Written only when the frame changes. The last one wins on load.
@@ -1443,20 +1487,7 @@ impl SessionLog {
         }
         buf.extend_from_slice(&meta);
 
-        if let Err(e) = self
-            .file
-            .write_all(&buf)
-            .and_then(|()| self.file.sync_data())
-        {
-            // A failed write can leave partial bytes; roll back to the last
-            // record boundary so the file matches the unadvanced cursors and
-            // a retry appends cleanly instead of duplicating records.
-            let _ = self.file.set_len(self.saved_len);
-            return Err(StorageError::from(e).into());
-        }
-
-        self.saved_len += buf.len() as u64;
-        self.appends += 1;
+        self.write_append(&buf, true)?;
         self.saved_msg_count = new_msg_count;
         self.saved_tool_ids.extend(new_tool_ids);
         for (sub_id, count) in new_sub_counts {
@@ -1466,7 +1497,24 @@ impl SessionLog {
         if frame_changed {
             self.saved_frame = session.frame.clone();
         }
+        Ok(())
+    }
 
+    fn write_append(&mut self, buf: &[u8], sync: bool) -> Result<(), SessionError> {
+        let write = self
+            .file
+            .write_all(buf)
+            .and_then(|()| if sync { self.file.sync_data() } else { Ok(()) });
+        if let Err(e) = write {
+            // A failed write can leave partial bytes; roll back to the last
+            // record boundary so the file matches the unadvanced cursors and
+            // a retry appends cleanly instead of duplicating records.
+            let _ = self.file.set_len(self.saved_len);
+            return Err(StorageError::from(e).into());
+        }
+
+        self.saved_len += buf.len() as u64;
+        self.appends += 1;
         Ok(())
     }
 
@@ -1712,7 +1760,7 @@ where
         if line.is_empty() {
             continue;
         }
-        ends_with_meta = false;
+        let after_meta = mem::take(&mut ends_with_meta);
         let record: LogRecord<M, U, T> = match serde_json::from_slice(line) {
             Ok(r) => r,
             Err(e) => {
@@ -1755,6 +1803,12 @@ where
                 got_header = true;
             }
             LogRecord::Msg { d } => messages.push(d),
+            LogRecord::ExternalTool { summary } => {
+                if after_meta && let Some(saved) = &mut meta.external {
+                    saved.push_tool(summary);
+                    ends_with_meta = true;
+                }
+            }
             LogRecord::Out { id: out_id, d } => {
                 tool_outputs.insert(out_id, Arc::new(d));
             }
@@ -1795,7 +1849,7 @@ where
     {
         return Err(SessionError::ExternalIdentity);
     }
-    // Each append ends with metadata. A torn tail invalidates the previous turn's resume ID.
+    // Only completed tool headers can follow the last metadata without invalidating the resume ID.
     if !ends_with_meta && let Some(saved) = &mut meta.external {
         saved.remote_id = None;
         saved.status = ExternalStatus::Interrupted;
@@ -2139,8 +2193,8 @@ fn scan_jsonl_header(path: &Path) -> Option<ScannedHeader> {
     })
 }
 
-/// A torn external append can leave the last ownership record several lines back.
-/// Other scans only trust the final line.
+/// External logs can end in tool summaries or a torn append. Scan back to the
+/// last metadata record for those logs. Native scans trust only the final line.
 fn read_tail<T>(file: &mut File, recover: bool, decode: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
     let mut tail = TAIL_BUF.min(len);
@@ -2265,10 +2319,8 @@ struct LastMeta {
     total: StoredTokenUsage,
 }
 
-/// The last `meta` record's usage fields, or None when the last line is not a
-/// `meta`.
-fn read_last_meta_usage(file: &mut File) -> Option<LastMeta> {
-    read_tail(file, false, |last_line| {
+fn read_last_meta_usage(file: &mut File, external: bool) -> Option<LastMeta> {
+    read_tail(file, external, |last_line| {
         let Ok(ScanUsageRecord::Meta {
             usage_by_spec,
             usage_by_model,
@@ -2294,7 +2346,7 @@ fn scan_usage_jsonl(path: &Path) -> Option<SessionUsage> {
         mut usage_by_spec,
         usage_by_model,
         total,
-    } = read_last_meta_usage(&mut file)?;
+    } = read_last_meta_usage(&mut file, header.v == EXTERNAL_LOG_FORMAT)?;
     rekey_bare_usage(&header.model, &mut usage_by_spec, usage_by_model);
 
     Some(SessionUsage {
@@ -5480,7 +5532,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interrupted_tool_checkpoints_append_one_header_and_restore_the_window() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let mut session: TestSession = Session::new("", "/project");
+        session.meta.external = Some(ExternalMeta {
+            status: ExternalStatus::Interrupted,
+            ..external_meta(&session.cwd)
+        });
+        session.push_message(user_message("saved"));
+        let claim = claim_for(dir, &session);
+        claim.persist(&session).unwrap();
+        for id in 0..=super::EXTERNAL_TOOL_LIMIT {
+            claim
+                .checkpoint_tool(&mut session, format!("tool-{id}"))
+                .unwrap();
+        }
+        let log = fs::read_to_string(jsonl_path(dir, session.id)).unwrap();
+        assert_eq!(log.matches("tool-1\"").count(), 1);
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        let saved = loaded.meta.external.unwrap();
+        assert_eq!(saved.last_tools.len(), super::EXTERNAL_TOOL_LIMIT);
+        assert_eq!(saved.last_tools[0], "tool-1");
+        assert_eq!(
+            saved.remote_id,
+            session.meta.external.as_ref().unwrap().remote_id
+        );
+        claim.persist(&session).unwrap();
+        let loaded = TestSession::load_from(session.id, dir).unwrap();
+        assert_eq!(loaded.meta.external, session.meta.external);
+    }
+
     #[test_case(r#"{"t":"meta","external":"#; "truncated_meta")]
+    #[test_case("{\"t\":\"msg\",\"d\":\"unsettled\"}\n{\"t\":\"cli_tool\",\"summary\":\"x\"}"; "tool_after_torn_turn")]
     #[test_case(r#"{"t":"msg","d":"unsettled"}"#; "message_without_meta")]
     fn incomplete_external_append_cannot_resume(tail: &str) {
         let tmp = TempDir::new().unwrap();

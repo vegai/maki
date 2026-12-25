@@ -1750,8 +1750,13 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 /// session ID, instructions and selected profile. `ctx.interactive` is true
 /// for a terminal tab and false for print mode. Return a table with
 /// `prompt(self, turn, text)`, `cancel(self)` and `close(self)`.
+/// Call `ctx.disconnect()` when an idle CLI exits so Maki can reconnect
+/// before sending the next prompt. For a session without resume support,
+/// `resume_hint` can explain how to enable it for future sessions.
 /// Use `turn:emit({kind="text", delta=text})` for progress. Return
 /// `{status="completed", text=answer}` for the final message.
+/// If cancellation occurred before dispatch, return
+/// `{status="cancelled", text="", unsent=true}` to restore the draft.
 ///
 /// Set `project_tools = true` only for an interactive Build driver that
 /// disables the provider's own file and command tools. Requires `fs_read`,
@@ -1905,6 +1910,9 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 /// user text, when available. If Maki attached context, use
 /// `opts.interrupted_digest` instead. This is the lowercase SHA-256 hex
 /// digest of the complete prompt. Use it only to verify the local transcript.
+/// Set `unsent = true` on the resumed session only if you verified that
+/// the CLI never recorded the interrupted prompt. Maki moves it back
+/// to the editor for review.
 /// Return the same `remote_id` and confirmed options or fail without opening
 /// a new conversation. Do not replay saved messages or send a prompt.
 ///

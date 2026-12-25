@@ -815,6 +815,14 @@ impl App {
         self.input_box.buffer.move_to_end();
     }
 
+    pub(crate) fn recovered_writers(text: &str) -> Writers {
+        let mut writers = Writers::default();
+        if let Some(stored) = turn_writers(text) {
+            writers.add(&unknown_writer(stored));
+        }
+        writers
+    }
+
     /// The event loop owns the policy and the providers, so it resolves the
     /// model and this only adopts it.
     pub(crate) fn apply_loaded_session(

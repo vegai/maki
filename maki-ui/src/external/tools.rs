@@ -111,15 +111,13 @@ impl App {
         if self.state.cli().turn.is_none() {
             return;
         }
-        if let Some(meta) = &mut self.state.session_mut().meta.external {
-            if meta.last_tools.len() >= TOOL_LIMIT {
-                meta.last_tools.remove(0);
-            }
-            meta.last_tools.push(summary);
-            if let Err(error) = self.state.claim.persist(&self.state.session) {
-                tracing::warn!(%error, "Could not save CLI tool history");
-                self.flash("Could not save CLI tool history".into());
-            }
+        if let Err(error) = self
+            .state
+            .claim
+            .checkpoint_tool(Arc::make_mut(&mut self.state.session), summary)
+        {
+            tracing::warn!(%error, "Could not save CLI tool history");
+            self.flash("Could not save CLI tool history".into());
         }
     }
 
