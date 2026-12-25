@@ -84,6 +84,13 @@ docs checks and the offline ACP suites. It needs `just`, StyLua, rustfmt,
 Clippy, cargo-nextest, Python 3, Node.js and working Bubblewrap.
 It disables live model tests. Cargo can still download missing dependencies.
 
+With `--packages`, the script extracts both binary packages and runs
+`packaging/test-runtime.py` before copying them to the output directory.
+The checks cover model discovery, plugin overrides, migration and rollback
+in a temporary home. Install `rpm2cpio`, `cpio` and `zstd` on the build host.
+The Arch check runs in the Arch build environment and needs Python 3 there.
+To check an installed package, run `python3 packaging/test-runtime.py /usr`.
+
 The script builds in a temporary directory with incremental compilation and
 debug symbols disabled. It removes the Cargo target before building packages
 and cleans up on exit. Your usual `target/debug` is untouched.

@@ -66,7 +66,18 @@ export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} CARGO_INCREMENTAL=0
 
 if [[ -n $output ]]; then
     rm -rf -- "$work/target"
-    MAKI_ACP_PLUGIN="$work/acp" ./packaging/build.sh both "$output"
+    MAKI_ACP_PLUGIN="$work/acp" ./packaging/build.sh both "$work/packages"
+    mkdir "$work/fedora" "$work/arch"
+    rpm2cpio "$work/packages/"*.x86_64.rpm | (cd "$work/fedora" && cpio --quiet -idm --no-absolute-filenames)
+    tar -xf "$work/packages/"*.pkg.tar.zst -C "$work/arch"
+    python3 packaging/test-runtime.py "$work/fedora/usr"
+    runner=()
+    if ! command -v makepkg >/dev/null; then
+        runner=(toolbox run --container "${MAKI_ARCH_TOOLBOX:-maki-arch}")
+    fi
+    "${runner[@]}" python3 "$PWD/packaging/test-runtime.py" "$work/arch/usr"
+    mkdir -p "$output"
+    cp --update=none-fail "$work/packages/"* "$output/"
     (
         cd "$work/acp"
         name=maki-acp-vibe-$acp
