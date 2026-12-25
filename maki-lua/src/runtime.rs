@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use futures::FutureExt;
 use maki_agent::agent::CompactAnswer;
 use maki_agent::cancel::{CancelMap, CancelSlot, CancelToken};
 use maki_agent::permissions::{LayerAnswer, LayerVerdict, PluginRuleStore};
@@ -42,6 +43,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::task::coop::unconstrained;
 use tokio::task::{JoinHandle as LocalJoinHandle, LocalSet, spawn_local, yield_now};
 use tokio::time::{sleep, sleep_until, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
@@ -3345,6 +3347,15 @@ impl SpawnQueue {
     }
 }
 
+/// Takes a message that is already there. Use this on the Lua thread instead of
+/// tokio's `try_recv`, which parks the thread when it meets a half-finished
+/// send. That park shares its wake-up with the host's `block_on` and can eat the
+/// one meant for the `LocalSet`, which can then sleep for good. Such a send
+/// counts as not there yet here.
+pub(crate) fn recv_ready<T>(rx: &mut UnboundedReceiver<T>) -> Option<T> {
+    unconstrained(rx.recv()).now_or_never().flatten()
+}
+
 /// A queue's receiving end, kept next to its sender until the dispatcher
 /// takes it, so the queue has exactly one reader.
 pub(crate) struct QueueRx<T>(RefCell<Option<UnboundedReceiver<T>>>);
@@ -3537,13 +3548,19 @@ async fn run_work_fn(
 /// cheaply, but the bodies compete for the `MAX_INFLIGHT_TOOLS` budget so
 /// `for i=1,10000 do maki.defer_fn(f, 0) end` can't run 10k coroutines at
 /// once. Errors are logged and dropped, nobody is awaiting a result.
+///
+/// It also comes after `ui_claimed`. The event loop starts only once every
+/// plugin loaded, so a callback asking the UI before that would hold the
+/// drain barrier for good, and the next load with it.
 fn spawn_deferred_callback(
     lua: &Lua,
     gate: &Rc<InflightGate>,
+    ui_claimed: &watch::Receiver<bool>,
     cb: DeferredCallback,
 ) -> LocalJoinHandle<()> {
     let lua = lua.clone();
     let gate = Rc::clone(gate);
+    let mut ui_claimed = ui_claimed.clone();
     spawn_local(async move {
         // Biased, so a stop that lands as the gate opens still wins. Once the
         // guard is held the drain barrier waits for it, and a `clear_plugin`
@@ -3553,6 +3570,7 @@ fn spawn_deferred_callback(
             () = cb.cancel.cancelled() => None,
             guard = async {
                 sleep(cb.delay).await;
+                let _ = ui_claimed.wait_for(|claimed| *claimed).await;
                 gate.acquire().await
             } => Some(guard),
         };
@@ -3817,7 +3835,7 @@ async fn drain_barrier(
     loop {
         gate.drain().await;
         let mut held = false;
-        while let Ok(task) = spawn_rx.try_recv() {
+        while let Some(task) = recv_ready(spawn_rx) {
             held |= matches!(task.lifetime, TaskLifetime::Held);
             spawn_async_task(lua, gate, task);
         }
@@ -5933,6 +5951,9 @@ pub(crate) struct LuaThread {
     pub hint_reader: crate::api::util::command::HintReader,
     pub input_rules_reader: InputRulesReader,
     pub ui_action_rx: Option<UnboundedReceiver<UiAction>>,
+    /// Whether an event loop took `ui_action_rx`. True from the start on a
+    /// host without a UI, where nothing ever will.
+    pub ui_claimed: watch::Sender<bool>,
     pub ui_waker: UiWaker,
     /// What [`load_user_source`] found on the Lua thread, for the host to
     /// report.
@@ -5960,6 +5981,7 @@ pub fn spawn(
     let shutdown_thread = Arc::clone(&shutdown);
     let (init_tx, init_rx) = sync_channel::<Result<(), PluginError>>(1);
     let (ui_action_tx, ui_action_rx) = unbounded_channel::<UiAction>();
+    let (ui_claimed, ui_claimed_thread) = watch::channel(interaction != Interaction::Tty);
     let ui_waker = UiWaker::default();
     let ui_waker_thread = ui_waker.clone();
     let (command_writer, command_reader) = LuaCommandWriter::new();
@@ -6071,11 +6093,11 @@ pub fn spawn(
 
             runtime.block_on(local.run_until(async {
                 loop {
-                    while let Ok(task) = spawn_rx.try_recv() {
+                    while let Some(task) = recv_ready(&mut spawn_rx) {
                         spawn_async_task(&rt.lua, &gate, task);
                     }
-                    while let Ok(cb) = defer_rx.try_recv() {
-                        spawn_deferred_callback(&rt.lua, &gate, cb);
+                    while let Some(cb) = recv_ready(&mut defer_rx) {
+                        spawn_deferred_callback(&rt.lua, &gate, &ui_claimed_thread, cb);
                     }
                     // Nothing to serve, so spend the lull on native codegen.
                     // One chunk per pass with a yield in between, so no request
@@ -6103,7 +6125,7 @@ pub fn spawn(
                             Some(None)
                         }
                         Some(cb) = defer_rx.recv() => {
-                            spawn_deferred_callback(&rt.lua, &gate, cb);
+                            spawn_deferred_callback(&rt.lua, &gate, &ui_claimed_thread, cb);
                             Some(None)
                         }
                         msg = rx.recv() => msg.map(Some),
@@ -6546,6 +6568,7 @@ pub fn spawn(
         hint_reader,
         input_rules_reader,
         ui_action_rx: Some(ui_action_rx),
+        ui_claimed,
         ui_waker,
         key_lint,
     })
@@ -6593,9 +6616,8 @@ mod tests {
     use crate::api::util::dispatch::{DepthGuard, MAX_HOOK_DEPTH, Reentry};
     #[cfg(target_os = "linux")]
     use crate::api::workspace::private_dir::create_private_dir;
-    use crate::jobs::{JobSpec, STDIN_QUEUE_BYTES};
+    use crate::jobs::JobSpec;
     use crate::loader::HOST_RUNTIME;
-    use futures::FutureExt;
     use maki_agent::agent::{CompactJob, CompactLink, CompactReason};
     use maki_agent::cancel::CancelTrigger;
     use std::future::poll_fn;
@@ -6727,7 +6749,6 @@ mod tests {
         HighlightWait,
         Painter,
         CompactState,
-        WaitingSend,
         FileLock,
         #[cfg(target_os = "linux")]
         PrivateDir,
@@ -6758,7 +6779,6 @@ mod tests {
     #[test_case(LuaOwned::HighlightWait ; "highlight_wait")]
     #[test_case(LuaOwned::Painter ; "painter")]
     #[test_case(LuaOwned::CompactState ; "compact_state")]
-    #[test_case(LuaOwned::WaitingSend ; "waiting_send")]
     #[test_case(LuaOwned::FileLock ; "file_lock")]
     #[cfg_attr(target_os = "linux", test_case(LuaOwned::PrivateDir ; "private_dir"))]
     fn dropped_by_collector_releases_its_hold(owned: LuaOwned) {
@@ -6864,38 +6884,6 @@ mod tests {
                 );
                 owed.paint();
                 assert_eq!(changes.load(Ordering::SeqCst), 1, "the frame still lands");
-            }
-            LuaOwned::WaitingSend => {
-                let id = with_jobs(&lua, |store| {
-                    store.start(JobSpec {
-                        pipe_stdin: true,
-                        ..JobSpec::new(JobOwner::Task(1), SLEEPING_JOB)
-                    })
-                })
-                .unwrap();
-                let writer = || {
-                    with_jobs(&lua, |store| store.stdin_writer(id, Some(1), TEST_PLUGIN)).unwrap()
-                };
-                let room_for_one_empty_send = vec![0; STDIN_QUEUE_BYTES - 2 * size_of::<Vec<u8>>()];
-                assert!(
-                    HOST_RUNTIME
-                        .block_on(writer().send(room_for_one_empty_send))
-                        .is_ok()
-                );
-                let blocked = writer();
-                let mut sending = Box::pin(async move { blocked.send(vec![1]).await });
-                assert!(
-                    sending.as_mut().now_or_never().is_none(),
-                    "the send must wait for room before the collector drops it"
-                );
-
-                drop_in_collector(&lua, sending);
-
-                assert_eq!(
-                    writer().send(Vec::new()).now_or_never(),
-                    Some(Ok(0)),
-                    "the dropped send must hand back its place and the room it held"
-                );
             }
             LuaOwned::FileLock => {
                 let file = NamedTempFile::new().unwrap();
@@ -7074,11 +7062,15 @@ mod tests {
         assert!(queue.timer_token(&quiet).is_cancelled());
     }
 
-    /// The clock is paused, so a timer still waiting out its hour lets the
-    /// shorter timeout fire at once.
+    /// The clock is paused, so a timer still waiting lets the shorter timeout
+    /// fire at once.
+    #[test_case(Duration::from_secs(3600), true ; "waiting_out_its_delay")]
+    #[test_case(Duration::ZERO, false ; "waiting_for_the_ui")]
     #[tokio::test(start_paused = true)]
-    async fn a_stopped_timer_ends_without_waiting_out_its_delay() {
-        const STILL_SLEEPING: &str = "the stopped timer still holds its task";
+    async fn a_stopped_timer_ends_at_once(delay: Duration, ui_claimed: bool) {
+        const STILL_WAITING: &str = "the stopped timer still holds its task";
+        const FIRED_EARLY: &str = "the timer did not wait";
+        let (_ui, ui_claimed) = watch::channel(ui_claimed);
         LocalSet::new()
             .run_until(async {
                 let lua = Lua::new();
@@ -7086,21 +7078,23 @@ mod tests {
                 let timer = spawn_deferred_callback(
                     &lua,
                     &Rc::new(gate()),
+                    &ui_claimed,
                     DeferredCallback {
                         func: lua.create_registry_value(true).unwrap(),
-                        delay: Duration::from_secs(3600),
+                        delay,
                         plugin: Arc::from("memory"),
                         cancel: cancel.clone(),
                         ceiling: None,
                     },
                 );
-                yield_now().await;
+                sleep(Duration::from_secs(1)).await;
+                assert!(!timer.is_finished(), "{FIRED_EARLY}");
 
                 cancel.cancel();
 
                 timeout(Duration::from_secs(1), timer)
                     .await
-                    .expect(STILL_SLEEPING)
+                    .expect(STILL_WAITING)
                     .expect("the timer task panicked");
             })
             .await;
@@ -9120,5 +9114,54 @@ mod tests {
 
         assert!(suffix.contains(&receipt_tag(MOVED_CALL_ID)), "{suffix}");
         assert_eq!(suffix.contains(STOP_TOOL), offers_stop, "{suffix}");
+    }
+
+    /// Lost wake-ups are a race inside tokio's channel (#2006), so this keeps
+    /// sends landing while the drains run. Every round waits for its answer,
+    /// which makes a single lost wake-up stop the whole test.
+    #[test]
+    fn draining_a_channel_keeps_the_local_set_awake() {
+        const CHANNELS: usize = 4;
+        const SENDERS: usize = 3;
+        const ROUNDS: usize = 20_000;
+        const BURST: usize = 8;
+        const LIMIT: Duration = Duration::from_secs(120);
+        const LOCAL_SET_ASLEEP: &str = "the LocalSet lost a wake-up";
+
+        let (done_tx, done_rx) = sync_channel(1);
+        thread::spawn(move || {
+            let local = LocalSet::new();
+            let drains = TaskTracker::new();
+            for _ in 0..CHANNELS {
+                let (tx, mut rx) = unbounded_channel::<Arc<Semaphore>>();
+                for _ in 0..SENDERS {
+                    let tx = tx.clone();
+                    HOST_RUNTIME.spawn(async move {
+                        let answered = Arc::new(Semaphore::new(0));
+                        for _ in 0..ROUNDS {
+                            for _ in 0..BURST {
+                                tx.send(Arc::clone(&answered)).unwrap();
+                            }
+                            let answers = answered.acquire_many(BURST as u32).await;
+                            answers.unwrap().forget();
+                        }
+                    });
+                }
+                drains.spawn_local_on(
+                    async move {
+                        while let Some(first) = rx.recv().await {
+                            iter::once(first)
+                                .chain(iter::from_fn(|| recv_ready(&mut rx)))
+                                .for_each(|answered| answered.add_permits(1));
+                        }
+                    },
+                    &local,
+                );
+            }
+            drains.close();
+            HOST_RUNTIME.block_on(local.run_until(drains.wait()));
+            let _ = done_tx.send(());
+        });
+        done_rx.recv_timeout(LIMIT).expect(LOCAL_SET_ASLEEP);
     }
 }

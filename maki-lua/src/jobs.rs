@@ -33,7 +33,7 @@ use crate::agent_autocmd::HostEvent;
 use crate::api::fs::{Line, LineCutter, MAX_READ_BYTES, expand_tilde};
 use crate::loader::EventHandle;
 use crate::plugin_permissions::Ceiling;
-use crate::runtime::{Narrowed, off_thread, with_jobs};
+use crate::runtime::{Narrowed, off_thread, recv_ready, with_jobs};
 
 const DEFAULT_TAIL: usize = 20;
 pub(crate) const MAX_TAIL_LINES: usize = 1024;
@@ -65,9 +65,9 @@ const NO_PID_ERR: &str = "the spawned job has no pid";
 pub(crate) const JOB_NOT_FOUND_ERR: &str = "job: not found";
 const NO_STDIN_ERR: &str = "job: stdin is not an open pipe";
 const STDIN_CLOSED_ERR: &str = "job: stdin is closed";
-/// Input a job may have queued and unread. A send past this waits for the
-/// child to read, the way [`JOB_QUEUE_BYTES`] holds back output.
-pub(crate) const STDIN_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const STDIN_FULL_ERR: &str = "job: stdin queue is full";
+/// Input a job may have queued and unread. A send past this fails.
+const STDIN_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 
 /// `agent.shell`, set once from config at startup. Jobs get built far away
 /// from any config, on whatever Lua thread runs the plugin, so they read it here.
@@ -668,7 +668,7 @@ impl JobStore {
         job_id: u32,
         task_id: Option<u64>,
         plugin: &str,
-    ) -> Result<StdinWriter, &'static str> {
+    ) -> Result<&StdinWriter, &'static str> {
         let job = self.jobs.get(&job_id).ok_or(JOB_NOT_FOUND_ERR)?;
         if !job.can_access(task_id, plugin) {
             return Err(JOB_NOT_FOUND_ERR);
@@ -676,7 +676,6 @@ impl JobStore {
         job.stdin
             .as_ref()
             .filter(|stdin| stdin.is_open())
-            .cloned()
             .ok_or(NO_STDIN_ERR)
     }
 
@@ -1200,7 +1199,7 @@ pub(crate) struct JobEvents {
 
 impl JobEvents {
     fn try_recv(&self) -> Option<JobEvent> {
-        let event = self.rx.try_lock().ok()?.try_recv().ok()?;
+        let event = recv_ready(&mut *self.rx.try_lock().ok()?)?;
         self.queue.popped(&event);
         Some(event)
     }
@@ -1336,19 +1335,16 @@ impl JobEventSender {
 
 /// What a message holds in the stdin queue. The fixed part keeps a flood of
 /// empty sends from queueing without bound, as [`queued_bytes`] does for
-/// output. The cap lets a message bigger than the whole queue wait for it to
-/// drain, instead of waiting for room that can never exist.
+/// output. The cap lets an empty queue take a message bigger than itself,
+/// which would otherwise never fit.
 fn stdin_permits(len: usize) -> u32 {
     (size_of::<Vec<u8>>() + len).min(STDIN_QUEUE_BYTES) as u32
 }
 
 /// The way into a child's stdin. Writes run on a task of their own, so a
-/// send returns once its data is queued instead of waiting for the child to
-/// read it. Each send queues one whole message, so two sends never
-/// interleave, and a send dropped while it waits for room has queued nothing.
-/// [`STDIN_QUEUE_BYTES`] bounds what waits unread, through permits the writer
-/// hands back as it writes.
-#[derive(Clone)]
+/// send never waits for the child to read. Each send queues one whole
+/// message, so two sends never interleave. [`STDIN_QUEUE_BYTES`] bounds what
+/// waits unread, through permits the writer hands back as it writes.
 pub(crate) struct StdinWriter {
     /// `None` ends stdin once everything queued before it is written.
     tx: UnboundedSender<Option<Vec<u8>>>,
@@ -1357,21 +1353,23 @@ pub(crate) struct StdinWriter {
 }
 
 impl StdinWriter {
-    /// Queues {data} once the queue has room for it. Fails once stdin is
-    /// closed or stopped, or the child closes its stdin or exits.
-    pub(crate) async fn send(&self, data: Vec<u8>) -> Result<usize, &'static str> {
+    /// Queues all of {data}, or nothing when the queue is full or stdin is
+    /// closed.
+    pub(crate) fn send(&self, data: Vec<u8>) -> Result<usize, &'static str> {
         let len = data.len();
         self.room
-            .acquire_many(stdin_permits(len))
-            .await
-            .map_err(|_| STDIN_CLOSED_ERR)?
+            .try_acquire_many(stdin_permits(len))
+            .map_err(|err| match err {
+                TryAcquireError::NoPermits => STDIN_FULL_ERR,
+                TryAcquireError::Closed => STDIN_CLOSED_ERR,
+            })?
             .forget();
         self.tx.send(Some(data)).map_err(|_| STDIN_CLOSED_ERR)?;
         Ok(len)
     }
 
     /// Ends stdin after what is already queued. Closing the room fails every
-    /// waiting and later send, so nothing lands behind the end.
+    /// later send, so nothing lands behind the end.
     fn close(&self) {
         self.room.close();
         let _ = self.tx.send(None);
@@ -1400,7 +1398,7 @@ fn spawn_stdin_writer(mut stdin: impl AsyncWrite + Unpin + Send + 'static) -> St
             }
             freed.add_permits(stdin_permits(data.len()) as usize);
         }
-        // A child that closed its stdin must not leave sends waiting for room.
+        // A child that closed its stdin must fail later sends.
         freed.close();
         let _ = stdin.shutdown().await;
     });
@@ -1581,7 +1579,6 @@ mod tests {
     use std::future::pending;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    use std::pin::pin;
     use std::sync::mpsc::sync_channel;
     use std::thread;
     use std::time::Duration;
@@ -1594,11 +1591,9 @@ mod tests {
     const JOB_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
     const JOB_POLL_INTERVAL: Duration = Duration::from_millis(10);
     /// What the in-memory child's pipe holds before a write waits, like an
-    /// OS pipe buffer.
+    /// OS pipe buffer. Far below the queue, so a full queue stays full until
+    /// the child reads.
     const PIPE_BYTES: usize = 64 * 1024;
-    /// Bigger than the pipe, so a waiting send is not written in one go.
-    const WAITING_BYTES: usize = 3 * PIPE_BYTES;
-    const FULL_QUEUE_WAITS: &str = "a send must wait while the queue is full";
     #[cfg(unix)]
     const EXIT_WITHOUT_REAP: &str =
         "an exit event must mean the child was reaped, or a later kill can signal a recycled pid";
@@ -1747,96 +1742,55 @@ mod tests {
         start_job(store, JobSpec::new(task_owner(1), "echo hello"))
     }
 
-    /// The in-memory child waits for the test to read, so the queue stays full.
-    async fn full_pipe(byte: u8) -> (StdinWriter, DuplexStream) {
+    /// A writer whose child is an in-memory pipe, so the test decides when
+    /// the child reads. The writer is a task, so call it inside the runtime.
+    fn piped_writer() -> (StdinWriter, DuplexStream) {
         let (child_stdin, child_reads) = duplex(PIPE_BYTES);
-        let writer = spawn_stdin_writer(child_stdin);
-        assert_eq!(
-            writer.send(vec![byte; STDIN_QUEUE_BYTES]).await,
-            Ok(STDIN_QUEUE_BYTES)
-        );
-        (writer, child_reads)
+        (spawn_stdin_writer(child_stdin), child_reads)
     }
 
-    #[cfg(unix)]
-    fn start_piped(store: &mut JobStore, owner: JobOwner, command: &str) -> u32 {
-        start_job(
-            store,
-            JobSpec {
-                pipe_stdin: true,
-                ..JobSpec::new(owner, command)
-            },
-        )
+    /// True once every queued message is written, false once the writer ended.
+    async fn queue_drained(writer: &StdinWriter) -> bool {
+        writer
+            .room
+            .acquire_many(STDIN_QUEUE_BYTES as u32)
+            .await
+            .is_ok()
     }
 
     #[test]
-    fn a_send_waiting_for_room_resumes_once_the_child_reads() {
+    fn a_full_queue_refuses_sends_until_the_child_reads() {
         runtime().block_on(async {
-            let (writer, mut child) = full_pipe(0).await;
-            let mut first = pin!(writer.send(vec![1; WAITING_BYTES]));
-            let mut second = pin!(writer.send(vec![2; WAITING_BYTES]));
-            assert!(
-                first.as_mut().now_or_never().is_none(),
-                "{FULL_QUEUE_WAITS}"
+            let (writer, mut child) = piped_writer();
+            assert_eq!(
+                writer.send(vec![0; STDIN_QUEUE_BYTES]),
+                Ok(STDIN_QUEUE_BYTES)
             );
-            assert!(
-                second.as_mut().now_or_never().is_none(),
-                "{FULL_QUEUE_WAITS}"
-            );
+            assert_eq!(writer.send(vec![1]), Err(STDIN_FULL_ERR));
 
-            let mut received = vec![0; STDIN_QUEUE_BYTES + 2 * WAITING_BYTES];
-            let (sent, read) = tokio::join!(
-                async { (first.await, second.await) },
-                child.read_exact(&mut received),
-            );
+            let mut received = vec![0; STDIN_QUEUE_BYTES];
+            child.read_exact(&mut received).await.unwrap();
+            assert!(queue_drained(&writer).await);
 
-            assert_eq!(sent, (Ok(WAITING_BYTES), Ok(WAITING_BYTES)));
-            read.unwrap();
-            let waited = &received[STDIN_QUEUE_BYTES..];
-            let whole = |sent: &[u8]| sent.iter().all(|&byte| byte == sent[0]);
-            assert!(
-                waited.chunks(WAITING_BYTES).all(whole)
-                    && waited.contains(&1)
-                    && waited.contains(&2),
-                "each send must arrive whole"
+            assert_eq!(writer.send(vec![2]), Ok(1));
+            assert_eq!(
+                child.read_u8().await.unwrap(),
+                2,
+                "a refused send must queue nothing"
             );
         });
     }
 
-    /// Cancelling a tool call drops its waiting `chansend`. The pipe must
-    /// stay usable, with nothing of the dropped message in it.
     #[test]
-    fn a_send_dropped_while_waiting_queues_nothing() {
+    fn closing_fails_later_sends_and_ends_after_the_queue() {
         runtime().block_on(async {
-            let (writer, mut child) = full_pipe(0).await;
-            {
-                let mut dropped = pin!(writer.send(vec![1; WAITING_BYTES]));
-                assert!(
-                    dropped.as_mut().now_or_never().is_none(),
-                    "{FULL_QUEUE_WAITS}"
-                );
-            }
-
-            let mut received = vec![0; STDIN_QUEUE_BYTES + 1];
-            let (sent, read) = tokio::join!(writer.send(vec![2]), child.read_exact(&mut received));
-
-            assert_eq!(sent, Ok(1));
-            read.unwrap();
-            assert_eq!(received[STDIN_QUEUE_BYTES], 2);
-        });
-    }
-
-    #[test]
-    fn closing_fails_a_waiting_send_and_ends_after_the_queue() {
-        runtime().block_on(async {
-            let (writer, mut child) = full_pipe(1).await;
-            let mut sending = pin!(writer.send(vec![2; WAITING_BYTES]));
-            assert!(
-                sending.as_mut().now_or_never().is_none(),
-                "{FULL_QUEUE_WAITS}"
+            let (writer, mut child) = piped_writer();
+            assert_eq!(
+                writer.send(vec![1; STDIN_QUEUE_BYTES]),
+                Ok(STDIN_QUEUE_BYTES)
             );
             writer.close();
-            assert_eq!(sending.await, Err(STDIN_CLOSED_ERR));
+            assert_eq!(writer.send(vec![2]), Err(STDIN_CLOSED_ERR));
 
             let mut received = Vec::new();
             child.read_to_end(&mut received).await.unwrap();
@@ -1846,19 +1800,18 @@ mod tests {
     }
 
     #[test]
-    fn a_child_that_closes_its_stdin_fails_waiting_sends() {
+    fn a_child_that_closes_its_stdin_fails_later_sends() {
         runtime().block_on(async {
-            let (writer, child) = full_pipe(0).await;
-            let mut sending = pin!(writer.send(vec![1]));
-            assert!(
-                sending.as_mut().now_or_never().is_none(),
-                "{FULL_QUEUE_WAITS}"
+            let (writer, child) = piped_writer();
+            assert_eq!(
+                writer.send(vec![0; STDIN_QUEUE_BYTES]),
+                Ok(STDIN_QUEUE_BYTES)
             );
 
             drop(child);
+            assert!(!queue_drained(&writer).await);
 
-            assert_eq!(sending.await, Err(STDIN_CLOSED_ERR));
-            assert_eq!(writer.send(vec![1]).await, Err(STDIN_CLOSED_ERR));
+            assert_eq!(writer.send(vec![1]), Err(STDIN_CLOSED_ERR));
         });
     }
 
@@ -1867,17 +1820,27 @@ mod tests {
     fn piped_stdin_reaches_the_job_until_it_is_closed() {
         const LINE: &str = "probe-stdin";
         let mut store = make_store();
-        let id = start_piped(&mut store, task_owner(1), "cat");
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(task_owner(1), "cat")
+            },
+        );
         let writer = store.stdin_writer(id, Some(1), TEST_PLUGIN).unwrap();
         let data = format!("{LINE}\n").into_bytes();
-        assert_eq!(
-            runtime().block_on(writer.send(data.clone())),
-            Ok(data.len())
-        );
+        assert_eq!(writer.send(data.clone()), Ok(data.len()));
         store.close_stdin(id, Some(1), TEST_PLUGIN).unwrap();
 
         let events = collect_until_exit(id, || store.next_event(&task_owner(1)));
-        assert_eq!(stdout_of(&events), [LINE]);
+        let stdout: Vec<&str> = events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                JobEvent::Stdout(line) => Some(line.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stdout, [LINE]);
         assert!(
             events
                 .iter()
@@ -1886,20 +1849,22 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test_case(false ; "without_a_pipe")]
-    #[test_case(true ; "after_closing_it")]
-    fn writing_to_a_closed_or_missing_stdin_is_an_error(pipe_stdin: bool) {
+    #[test_case::test_case(false, |_, _| () ; "without_a_pipe")]
+    #[test_case::test_case(true, |store, id| store.close_stdin(id, Some(1), TEST_PLUGIN).unwrap() ; "after_closing_it")]
+    #[test_case::test_case(true, |store, id| store.kill(id, Some(1), TEST_PLUGIN, None) ; "after_stopping_the_job")]
+    fn writing_to_a_closed_or_missing_stdin_is_an_error(
+        pipe_stdin: bool,
+        end: fn(&mut JobStore, u32),
+    ) {
         let mut store = make_store();
         let id = start_job(
             &mut store,
             JobSpec {
                 pipe_stdin,
-                ..JobSpec::new(task_owner(1), NEVER_ENDS)
+                ..JobSpec::new(task_owner(1), "sleep 30")
             },
         );
-        if pipe_stdin {
-            store.close_stdin(id, Some(1), TEST_PLUGIN).unwrap();
-        }
+        end(&mut store, id);
         assert!(matches!(
             store.stdin_writer(id, Some(1), TEST_PLUGIN),
             Err(NO_STDIN_ERR)
@@ -1914,7 +1879,13 @@ mod tests {
     #[test]
     fn another_task_cannot_write_to_the_pipe() {
         let mut store = make_store();
-        let id = start_piped(&mut store, task_owner(1), "cat");
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(task_owner(1), "cat")
+            },
+        );
         assert!(matches!(
             store.stdin_writer(id, Some(2), TEST_PLUGIN),
             Err(JOB_NOT_FOUND_ERR)
@@ -1923,7 +1894,13 @@ mod tests {
             store.close_stdin(id, Some(2), TEST_PLUGIN),
             Err(JOB_NOT_FOUND_ERR)
         );
-        let session_job = start_piped(&mut store, session_owner(MakiId::generate()), "cat");
+        let session_job = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(session_owner(MakiId::generate()), "cat")
+            },
+        );
         assert!(matches!(
             store.stdin_writer(session_job, None, "another-plugin"),
             Err(JOB_NOT_FOUND_ERR)
@@ -1934,38 +1911,19 @@ mod tests {
         );
     }
 
-    /// `jobstop` must release a `chansend` waiting on a child that never
-    /// reads, or the call would outlive the job.
-    #[cfg(unix)]
-    #[test]
-    fn stopping_a_job_fails_a_send_waiting_for_room() {
-        let mut store = make_store();
-        let id = start_piped(&mut store, task_owner(1), NEVER_ENDS);
-        let writer = store.stdin_writer(id, Some(1), TEST_PLUGIN).unwrap();
-        runtime().block_on(async {
-            assert_eq!(
-                writer.send(vec![0; STDIN_QUEUE_BYTES]).await,
-                Ok(STDIN_QUEUE_BYTES)
-            );
-            let mut sending = pin!(writer.send(vec![1]));
-            assert!(
-                sending.as_mut().now_or_never().is_none(),
-                "{FULL_QUEUE_WAITS}"
-            );
-
-            store.kill(id, Some(1), TEST_PLUGIN, None);
-
-            assert_eq!(sending.await, Err(STDIN_CLOSED_ERR));
-        });
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_completed_session_job_drops_its_stdin() {
         let lua = Lua::new();
         let owner = session_owner(MakiId::generate());
         let mut store = make_store();
-        let id = start_piped(&mut store, owner.clone(), "true");
+        let id = start_job(
+            &mut store,
+            JobSpec {
+                pipe_stdin: true,
+                ..JobSpec::new(owner.clone(), "true")
+            },
+        );
         collect_until_exit(id, || store.next_event(&owner));
         store.complete(&lua, id, 0);
         assert!(matches!(

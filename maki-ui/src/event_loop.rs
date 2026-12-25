@@ -20,7 +20,9 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 
-use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use futures::future::{LocalBoxFuture, select_all};
 use futures::stream::{FuturesUnordered, StreamExt};
 use maki_agent::agent::SessionExport;
@@ -99,6 +101,7 @@ use ratatui::Frame;
 
 use crate::storage_writer::StorageWriter;
 use crate::terminal::{self, BlockedKind, ProgramState, ProgramStatusReporter, cursor_style};
+use crate::terminal_image;
 
 static HIGHLIGHT_WARMUP: Once = Once::new();
 static UPDATE_CHECK: Once = Once::new();
@@ -1160,6 +1163,7 @@ impl UiDriver {
         let (guard, terminal) = terminal::TerminalGuard::init(max_log_bytes)?;
         crate::color_compat::init();
         appearance::init(ui.theme.as_ref());
+        terminal::detect_ctrl_h();
         let mut state = UiState {
             notifier: terminal::TerminalNotifier::new(ui.notifications).await,
             program_status: ui.program_status.then(ProgramStatusReporter::new),
@@ -1310,6 +1314,11 @@ impl UiState {
             Event::FocusLost => self.focus.report(Focus::Unfocused),
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.focus.note_input();
+                let key = if terminal::ctrl_h_is_backspace() {
+                    normalize_key(key)
+                } else {
+                    key
+                };
                 return Some(Event::Key(Key::from_event(key).map_or(key, KeyEvent::from)));
             }
             Event::Key(_) => {}
@@ -1317,7 +1326,10 @@ impl UiState {
                 self.focus.note_input();
                 return Some(event);
             }
-            _ => return Some(event),
+            Event::Resize(..) => {
+                terminal_image::invalidate_if_font_changed();
+                return Some(event);
+            }
         }
         None
     }
@@ -2546,6 +2558,18 @@ impl Workspace for EventLoop<'_> {
         }
         Ok(true)
     }
+}
+
+/// Used when [`terminal::ctrl_h_is_backspace`] holds. Alt is kept, so
+/// Alt+Backspace still deletes a word.
+fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    if key.code == KeyCode::Char('h')
+        && key.modifiers.difference(KeyModifiers::ALT) == KeyModifiers::CONTROL
+    {
+        key.code = KeyCode::Backspace;
+        key.modifiers.remove(KeyModifiers::CONTROL);
+    }
+    key
 }
 
 impl<'t> EventLoop<'t> {
@@ -4450,5 +4474,20 @@ mod tests {
                 .await
                 .is_ok_and(|next| next.is_none())
         );
+    }
+
+    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL, KeyCode::Backspace, KeyModifiers::NONE ; "ctrl_h_is_backspace")]
+    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::ALT), KeyCode::Backspace, KeyModifiers::ALT ; "ctrl_alt_h_is_alt_backspace")]
+    #[test_case(KeyCode::Char('h'), KeyModifiers::NONE, KeyCode::Char('h'), KeyModifiers::NONE ; "plain_h_untouched")]
+    #[test_case(KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT), KeyCode::Char('h'), KeyModifiers::CONTROL.union(KeyModifiers::SHIFT) ; "ctrl_shift_h_untouched")]
+    #[test_case(KeyCode::Char('g'), KeyModifiers::CONTROL, KeyCode::Char('g'), KeyModifiers::CONTROL ; "other_ctrl_untouched")]
+    fn normalize_key_cases(
+        code: KeyCode,
+        modifiers: KeyModifiers,
+        want_code: KeyCode,
+        want_modifiers: KeyModifiers,
+    ) {
+        let got = normalize_key(KeyEvent::new(code, modifiers));
+        assert_eq!((got.code, got.modifiers), (want_code, want_modifiers));
     }
 }

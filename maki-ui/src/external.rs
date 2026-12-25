@@ -22,6 +22,7 @@ use arc_swap::ArcSwapOption;
 use color_eyre::eyre::{bail, eyre};
 use color_eyre::{Report, Result};
 use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use futures::FutureExt;
 use futures::future::join_all;
 use maki_agent::external::{
     CODE, Choice, Choices, Descriptor, Event, Fork, Open, Operation, Outcome, Progress,
@@ -60,6 +61,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::{OnceCell, oneshot};
+use tokio::task::unconstrained;
 use tracing::warn;
 
 use crate::app::session_state::rules_to_stored;
@@ -72,6 +74,7 @@ use crate::components::input::{COMMAND_PREFIX, InputAction, InputBox, Placeholde
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::mcp_picker::McpPicker;
+use crate::components::scrollbar::ScrollOwner;
 use crate::components::status_bar::UsageStats;
 use crate::components::{
     Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Status as UiStatus,
@@ -1300,7 +1303,7 @@ impl PickerItem for AgentChoice {
 }
 
 fn agent_picker(names: Vec<AgentChoice>) -> ListPicker<AgentChoice> {
-    let mut picker = ListPicker::new();
+    let mut picker = ListPicker::new(ScrollOwner::Tabs);
     picker.open(names, "Agent or open tab");
     picker
 }
@@ -3244,7 +3247,12 @@ impl App {
         let prompt = turn.operation == Operation::Prompt;
         if let Some(mut settled) = self.state.cli_mut().turn.take() {
             settled.events.close();
-            while let Ok(event) = settled.events.try_recv() {
+            // The event loop may drop this future on any yield. Once we take
+            // the result, finish the turn even if the coop budget runs out.
+            while let Some(event) = unconstrained(settled.events.recv())
+                .now_or_never()
+                .flatten()
+            {
                 self.progress(event);
             }
         }
@@ -3648,6 +3656,7 @@ mod tests {
     use crate::components::{Action, DisplayRole, ExitRequest, ToolStatus};
     use crate::{AppSession, OpenSession};
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    use futures::FutureExt;
     use maki_agent::CancelToken;
     use maki_agent::command::{CommandScope, CustomCommand};
     use maki_agent::external::{Event as AgentEvent, Progress, Session, SessionError};
@@ -5403,7 +5412,18 @@ maki.agent.register({
         fs::write(src.join("visible.txt"), "hello").unwrap();
         let tab = tabs.focused_app();
         tab.send(CALLS.to_string()).unwrap();
-        while tab.next().await.unwrap().is_none() {}
+        // An external editor can leave a whole turn waiting for one poll.
+        let turn = tab.state.cli_mut().turn.as_mut().unwrap();
+        let (tx, rx) = oneshot::channel();
+        let result = mem::replace(&mut turn.result, rx);
+        tx.send(
+            timeout(Duration::from_secs(30), result)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(tab.next().now_or_never().unwrap().unwrap().is_some());
         let chat = &tab.chats[0];
         assert_eq!(chat.message_count(), CALLS + 2);
         for i in 1..=CALLS {
@@ -5481,10 +5501,15 @@ maki.agent.register({
     #[cfg(unix)]
     #[test_case('s', 1; "session_rule_covers_waiting_call")]
     #[test_case('y', 2; "once_needs_two_answers")]
+    #[test_case('a', 1; "unsaved_project_rule_warns_and_covers_waiting_call")]
     #[tokio::test]
     async fn parallel_project_tools_share_permission_prompts(answer: char, expected: usize) {
         const LIMIT: Duration = Duration::from_secs(10);
-        let (_host, _dir, mut tabs) = project_tabs().await;
+        const PROJECT_PERMISSIONS: &str = ".maki/permissions.toml";
+        let (_host, dir, mut tabs) = project_tabs().await;
+        if answer == 'a' {
+            fs::create_dir_all(dir.path().join(PROJECT_PERMISSIONS)).unwrap();
+        }
         tabs.focused_app().send("parallel".into()).unwrap();
         let mut prompts = 0;
         timeout(LIMIT, async {
@@ -5497,7 +5522,7 @@ maki.agent.register({
                 }
                 prompts += 1;
                 tabs.input(Event::Key(KeyCode::Char(answer).into()));
-                if answer == 's' {
+                if answer != 'y' {
                     tabs.input(Event::Key(KeyCode::Enter.into()));
                 }
             }
@@ -5507,6 +5532,14 @@ maki.agent.register({
         assert_eq!(prompts, expected);
         let tab = tabs.focused_app();
         assert_eq!(tab.test_meta().last_tools, ["bash  completed"; 2]);
+        if answer == 'a' {
+            let chat = &tab.chats[0];
+            assert!((0..chat.message_count()).any(|index| {
+                let message = chat.message_at(index).unwrap();
+                matches!(message.role, DisplayRole::Notice)
+                    && message.text.contains(PROJECT_PERMISSIONS)
+            }));
+        }
         tabs.shutdown().await.unwrap();
     }
 

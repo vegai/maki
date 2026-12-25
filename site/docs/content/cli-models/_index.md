@@ -66,7 +66,7 @@ When both modes confirm the same model, Maki can attach the most recent
 completed exchange to your next prompt. Use `/handoff` to see the quote
 or `/handoff clear` to remove it. See [mode context](/docs/context/#cli-model-sessions).
 
-Press Ctrl+H to see the shortcuts available in this tab. In Build with
+Run `/help` to see the shortcuts available in this tab. In Build with
 [Maki project tools](#maki-project-tools), type `!git status` to run a
 command yourself. Maki runs it on the host immediately. The next prompt
 in this tab includes the command and its output once it finishes.
@@ -230,8 +230,9 @@ Maki leaves it off when you reopen or fork a tab. Vibe does not offer this
 switch.
 
 Use `/close` to close the current tab or `/exit` to quit Maki.
-Open the keybinding list with `/help` or Ctrl+H. Use `/theme` to preview
-a color theme. Press Enter to save it or Esc to restore the previous theme.
+Open the keybinding list with `/help`. Ctrl+H also opens it in terminals that
+support the Kitty keyboard protocol. Use `/theme` to preview a color theme.
+Press Enter to save it or Esc to restore the previous theme.
 
 Use Ctrl+P or `/sessions` to switch conversations. Use `/rename TITLE` to
 name the current one. In the original trusted directory, selecting a saved

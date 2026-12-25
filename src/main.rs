@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod cli;
 mod cmd;
 mod interrupt;
@@ -10,12 +12,16 @@ mod setup;
 mod subagent_tasks;
 mod update;
 
+use std::env;
 use std::time::Duration;
 
 use clap::{Parser, error::ErrorKind};
 
 use cli::Cli;
 
+/// Every tool maki starts would inherit this secret, and could use it to leave
+/// the terminal a command to run after a restart (OSC 7577).
+const RESUME_TOKEN_VAR: &str = "OSC7577_TOKEN";
 /// How long a final telemetry export may take before maki stops waiting.
 const TELEMETRY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// A command that returned an error, or a `--print` run that ended in one.
@@ -36,8 +42,14 @@ impl Drop for ExitOnPanic {
     }
 }
 
+fn main() -> std::io::Result<()> {
+    // SAFETY: the first threads come with the runtime in `run`.
+    unsafe { env::remove_var(RESUME_TOKEN_VAR) };
+    run()
+}
+
 #[tokio::main]
-async fn main() -> std::io::Result<()> {
+async fn run() -> std::io::Result<()> {
     color_eyre::install().ok();
     let _exit = ExitOnPanic;
     let cli = match Cli::try_parse() {

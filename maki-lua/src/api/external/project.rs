@@ -247,7 +247,8 @@ impl TurnPermissions {
                     }
                     continue;
                 }
-                if event.tool_row_id() != Some(&key) {
+                if !matches!(event, AgentEvent::Notice { .. }) && event.tool_row_id() != Some(&key)
+                {
                     continue;
                 }
                 let terminal = matches!(event, AgentEvent::ToolDone(_));

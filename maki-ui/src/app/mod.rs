@@ -59,7 +59,7 @@ use crate::components::permission_prompt::PermissionPrompt;
 use crate::components::permissions_picker::PermissionsPicker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::rewind_picker::{RewindPicker, RewindPickerAction};
-use crate::components::scrollbar;
+use crate::components::scrollbar::{self, ScrollOwner, ScrollTarget};
 use crate::components::search_modal::{SearchAction, SearchModal};
 use crate::components::status_bar::{Motion, StatusBar};
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
@@ -194,10 +194,6 @@ const IMPLEMENT_PARALLEL_HINT: &str = "Use batch+task to parallelize, assign eac
 
 const MISSING_TOOL_COMPLETION: &str = "Tool did not report completion before the turn ended";
 const NOTIFICATION_PREVIEW_CHARS: usize = 200;
-/// An API error carries the provider's raw response body, sometimes a whole
-/// HTML page from a broken proxy, and the bubble stays for the rest of the
-/// session. Well above any real error message, small enough to not drown chat.
-const ERROR_BUBBLE_MAX_CHARS: usize = 2_000;
 
 /// Depth budget for `maki.api.run_command` chains. Aliases nest a level or two
 /// in practice; the cap only exists so a command aliasing itself reports an
@@ -556,6 +552,13 @@ impl AppServices {
     }
 }
 
+/// A drag that started on a thumb: what it scrolls and how many rows below the
+/// thumb's top the pointer grabbed it.
+pub(super) struct ScrollDrag {
+    pub(super) owner: ScrollOwner,
+    pub(super) grab: u16,
+}
+
 pub struct App {
     pub(super) chats: Vec<Chat>,
     pub(super) active_chat: usize,
@@ -604,6 +607,8 @@ pub struct App {
     pub(super) retry_info: Option<RetryInfo>,
     pub(super) zones: ZoneRegistry,
     pub(super) selection_state: Option<SelectionState>,
+    pub(super) scroll_targets: Vec<ScrollTarget>,
+    pub(super) scrollbar_drag: Option<ScrollDrag>,
     pub(super) clipboard: ClipboardState,
     pub(super) last_esc: Option<Instant>,
     /// The last key was a `Ctrl+C` that copied, see [`Self::handle_ctrl`].
@@ -775,6 +780,8 @@ impl App {
             retry_info: None,
             zones: ZoneRegistry::new(),
             selection_state: None,
+            scroll_targets: Vec::new(),
+            scrollbar_drag: None,
             clipboard: ClipboardState::new(),
             last_esc: None,
             quit_copied: false,
@@ -1414,10 +1421,24 @@ impl App {
             self.usage_modal.scroll(delta);
             return None;
         }
-        let pos = Position::new(column, row);
+        if self.search_modal.is_open() {
+            self.search_modal.scroll(delta);
+            return None;
+        }
+        if self.scroll_surface_at(Position::new(column, row), delta) {
+            return None;
+        }
+        let zone = self.zone_at(row, column)?.zone;
+        self.scroll_zone(zone, delta);
+        Some(zone)
+    }
+
+    /// A float or picker under {pos} takes the scroll, so it does not leak to
+    /// the zone behind it.
+    fn scroll_surface_at(&mut self, pos: Position, delta: i32) -> bool {
         if self.float_mgr.is_open() && self.float_mgr.contains(pos) {
             self.float_mgr.scroll(delta);
-            return None;
+            return true;
         }
         macro_rules! try_picker {
             ($picker:expr) => {
@@ -1425,17 +1446,18 @@ impl App {
                     if $picker.contains(pos) {
                         $picker.scroll(delta);
                     }
-                    return None;
+                    return true;
                 }
             };
         }
-        try_picker!(self.rewind_picker);
-        try_picker!(self.model_picker);
         try_picker!(self.file_picker);
+        try_picker!(self.rewind_picker);
+        try_picker!(self.theme_picker);
+        try_picker!(self.model_picker);
+        try_picker!(self.login_picker);
+        try_picker!(self.mcp_picker);
         try_picker!(self.permissions_picker);
-        let zone = self.zone_at(row, column)?.zone;
-        self.scroll_zone(zone, delta);
-        Some(zone)
+        false
     }
 
     fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {
@@ -1719,7 +1741,9 @@ impl App {
     /// Ctrl keys pass the palette by, as they always did: `Ctrl+C` closes it
     /// and the rest belong to the input box and the built-in bindings. So does
     /// every key while the chat input is not what the keys reach: the `<Tab>` a
-    /// plan form hands on must not complete a `/` command hidden behind it.
+    /// plan form hands on must not complete a `/` command hidden behind it. So
+    /// does ↑/↓ over an untouched recall, or a recalled command would trap the
+    /// history walk in the palette it opens.
     ///
     /// The command an Enter would run is checked first, the way
     /// `maki.api.run_command` checks it, see [`send_refusal`], also for the
@@ -1731,6 +1755,9 @@ impl App {
         caller: Option<&PluginReach>,
     ) -> PaletteKey {
         if !self.input_focused() || is_ctrl(&key) {
+            return PaletteKey::Passthrough;
+        }
+        if matches!(key.code, KeyCode::Up | KeyCode::Down) && self.input_box.is_untouched_recall() {
             return PaletteKey::Passthrough;
         }
         if key.code == KeyCode::Enter
@@ -1745,10 +1772,20 @@ impl App {
         }
         match self.command_palette.handle_key(key, &self.input_box.buffer) {
             CommandAction::Consumed => PaletteKey::Swallowed,
-            CommandAction::Execute(cmd) => match self.dispatch_command(cmd, None) {
-                Ok(actions) => PaletteKey::Handled(actions),
-                Err(error) => PaletteKey::Refused(error),
-            },
+            CommandAction::Execute(cmd) => {
+                let line = cmd.line();
+                // The dispatch empties the box, and with it goes who wrote it.
+                let typed = self.input_box.buffer.writers().is_empty();
+                match self.dispatch_command(cmd, None) {
+                    Ok(actions) => {
+                        if typed {
+                            self.input_box.remember(line);
+                        }
+                        PaletteKey::Handled(actions)
+                    }
+                    Err(error) => PaletteKey::Refused(error),
+                }
+            }
             CommandAction::Complete(text) => {
                 self.input_box.rewrite_input(&text);
                 self.input_box.buffer.move_to_end();
@@ -1974,12 +2011,14 @@ impl App {
     }
 
     /// A press no notation names is still spent on the window, see
-    /// [`FloatManager::handle_focused_key`].
+    /// [`FloatManager::handle_focused_key`]. A hidden window keeps the focus,
+    /// so a global binding's `ev.fallback()` must not reach it.
     fn send_to_focused_window(&self, pressed: &Pressed) -> bool {
-        match pressed {
-            Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
-            Pressed::Paste(text) => self.float_mgr.handle_paste(text),
-        }
+        self.float_mgr.focused_on_screen()
+            && match pressed {
+                Pressed::Key(key, _) => self.float_mgr.handle_focused_key(*key),
+                Pressed::Paste(text) => self.float_mgr.handle_paste(text),
+            }
     }
 
     /// Step 3. Only keys reach a window's `keys` claims: a paste goes to a
@@ -2698,6 +2737,7 @@ impl App {
             | self.btw_modal.poll()
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
+            | self.command_palette.refresh(&self.input_box.buffer)
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
             | self.usage_modal.poll(&self.usage_slot)

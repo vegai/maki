@@ -40,7 +40,7 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::scrollbar::{self, render_vertical_scrollbar};
+use super::scrollbar::{self, ScrollOwner, render_vertical_scrollbar};
 use super::streaming_content::StreamingContent;
 use super::thinking;
 use maki_agent::{
@@ -725,7 +725,6 @@ impl MessagesPanel {
             .count()
     }
 
-    #[cfg(test)]
     pub fn message_count(&self) -> usize {
         self.messages.len()
     }
@@ -750,6 +749,10 @@ impl MessagesPanel {
         }
     }
 
+    pub fn message_text(&self, index: usize) -> Option<&str> {
+        self.messages.get(index).map(|m| m.text.as_str())
+    }
+
     pub fn last_message_text(&self) -> &str {
         self.messages.last().map(|m| m.text.as_str()).unwrap_or("")
     }
@@ -759,7 +762,6 @@ impl MessagesPanel {
         self.messages.last().is_some_and(|m| m.plan_path.is_some())
     }
 
-    #[cfg(test)]
     pub fn last_message_role(&self) -> Option<&DisplayRole> {
         self.messages.last().map(|m| &m.role)
     }
@@ -1247,7 +1249,13 @@ impl MessagesPanel {
             let layout = self.layout();
             let total_rows = layout.total_rows();
             if total_rows > u32::from(area.height) {
-                render_vertical_scrollbar(frame, area, total_rows, layout.doc_row(self.scroll));
+                render_vertical_scrollbar(
+                    frame,
+                    area,
+                    ScrollOwner::Messages,
+                    total_rows,
+                    layout.doc_row(self.scroll),
+                );
             }
         }
     }

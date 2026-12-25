@@ -20,6 +20,7 @@ use crate::components::form::FORM_WRAP;
 use crate::components::keybindings::key;
 use crate::components::list_picker::ListPicker;
 use crate::components::messages::MessagesPanel;
+use crate::components::scrollbar::ScrollOwner;
 use crate::components::{DisplayMessage, DisplayRole};
 
 const SCROLL_ROWS: u16 = 10;
@@ -259,7 +260,7 @@ impl Tabs {
                 },
             })
             .collect();
-        let mut picker = ListPicker::new();
+        let mut picker = ListPicker::new(ScrollOwner::Tabs);
         picker.open(choices, "Review changes · newest first");
         self.picker = Some(picker);
         Ok(())

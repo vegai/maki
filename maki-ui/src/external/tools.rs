@@ -142,6 +142,7 @@ impl App {
 
     pub(super) fn project_tool(&mut self, event: AgentEvent) {
         let Some(key) = event.tool_row_id() else {
+            self.chats[0].handle_event(event);
             return;
         };
         let Some(row) = self

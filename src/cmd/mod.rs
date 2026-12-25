@@ -239,7 +239,8 @@ async fn cli_stack(
     setup::init_telemetry(&config.telemetry);
     setup::install_panic_log_hook();
     if let Some(mut refresh) = refresh {
-        while let Ok(warning) = refresh.try_recv() {
+        refresh.close();
+        while let Some(warning) = refresh.recv().await {
             warnings.push(warning);
         }
     }

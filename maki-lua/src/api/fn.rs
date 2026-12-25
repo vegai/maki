@@ -395,10 +395,15 @@ fn callback_update(lua: &Lua, opts: &Table, key: &str) -> LuaResult<CallbackUpda
 /// List items use newline separators. A newline inside an item becomes NUL.
 /// The final item has no newline suffix.
 ///
-/// Each call is written whole, so two calls never mix. Data the job has not
-/// read yet waits in a queue, and once about 16 MiB waits, `chansend` waits
-/// for the job to read. `chanclose`, `jobstop`, or a job that closes its
-/// stdin or exits ends a waiting call with an error.
+/// Each call is written whole, so two calls never mix. `chansend` never
+/// yields: data the job has not read yet waits in a queue. Once about 16 MiB
+/// waits, the queue is full, and `chansend` returns nil and an error and
+/// queues nothing. Send it again after the job reads.
+///
+/// You can call it in a `maki.async.on_cancel` hook. Give the job a `plugin`
+/// or `session` scope for that, because a task job is killed with its task.
+///
+/// The job's output still arrives as lines, also when you send raw bytes.
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param data string|integer|table Text to write, a number, or a list of
@@ -410,8 +415,8 @@ fn callback_update(lua: &Lua, opts: &Table, key: &str) -> LuaResult<CallbackUpda
 /// maki.fn.chanclose(id, "stdin")
 /// maki.fn.jobwait(id)
 #[lua_fn(guard = Run)]
-async fn chansend(
-    lua: Lua,
+fn chansend(
+    lua: &Lua,
     #[ctx] plugin: Arc<str>,
     job_id: u32,
     data: Value,
@@ -423,9 +428,12 @@ async fn chansend(
         Value::Table(lines) => chansend_bytes(&lines)?,
         _ => return Err(mlua::Error::runtime(CHANSEND_DATA_ERR)),
     };
-    let task_id = active_task_id(&lua);
-    let writer = try_pair!(with_jobs(&lua, |store| store.stdin_writer(job_id, task_id, &plugin)));
-    Ok(pair(writer.send(bytes).await))
+    let task_id = active_task_id(lua);
+    Ok(pair(with_jobs(lua, |store| {
+        store
+            .stdin_writer(job_id, task_id, &plugin)
+            .and_then(|stdin| stdin.send(bytes))
+    })))
 }
 
 fn chansend_bytes(lines: &Table) -> LuaResult<Vec<u8>> {
