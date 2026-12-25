@@ -2636,6 +2636,18 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *cursor = None;
+        // A retracted first prompt must not take over `-c`. Keep the claim
+        // and any plugin data so the open tab can still start a conversation.
+        if self.messages.is_empty()
+            && self.title == DEFAULT_TITLE
+            && self.meta.external.as_ref().is_some_and(|meta| {
+                meta.status == ExternalStatus::Idle && meta.artifacts.is_empty()
+            })
+        {
+            try_remove(&jsonl_path(&claim.0.dir, self.id))?;
+            remove_from_cwd_index(&claim.0.dir, self.id)?;
+            return Ok(());
+        }
         *cursor = Some(SessionLog::write_canonical(&claim.0.dir, self, false)?);
         Ok(())
     }

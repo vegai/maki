@@ -66,6 +66,23 @@ fn maki(root: &TempDir) -> Command {
     command
 }
 
+#[test_case(&["--print"]; "print")]
+#[test_case(&[]; "interactive")]
+fn unlisted_alias_names_the_requested_model(flags: &[&str]) {
+    const UNKNOWN: &str = "local-cli/typo";
+    let root = fixture(DRIVER);
+    let output = maki(&root)
+        .args(flags)
+        .args(["--trust", "-m", UNKNOWN, "hello"])
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains(UNKNOWN) && error.contains(MODEL_UNAVAILABLE),
+        "{error}"
+    );
+}
+
 #[test_case(&["--trust"], true; "trusted")]
 #[test_case(&[], false; "untrusted")]
 #[test_case(&["--trust","--model","unknown/missing"], false; "model_conflict")]

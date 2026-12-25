@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use maki_config::ModelPolicy;
+use maki_providers::model::ModelError;
 use maki_providers::provider::{Provider, from_model, from_model_async};
 use maki_providers::{AgentError, Model, Timeouts};
 use tokio::task::{Id, JoinError, JoinSet};
@@ -46,7 +47,12 @@ fn model(policy: &ModelPolicy, spec: &str) -> Result<Model, String> {
     if !policy.allows(spec) {
         return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
     }
-    Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))
+    Model::from_spec(spec).map_err(|error| match error {
+        ModelError::UnsupportedProvider(_) => {
+            format!("{INVALID_MODEL_ERR} {spec:?}. Run `maki models` to list available models.")
+        }
+        other => format!("{INVALID_MODEL_ERR}: {other}"),
+    })
 }
 
 fn into_slot(

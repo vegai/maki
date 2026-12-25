@@ -5,6 +5,7 @@ use futures::{StreamExt, stream};
 use maki_agent::CancelToken;
 use maki_agent::external::{Choice, Descriptor};
 use maki_config::ModelPolicy;
+use maki_providers::Message;
 use maki_providers::model::EXTERNAL_PREFIX;
 use maki_storage::id::MakiId;
 use maki_storage::sessions::ExternalStatus;
@@ -12,7 +13,7 @@ use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::widgets::Paragraph;
 
-use super::{App, CODE, ConnectionState, Launch, Project, Runtime, Tabs};
+use super::{App, CODE, ConnectionState, ConversationExcerpt, Launch, Project, Runtime, Tabs};
 use crate::OpenSession;
 
 const PARALLEL_OPENS: usize = 4;
@@ -52,6 +53,8 @@ struct SavedTab {
     index: usize,
     open: OpenSession,
     draft: String,
+    handoff: Option<ConversationExcerpt>,
+    shell: Vec<Message>,
     restore: Restore,
     partner: Option<(MakiId, usize)>,
 }
@@ -74,6 +77,7 @@ impl Tabs {
     pub(crate) fn blocks_reload(&self, removing_permission: bool) -> bool {
         self.external_tabs().any(|app| {
             !app.queue.is_empty()
+                || removing_permission && (app.state.handoff.is_some() || app.shell.has_pending())
                 || app
                     .reload_draft()
                     .is_none_or(|text| removing_permission && !text.is_empty())
@@ -82,19 +86,22 @@ impl Tabs {
 }
 
 impl Reopen {
-    pub(crate) fn capture(tabs: &Tabs) -> Self {
+    pub(crate) fn capture(tabs: &mut Tabs) -> Self {
         let focus = tabs.current_id();
         let saved = tabs
             .entries
-            .iter()
+            .iter_mut()
             .enumerate()
             .filter_map(|(index, entry)| {
-                let app = entry.as_external()?;
+                let app = entry.as_external_mut()?;
+                let handoff = app.state.handoff.take();
                 let cli = app.state.cli();
                 Some(SavedTab {
                     index,
                     open: app.open_session(),
                     draft: app.reload_draft().unwrap_or_default().to_owned(),
+                    handoff,
+                    shell: app.shell.drain_results(),
                     restore: match &cli.connection {
                         ConnectionState::Blank(choice) => Restore::Live(choice.clone()),
                         ConnectionState::Connected(c)
@@ -139,7 +146,11 @@ impl Reopen {
         let count = self.tabs.len();
         let mut restoring = stream::iter(self.tabs)
             .map(|tab| async move {
-                let app = project.restore_tab(tab.open, tab.restore, stop).await;
+                let mut app = project.restore_tab(tab.open, tab.restore, stop).await;
+                app.state.handoff = tab.handoff;
+                for message in tab.shell {
+                    app.shell.push_result(message);
+                }
                 (tab.index, tab.draft, tab.partner, app)
             })
             .buffered(PARALLEL_OPENS);

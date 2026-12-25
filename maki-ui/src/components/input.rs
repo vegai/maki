@@ -565,11 +565,17 @@ impl InputBox {
         if text.is_empty() && images.is_empty() {
             return None;
         }
-        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
-            self.history.push(text.clone());
-        }
+        self.remember(text.clone());
         self.discard();
         Some(Submission { text, images })
+    }
+
+    /// Saves what the box is about to send or run. Call it before
+    /// [`Self::discard`], which forgets the plugins that wrote the text.
+    pub fn remember(&mut self, text: String) {
+        if !(text.starts_with(COMMAND_PREFIX) && !self.buffer.writers().is_empty()) {
+            self.history.push(text);
+        }
     }
 
     /// The marks go with the text, so ghost text pushed for it never turns

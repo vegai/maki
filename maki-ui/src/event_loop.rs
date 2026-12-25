@@ -962,7 +962,7 @@ impl Tabs {
             .native_tabs()
             .map(|rt| {
                 if self.focus.is_some() {
-                    usize::from(rt.app.is_working() || rt.app.shell.has_pending())
+                    usize::from(rt.app.is_working() || !rt.app.shell.active_ids().is_empty())
                 } else {
                     rt.app.running_background_tasks().count()
                 }
@@ -3421,7 +3421,7 @@ impl<'t> EventLoop<'t> {
         }
         let reload = matches!(exit, ExitRequest::Reload | ExitRequest::Pack(_));
         let reopen = if reload {
-            Reopen::capture(&self.tabs)
+            Reopen::capture(&mut self.tabs)
         } else {
             Reopen::default()
         };

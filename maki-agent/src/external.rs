@@ -22,7 +22,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 const QUEUE_LIMIT: usize = 16;
-const EVENT_LIMIT: usize = 128;
+// The terminal stops polling events while an external editor owns it.
+const EVENT_LIMIT: usize = 4096;
 const MAX_MCP_HINT_BYTES: usize = 4096;
 pub const MAX_TOOL_ID_BYTES: usize = 16 * 1024;
 pub const READ: &str = "read";
@@ -279,6 +280,8 @@ pub struct Tag {
 
 #[derive(Debug, Error)]
 pub enum SessionError {
+    #[error("Model {0:?} is unavailable. Run `maki models` and choose a listed model.")]
+    Unlisted(String),
     #[error("Only global init.lua can select an external default model")]
     ProjectDefault(Option<String>),
     #[error("CLI model queue is full")]
@@ -448,6 +451,13 @@ impl Session {
 
     pub fn is_closed(&self) -> bool {
         self.close.is_cancelled() || self.prompts.is_closed()
+    }
+
+    pub async fn closed(&self) {
+        tokio::select! {
+            () = self.close.cancelled() => {}
+            () = self.prompts.closed() => {}
+        }
     }
 
     pub fn info(&self) -> SessionInfo {

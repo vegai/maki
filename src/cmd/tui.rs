@@ -9,7 +9,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
 
 use maki_agent::command::{self, CustomCommand};
-use maki_agent::external::{Descriptor, READ};
+use maki_agent::external::{Descriptor, READ, SessionError};
 use maki_agent::permissions::PermissionManager;
 use maki_agent::tools::ToolRegistry;
 use maki_config::project::{self, ProjectDecision, TrustAnswer, TrustMode, policy_grant};
@@ -445,9 +445,7 @@ async fn checked_agents(
                 "Model policy blocks CLI model {spec}. Check allowed_models and excluded_models."
             );
         }
-        bail!(
-            "CLI model {spec} is unavailable. Run `maki models` and choose a listed model with -m."
-        );
+        bail!(SessionError::Unlisted(spec.to_owned()));
     }
     Ok(Some(agents))
 }
@@ -501,13 +499,21 @@ pub async fn run(cli: Cli, mut legacy_notice: Option<String>) -> Result<()> {
         && matches!(Owner::of(slug), Owner::Unknown)
     {
         let host = load_host(&launch, &trust, None).await?;
-        if let Some(selector) = host
-            .plugin_host
-            .event_handle()
-            .model_alias(model, false)
-            .await?
-        {
+        let handle = host.plugin_host.event_handle();
+        if let Some(selector) = handle.model_alias(model, false).await? {
             launch.cli.model = Some(selector);
+        } else if handle
+            .external_agents()
+            .await?
+            .iter()
+            .flat_map(Descriptor::aliases)
+            .any(|alias| {
+                alias
+                    .split_once('/')
+                    .is_some_and(|(provider, _)| provider == slug)
+            })
+        {
+            bail!(SessionError::Unlisted(model.clone()));
         }
         Some(host)
     } else {

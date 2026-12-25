@@ -128,7 +128,8 @@ enabled, Maki asks you to approve the model and the complete question
 unless [YOLO mode](/docs/permissions/#yolo-mode) is on. Press `Ctrl+Y` to
 approve one request. The worker starts a fresh conversation
 on the same CLI model and reads the checkout. It cannot see edits
-that are still in a private copy. Press `Esc` to cancel the parent and its worker.
+that are still in a private copy. Maki stops the worker after three minutes.
+Press `Esc` to cancel the parent and its worker.
 
 Research uses additional tokens. The task row shows the worker count
 when the CLI reports it. Workers cannot delegate again. Set

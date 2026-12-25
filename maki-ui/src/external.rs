@@ -63,12 +63,12 @@ use tokio::sync::{OnceCell, oneshot};
 use tracing::warn;
 
 use crate::app::session_state::rules_to_stored;
-use crate::app::shell::ShellEvents;
-use crate::app::{App, AppServices, Backend, Mode, SessionState};
+use crate::app::shell::{ShellEvents, parse_shell_prefix};
+use crate::app::{App, AppServices, Backend, EXIT_WORD, Mode, SessionState};
 use crate::backend::Tui;
 use crate::components::btw_modal::BtwEvent;
 use crate::components::command::{COMPACT_COMMAND, USAGE_COMMAND};
-use crate::components::input::{COMMAND_PREFIX, InputBox, Placeholder, sent_text};
+use crate::components::input::{COMMAND_PREFIX, InputAction, InputBox, Placeholder, sent_text};
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::mcp_picker::McpPicker;
@@ -109,6 +109,7 @@ pub(crate) const HISTORY_ONLY: &str = "Start a fresh session with /model.";
 const RETRY_RESUME: &str = "Use /reload to retry or /model to start fresh.";
 const HISTORY_REVIEW: &str = "/review to inspect changes";
 const RECONNECT_DETAIL_LIMIT: usize = 160;
+const CANCELLED_RESUME: &str = "Send a message to reconnect.";
 const CANCELLED_NO_RESUME: &str = "Cancelled. No saved CLI session. Use /model to start a new one.";
 const RECOVERED: &str = "Reconnected. Last turn interrupted. Check changes before continuing.";
 const UNSENT: &str = "Prompt not sent. Review the draft before sending.";
@@ -172,6 +173,30 @@ fn can_resume(meta: &ExternalMeta, agent: &Descriptor) -> bool {
             | ExternalStatus::Limited
             | ExternalStatus::Refused
     ) || (meta.status == ExternalStatus::Interrupted && agent.resume_interrupted)
+}
+
+/// Nothing was sent, so there is no remote conversation to resume.
+fn unused(session: &AppSession, meta: &ExternalMeta) -> bool {
+    session.messages().is_empty()
+        && meta.status == ExternalStatus::Idle
+        && meta.artifacts.is_empty()
+}
+
+fn queue_opening_prompt(draft: &mut InputBox, prompts: &mut Vec<String>, aside: bool) -> String {
+    let text = sent_text(draft.buffer.value());
+    if aside
+        || text == EXIT_WORD
+        || text.starts_with(COMMAND_PREFIX)
+        || parse_shell_prefix(text).is_some()
+    {
+        return "Press Enter again when the tab is ready".into();
+    }
+    if prompts.len() == QUEUE_LIMIT {
+        return "Queue full. Finish this draft when the tab is ready.".into();
+    }
+    prompts.push(text.to_owned());
+    draft.discard();
+    format!("{} queued", prompts.len())
 }
 
 fn shutdown_unconfirmed(error: &Report) -> bool {
@@ -658,13 +683,10 @@ impl Project<'_> {
         {
             bail!("This history cannot be attached to the selected model");
         }
-        // An unsent first prompt has no remote conversation to resume.
         let mut thinking = thinking;
         if interactive
-            && local.session.messages().is_empty()
             && let Some(meta) = saved
-            && meta.status == ExternalStatus::Idle
-            && meta.artifacts.is_empty()
+            && unused(&local.session, meta)
         {
             thinking = meta.identity.options.get("thinking").cloned().or(thinking);
             local.session.meta.external = None;
@@ -937,19 +959,23 @@ impl Project<'_> {
             heading.push('\n');
             heading.push_str(&agent.display_name);
         }
+        let aside = matches!(&launch, Launch::Fork { request, .. } if request.side_question);
         let mut opening = Box::pin(self.open(local, name, profile, startup, launch));
         let mut draft = InputBox::new(Default::default(), self.services.ui_config.max_input_lines);
+        let mut prompts = Vec::new();
+        let mut hint = String::new();
         let heading = Paragraph::new(heading).wrap(Wrap { trim: false });
         let mut first = loop {
             terminal.draw(|frame| {
                 let area = frame.area();
-                let [status, editor, _] = Layout::vertical([
+                let [status, editor, footer] = Layout::vertical([
                     Constraint::Min(1),
                     Constraint::Length(draft.height(area.width)),
                     Constraint::Length(1),
                 ])
                 .areas(area);
                 frame.render_widget(&heading, status);
+                frame.render_widget(Paragraph::new(hint.as_str()), footer);
                 if let Some(cursor) = draft.view(
                     frame,
                     editor,
@@ -972,7 +998,11 @@ impl Project<'_> {
                             KeyCode::Esc => {}
                             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
                             _ => {
-                                draft.handle_key(key, InputMode::Insert);
+                                if matches!(draft.handle_key(key, InputMode::Insert), InputAction::Submit)
+                                    && !draft.is_empty()
+                                {
+                                    hint = queue_opening_prompt(&mut draft, &mut prompts, aside);
+                                }
                                 continue;
                             }
                         },
@@ -989,13 +1019,7 @@ impl Project<'_> {
                 }
             }
         };
-        if first.input_box.is_empty() {
-            first
-                .input_box
-                .swap_draft(draft.swap_draft(Default::default()));
-        } else {
-            first.append_opening_draft(draft.buffer.value());
-        }
+        first.finish_opening(draft, prompts);
         Ok(Some(first))
     }
 
@@ -1117,7 +1141,7 @@ impl Project<'_> {
                 _ => return None,
             };
             Some(Handoff::Reload {
-                tabs: Reopen::capture(&tabs),
+                tabs: Reopen::capture(&mut tabs),
                 pack,
             })
         });
@@ -1202,7 +1226,7 @@ impl Workspace for Direct<'_, '_> {
         {
             let (_, mode) = self.tabs.idle_session()?;
             if !startup_model_specs(&project.services.storage, project.policy).contains(spec) {
-                bail!("Native model unavailable. Choose a listed model with /model");
+                bail!(SessionError::Unlisted(spec.to_owned()));
             }
             let slot = build_slot(project.policy, spec, project.timeouts)
                 .await
@@ -2219,15 +2243,6 @@ impl Tabs {
 }
 
 impl App {
-    fn cancelled_session(&self) -> bool {
-        self.state
-            .session
-            .meta
-            .external
-            .as_ref()
-            .is_some_and(|meta| meta.status == ExternalStatus::Cancelled)
-    }
-
     fn has_remote_session(&self) -> bool {
         self.state
             .session
@@ -2243,7 +2258,6 @@ impl App {
                 .connected()
                 .is_some_and(|c| c.session.is_closed())
                 && !self.cli_working()
-                && self.has_remote_session()
                 && self
                     .state
                     .session
@@ -2251,7 +2265,10 @@ impl App {
                     .external
                     .as_ref()
                     .zip(cli.agent.as_ref())
-                    .is_some_and(|(meta, agent)| can_resume(meta, agent))
+                    .is_some_and(|(meta, agent)| {
+                        unused(&self.state.session, meta)
+                            || meta.remote_id.is_some() && can_resume(meta, agent)
+                    })
         })
     }
 
@@ -2266,8 +2283,7 @@ impl App {
                 &mut started.state.cli_mut().connection,
             );
             self.state.cli_mut().notice.clear();
-            self.input_box
-                .handle_paste(started.input_box.buffer.value());
+            self.append_opening_draft(started.input_box.buffer.value());
             return Ok(());
         }
         started.state.handoff = self.state.handoff.take();
@@ -2289,7 +2305,9 @@ impl App {
                 self.attach_again(&mut pending);
                 pending.restore_turn(self.state.session_mut());
                 self.state.cli_mut().notice = UNSENT.into();
-                self.save()?;
+                if !self.state.session.messages().is_empty() {
+                    self.save()?;
+                }
             }
             return Ok(());
         }
@@ -2299,11 +2317,19 @@ impl App {
         } else {
             Ok(())
         };
-        if !started.input_box.is_empty() {
-            self.input_box.handle_paste(draft.value());
-            if submit && result.is_ok() {
-                self.input_box.buffer.set_cursor(draft.y(), draft.x());
+        for (text, writers) in started.queue.take_pending() {
+            if result.is_ok() && self.input_box.is_empty() {
+                self.input_box.remember(text.clone());
+                self.queue.push(text, writers);
+            } else {
+                self.append_opening_draft(&text);
             }
+        }
+        if self.input_box.is_empty() {
+            self.input_box.handle_paste(draft.value());
+            self.input_box.buffer.set_cursor(draft.y(), draft.x());
+        } else {
+            self.append_opening_draft(draft.value());
         }
         result
     }
@@ -2783,7 +2809,7 @@ impl App {
             .iter()
             .any(|m| m.role == Role::Assistant)
         {
-            bail!("Send a prompt before compacting");
+            bail!("Wait for a complete reply before compacting");
         }
         self.state.cli_mut().turn = Some(self.live()?.compact(instructions)?);
         self.status = UiStatus::Streaming;
@@ -2847,7 +2873,7 @@ impl App {
         let session = self.live()?;
         self.check_trust()?;
         if session.is_closed() {
-            if self.cancelled_session() && !self.has_remote_session() {
+            if self.state.cli().notice == CANCELLED_NO_RESUME {
                 bail!(CANCELLED_NO_RESUME);
             }
             bail!(DISCONNECTED);
@@ -2973,6 +2999,25 @@ impl App {
         }
     }
 
+    fn finish_opening(&mut self, mut draft: InputBox, prompts: Vec<String>) {
+        // A recovered draft was never visible in the opening editor.
+        if !self.input_box.is_empty() || self.is_cli_history() {
+            for text in prompts {
+                self.append_opening_draft(&text);
+            }
+            self.append_opening_draft(draft.buffer.value());
+            return;
+        }
+        for text in prompts {
+            self.input_box.remember(text.clone());
+            self.queue.push(text, Writers::default());
+        }
+        let (y, x) = (draft.buffer.y(), draft.buffer.x());
+        self.input_box
+            .swap_draft(draft.swap_draft(Default::default()));
+        self.input_box.buffer.set_cursor(y, x);
+    }
+
     fn append_opening_draft(&mut self, draft: &str) {
         if draft.is_empty() {
             return;
@@ -3031,7 +3076,9 @@ impl App {
         }
         if matches!(
             event,
-            Event::Progress(Progress::Text { .. } | Progress::Tool { .. })
+            Event::Progress(
+                Progress::Text { .. } | Progress::Tool { .. } | Progress::Retry { attempt: 0, .. }
+            )
         ) && self.state.cli().notice.starts_with(RETRYING)
         {
             self.state.cli_mut().notice.clear();
@@ -3111,6 +3158,16 @@ impl App {
         }
     }
 
+    fn send_next(&mut self) -> Result<()> {
+        if let Some(next) = self.queue.take_next()
+            && let Err(err) = self.send_queued(&next)
+        {
+            self.recover_queue(Some(next));
+            return Err(err);
+        }
+        Ok(())
+    }
+
     async fn next(&mut self) -> Result<Option<Outcome>> {
         if let Some(change) = &mut self.state.cli_mut().change {
             let result = (&mut change.confirmation)
@@ -3137,14 +3194,18 @@ impl App {
             return Ok(None);
         }
         let Some(turn) = self.state.cli_mut().turn.as_mut() else {
-            if let Some(notice) = self
-                .state
-                .cli_mut()
-                .review
-                .next(&mut self.chats[0].messages_panel)
-                .await
+            if !self.queue.is_empty() {
+                self.send_next()?;
+                return Ok(None);
+            }
+            let cli = self.state.cli_mut();
+            if !cli.review.busy()
+                && let Some(connection) = cli.connection.connected()
+                && !connection.session.is_closed()
             {
-                self.state.cli_mut().notice = notice;
+                connection.session.closed().await;
+            } else if let Some(notice) = cli.review.next(&mut self.chats[0].messages_panel).await {
+                cli.notice = notice;
             }
             return Ok(None);
         };
@@ -3209,7 +3270,7 @@ impl App {
                     self.recover_queue(None);
                     self.save()?;
                     if self.has_remote_session() {
-                        self.state.cli_mut().notice = "Send a message to reconnect.".into();
+                        self.state.cli_mut().notice = CANCELLED_RESUME.into();
                     } else {
                         self.state.cli_mut().notice = CANCELLED_NO_RESUME.into();
                     }
@@ -3271,12 +3332,7 @@ impl App {
                     .notice
                     .push_str(&format!("   Preview unavailable: {err}"));
             }
-            if let Some(next) = self.queue.take_next()
-                && let Err(err) = self.send_queued(&next)
-            {
-                self.recover_queue(Some(next));
-                return Err(err);
-            }
+            self.send_next()?;
         } else {
             self.state.cli_mut().mcp_signatures = None;
             self.recover_queue(None);
@@ -3439,7 +3495,7 @@ impl App {
             } else {
                 "Ready   Enter to review and apply · Esc later"
             }
-        } else if self.cancelled_session() && self.needs_open() {
+        } else if cli.notice == CANCELLED_RESUME && self.needs_open() {
             "Cancelled"
         } else if history {
             "History only"
@@ -3516,10 +3572,11 @@ impl App {
         }
         if !reviewing
             && !self.has_remote_session()
+            && !self.can_reconnect()
             && let Ok(session) = self.live()
             && session.is_closed()
         {
-            if !self.cancelled_session() {
+            if cli.notice != CANCELLED_NO_RESUME {
                 notice.push_str("   ");
                 notice.push_str(HISTORY_ONLY);
             }
@@ -3585,6 +3642,7 @@ mod tests {
         TOOL_LIMIT, Tabs, Usage, agent_picker, model_picker, usage_summary,
     };
     use crate::app::shell::ShellEvent;
+    use crate::components::input::InputBox;
     use crate::components::permissions_picker::{PermissionEntry, RuleLayer};
     use crate::components::status_bar::StatusBar;
     use crate::components::{Action, DisplayRole, ExitRequest, ToolStatus};
@@ -3601,7 +3659,7 @@ mod tests {
     use maki_providers::Message;
     use maki_providers::test_support::isolated_home;
     use maki_storage::id::MakiId;
-    use maki_storage::sessions::ExternalMeta;
+    use maki_storage::sessions::{ExternalMeta, ExternalStatus};
     use maki_storage::{StateDir, paths};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -4446,7 +4504,8 @@ maki.agent.register({
     async fn closed_tab_preserves_the_draft_and_reports_the_cause(revoked: bool) {
         const DRAFT: &str = "unsent draft";
         let (_host, _dir, mut tabs) = echo_tabs().await;
-        let tab = tabs.entries[0].app();
+        let tab = tabs.entries[0].app_mut();
+        tab.test_meta().status = ExternalStatus::Completed;
         tab.permissions.toggle_yolo();
         let cause = if revoked {
             tab.permissions.add_session_rule(PermissionRule {
@@ -4464,6 +4523,55 @@ maki.agent.register({
         assert_eq!(tab.status_bar.flash_text(), Some(cause));
         assert_eq!(tab.input_box.buffer.value(), DRAFT);
         assert!(tab.state.session.messages().is_empty());
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case(false; "queue_ready_messages")]
+    #[test_case(true; "preserve_recovered_draft")]
+    #[tokio::test]
+    async fn typing_while_opening_keeps_order_and_cursor(recovered: bool) {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.focused_app();
+        if recovered {
+            tab.input_box.handle_paste("recovered");
+        }
+        let mut draft = InputBox::new(Default::default(), 5);
+        let mut prompts = Vec::new();
+        for text in ["first", "second"] {
+            draft.handle_paste(text);
+            super::queue_opening_prompt(&mut draft, &mut prompts, false);
+        }
+        draft.handle_paste("one\ntwothree");
+        draft.buffer.set_cursor(1, 3);
+        tab.finish_opening(draft, prompts);
+        if recovered {
+            assert!(tab.queue.is_empty());
+            assert_eq!(
+                tab.input_box.buffer.value(),
+                "recovered\nfirst\nsecond\none\ntwothree"
+            );
+        } else {
+            tab.input_box.handle_paste(" ");
+            assert_eq!(tab.input_box.buffer.value(), "one\ntwo three");
+            assert!(tab.next().await.unwrap().is_none());
+            for text in ["first", "second"] {
+                assert_eq!(tab.next().await.unwrap().unwrap().text, text);
+            }
+            assert!(tab.input_box.history_up());
+            assert_eq!(tab.input_box.buffer.value(), "second");
+        }
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closed_tab_without_messages_opens_again_on_the_first_prompt() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        tabs.entries[0].app().stop();
+        paste_and_enter(&mut tabs, "first");
+        assert!(matches!(
+            tabs.requested(),
+            Some(Command::FirstPrompt { .. })
+        ));
         tabs.shutdown().await.unwrap();
     }
 
@@ -4551,6 +4659,7 @@ maki.agent.register({
         tab.send("unsent".into()).unwrap();
         tab.next().await.unwrap();
         assert_eq!(tab.input_box.buffer.value(), "unsent");
+        assert!(!AppSession::exists(tab.state.session.id, &tab.storage));
         assert!(tab.pending_handoff().unwrap().contains(CONTEXT));
         assert!(tab.shell.has_pending());
         tab.send("retry".into()).unwrap();
@@ -4574,8 +4683,10 @@ maki.agent.register({
         tabs.shutdown().await.unwrap();
     }
 
+    #[test_case(Progress::Text { delta: "done".into() }; "text")]
+    #[test_case(Progress::Retry { attempt: 0, max_retries: 0 }; "buffered_reply")]
     #[tokio::test]
-    async fn retry_notice_lasts_until_the_reply_continues() {
+    async fn retry_notice_lasts_until_the_reply_continues(progress: Progress) {
         let (_host, _dir, mut tabs) = echo_tabs().await;
         let tab = tabs.focused_app();
         tab.send("done".into()).unwrap();
@@ -4584,9 +4695,7 @@ maki.agent.register({
             max_retries: 10,
         }));
         assert!(tab.input_notice().unwrap().contains("attempt 3 of 10"));
-        tab.progress(AgentEvent::Progress(Progress::Text {
-            delta: "done".into(),
-        }));
+        tab.progress(AgentEvent::Progress(progress));
         assert!(!tab.input_notice().unwrap().contains(super::RETRYING));
         tab.next().await.unwrap();
         tabs.shutdown().await.unwrap();
@@ -4858,6 +4967,7 @@ maki.agent.register({
         }
         tabs.input(Event::Paste(DRAFT.into()));
         let tab = tabs.focused_app();
+        tab.shell.push_result(Message::user("attached".into()));
         let project = Project {
             services: &AppServices::from_host(
                 &host,
@@ -4879,7 +4989,7 @@ maki.agent.register({
         };
         tabs.focus_tab(0);
         assert!(paste_and_enter(&mut tabs, "/reload"));
-        let saved = Reopen::capture(&tabs);
+        let saved = Reopen::capture(&mut tabs);
         tabs.shutdown().await.unwrap();
         let mut restored = Tabs::default();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -4891,6 +5001,7 @@ maki.agent.register({
         restored.focus_tab(1);
         let tab = restored.focused_app();
         assert_eq!(tab.input_box.buffer.value(), DRAFT);
+        assert!(tab.shell.has_pending());
         assert_eq!(tab.input_box.buffer.cursor_byte(), DRAFT.len());
         assert_eq!(tab.is_cli_history(), !available || cancelled);
         assert_eq!(tab.needs_open(), available && !cancelled);
