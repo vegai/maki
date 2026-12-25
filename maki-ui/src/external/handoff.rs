@@ -102,9 +102,7 @@ impl Tabs {
             app.excerpt(Source::Model(source))
         };
         let draft = (!app.input_box.is_empty()
-            && (app.is_cli_history()
-                || (app.cancelled_session()
-                    && app.live().is_ok_and(|session| session.is_closed()))))
+            && (app.is_cli_history() || app.live().is_ok_and(|session| session.is_closed())))
         .then(|| app.input_box.visible_draft());
         ModelHandoff { excerpt, draft }
     }
@@ -132,7 +130,15 @@ impl Tabs {
                 "No context shared. The two modes did not confirm the same model.".into();
             return Ok(());
         }
-        let count = source.state.session.messages().len();
+        let messages = source.state.session.messages();
+        let count = messages
+            .iter()
+            .rposition(|msg| msg.role == Role::Assistant)
+            .map_or(0, |index| index + 1);
+        if count == 0 && !messages.is_empty() {
+            target.state.cli_mut().notice = "No completed reply to share yet.".into();
+            return Ok(());
+        }
         if mode.seen != count {
             mode.seen = count;
             target.state.handoff = source.excerpt(Source::Mode(source.state.mode));
@@ -151,16 +157,10 @@ impl App {
         let session = &self.state.session;
         let scope = if let Some(cli) = self.state.as_cli() {
             let status = &session.meta.external.as_ref()?.status;
-            if *status != ExternalStatus::Completed
-                && !(matches!(
-                    status,
-                    ExternalStatus::Cancelled
-                        | ExternalStatus::Interrupted
-                        | ExternalStatus::Failed
-                        | ExternalStatus::Limited
-                        | ExternalStatus::Refused
-                ) && matches!(source, Source::Model(_)))
-            {
+            if matches!(
+                status,
+                ExternalStatus::Idle | ExternalStatus::Imported | ExternalStatus::Unknown(_)
+            ) {
                 return None;
             }
             if cli.agent.as_ref()?.project_tools {

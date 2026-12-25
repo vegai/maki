@@ -238,6 +238,10 @@ pub enum Progress {
     Compaction {
         active: bool,
     },
+    Retry {
+        attempt: u32,
+        max_retries: u32,
+    },
 }
 
 #[derive(Debug)]

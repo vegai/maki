@@ -1888,6 +1888,8 @@ fn list(lua: &Lua, opts: Table) -> LuaResult<Pair<Table>> {
 /// For automatic compaction during a prompt, if `turn.compaction_updates`
 /// is true, emit `{kind="compaction", active=true}` at the start and
 /// `{kind="compaction", active=false}` when it ends. Omit summary text.
+/// If `turn.retry_updates` is true, emit `{kind="retry", attempt=n, max_retries=limit}`
+/// while waiting to retry a request. Number attempts from one.
 ///
 /// During startup, register a non-yielding `maki.async.on_cancel` hook
 /// to stop plugin-owned jobs if the user interrupts the connection.

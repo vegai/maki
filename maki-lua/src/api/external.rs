@@ -1262,6 +1262,7 @@ fn turn_table(
     let turn = lua.create_table()?;
     turn.set("tool_locations", true)?;
     turn.set("compaction_updates", true)?;
+    turn.set("retry_updates", true)?;
     #[cfg(target_os = "linux")]
     if !matches!(access.checks, Checks::Project(_)) {
         let access = Arc::clone(access);

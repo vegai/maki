@@ -395,6 +395,9 @@ The prompt may already have reached the agent. Maki never retries it
 automatically. With persistence enabled, Claude Plan and direct Build
 can recover a verified transcript, including a prompt sent with a handoff
 or shell output. If the check confirms that Claude never recorded the
-prompt, Maki puts it back in the editor for review.
+prompt, Maki puts it back in the editor for review. In the same tab,
+the draft keeps its shell output and attached conversation. Maki keeps
+these attachments in memory. After restarting, check the draft and
+attach the context again if needed.
 Changes to AGENTS.md, model settings or tools can block
 recovery. Check the checkout before deciding what to send next.

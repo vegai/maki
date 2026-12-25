@@ -1373,7 +1373,7 @@ impl SessionLog {
         T: Serialize,
     {
         claim.allows(session.id)?;
-        let log = Self::write_canonical(dir, session)?;
+        let log = Self::write_canonical(dir, session, true)?;
         update_cwd_index(dir, &session.cwd, session.id)?;
         Ok(log)
     }
@@ -1384,6 +1384,7 @@ impl SessionLog {
     fn write_canonical<M, U, T>(
         dir: &Path,
         session: &Session<M, U, T>,
+        archive: bool,
     ) -> Result<Self, SessionError>
     where
         M: Serialize + DeserializeOwned,
@@ -1399,7 +1400,9 @@ impl SessionLog {
         tmp_file.sync_data().map_err(StorageError::from)?;
         // Last thing before the rename: only a write that lands may archive
         // the log it replaces.
-        archive_if_dropping(dir, session);
+        if archive {
+            archive_if_dropping(dir, session);
+        }
         fs::rename(&tmp, &path).map_err(StorageError::from)?;
         crate::sync_parent_dir(&path);
 
@@ -2000,7 +2003,7 @@ where
     };
     if let Err(e) = claim
         .allows(session.id)
-        .and_then(|()| SessionLog::write_canonical(dir, session).map(drop))
+        .and_then(|()| SessionLog::write_canonical(dir, session, true).map(drop))
     {
         warn!(error = %e, "failed migrate to canonical jsonl; keeping legacy file");
     }
@@ -2607,6 +2610,34 @@ where
         Arc::make_mut(&mut self.messages).truncate(len);
         self.sealed_by = SealedBy::Rewind;
         self.rewrite_messages();
+    }
+
+    /// A CLI can confirm it never accepted the last prompt. Remove only that
+    /// provisional message, without archiving a copy of the whole conversation.
+    pub fn retract_external_prompt(&mut self, claim: &SessionClaim) -> Result<(), SessionError> {
+        claim.allows(self.id)?;
+        if self.meta.external.is_none()
+            || self
+                .messages
+                .last()
+                .and_then(TitleSource::first_user_text)
+                .is_none()
+        {
+            return Err(SessionError::ExternalIdentity);
+        }
+        if self.messages.len() == 1 && self.title == generate_title(&self.messages) {
+            self.set_title(DEFAULT_TITLE.into());
+        }
+        Arc::make_mut(&mut self.messages).pop();
+        self.rewrite_messages();
+        let mut cursor = claim
+            .0
+            .cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *cursor = None;
+        *cursor = Some(SessionLog::write_canonical(&claim.0.dir, self, false)?);
+        Ok(())
     }
 
     /// Adopting a producer's snapshot inherits its run token, so the log's

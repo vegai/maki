@@ -62,7 +62,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::sync::{OnceCell, oneshot};
 use tracing::warn;
 
-use crate::OpenSession;
 use crate::app::session_state::rules_to_stored;
 use crate::app::shell::ShellEvents;
 use crate::app::{App, AppServices, Backend, Mode, SessionState};
@@ -85,12 +84,14 @@ use crate::input::InputReader;
 use crate::present::{Caret, present};
 use crate::repaint::Cadence;
 use crate::text_buffer::{Writers, sanitize};
+use crate::{AppSession, OpenSession};
 
 const EDIT_HINT: &str = "Ready   Tab for Build · private copy";
 const PLAN_HINT: &str = "Ready   Private copy · Tab for Plan";
 const TOOL_LABEL_LIMIT: usize = 256;
 const ALLOWANCE_UNAVAILABLE: &str = "Allowance unavailable";
 const COMPACT_UNAVAILABLE: &str = "Compaction unavailable for this session";
+const RETRYING: &str = "Retrying API request, attempt";
 const COMPACTING: &str = "Compacting context   Esc cancel";
 const COMPACTED: &str = "Context compacted";
 pub const CONFIG_FALLBACK_WARNING: &str = "config reload failed, using previous config";
@@ -111,6 +112,7 @@ const RECONNECT_DETAIL_LIMIT: usize = 160;
 const CANCELLED_NO_RESUME: &str = "Cancelled. No saved CLI session. Use /model to start a new one.";
 const RECOVERED: &str = "Reconnected. Last turn interrupted. Check changes before continuing.";
 const UNSENT: &str = "Prompt not sent. Review the draft before sending.";
+const UNSENT_CONTEXT: &str = "Prompt not sent. Check the draft and reattach any missing context.";
 
 pub enum Handoff {
     Native {
@@ -291,7 +293,30 @@ struct ConfigChange {
     reply: Option<oneshot::Sender<UiReply>>,
 }
 
+/// Keep the previous turn and attachments until the CLI accepts the prompt.
+#[derive(Default)]
+struct PendingPrompt {
+    handoff: Option<ConversationExcerpt>,
+    shell: Vec<Message>,
+    status: ExternalStatus,
+    digest: Option<String>,
+    usage: Option<Usage>,
+    tools: Vec<String>,
+}
+
+impl PendingPrompt {
+    fn restore_turn(self, session: &mut AppSession) {
+        if let Some(meta) = &mut session.meta.external {
+            meta.status = self.status;
+            meta.prompt_digest = self.digest;
+            meta.last_usage = self.usage;
+            meta.last_tools = self.tools;
+        }
+    }
+}
+
 pub(crate) struct Cli {
+    pending: Option<PendingPrompt>,
     change: Option<ConfigChange>,
     agent: Option<Descriptor>,
     mcp: Option<McpSession>,
@@ -633,6 +658,18 @@ impl Project<'_> {
         {
             bail!("This history cannot be attached to the selected model");
         }
+        // An unsent first prompt has no remote conversation to resume.
+        let mut thinking = thinking;
+        if interactive
+            && local.session.messages().is_empty()
+            && let Some(meta) = saved
+            && meta.status == ExternalStatus::Idle
+            && meta.artifacts.is_empty()
+        {
+            thinking = meta.identity.options.get("thinking").cloned().or(thinking);
+            local.session.meta.external = None;
+        }
+        let saved = local.session.meta.external.as_ref();
         let permissions = Arc::new(self.permissions.fork());
         App::restore_permissions(&permissions, &local.session.meta);
         let history = |reason: &str| {
@@ -2241,12 +2278,19 @@ impl App {
             mode.pair(self.state.cli().partner());
         }
         self.command_palette = started.command_palette;
+        let pending = self.state.cli_mut().pending.take();
         self.state = started.state;
         self.permissions = started.permissions;
         if self.live()?.info().unsent {
             self.chats[0].messages_panel.discard_unsent_prompt();
             let text = started.input_box.buffer.value();
             self.recover_queue(Some((text.to_owned(), Self::recovered_writers(text))));
+            if let Some(mut pending) = pending {
+                self.attach_again(&mut pending);
+                pending.restore_turn(self.state.session_mut());
+                self.state.cli_mut().notice = UNSENT.into();
+                self.save()?;
+            }
             return Ok(());
         }
         let draft = &started.input_box.buffer;
@@ -2341,6 +2385,7 @@ impl App {
             .map(|meta| visible(&meta.identity.agent))
             .unwrap_or_default();
         let cli = Cli {
+            pending: None,
             change: None,
             mcp: None,
             mcp_signatures: None,
@@ -2728,12 +2773,6 @@ impl App {
 
     fn compact(&mut self, instructions: String) -> Result<()> {
         self.check_trust()?;
-        if self.can_reconnect() {
-            bail!("Send a message to reconnect before using /compact");
-        }
-        if self.live()?.is_closed() && !self.has_remote_session() {
-            bail!(DISCONNECTED);
-        }
         if self.cli_working() || !self.queue.is_empty() {
             bail!("Finish the current turn or review before compacting");
         }
@@ -2846,15 +2885,14 @@ impl App {
             self.shell.cli_prompt(prompt),
             self.state.cli().mcp_signatures.as_deref(),
         );
-        self.save_prompt(
+        let mut pending = self.save_prompt(
             &text,
             (prompt != text).then(|| sha256_hex(prompt.as_bytes())),
         )?;
         let turn = match self.live()?.prompt_with_tools(prompt, tools) {
             Ok(turn) => turn,
             Err(error) => {
-                self.take_unsent();
-                self.save()?;
+                self.retract_prompt(pending)?;
                 return Err(error.into());
             }
         };
@@ -2866,44 +2904,73 @@ impl App {
         self.chats[0]
             .messages_panel
             .push(DisplayMessage::new(DisplayRole::User, visible(&text)));
-        self.shell.drain_results();
+        pending.handoff = self.state.handoff.take();
+        pending.shell = self.shell.drain_results();
+        self.state.cli_mut().pending = Some(pending);
         self.state.cli_mut().mcp_signatures = signatures;
         self.state.cli_mut().turn = Some(turn);
         self.notifications.on_queue_item_consumed();
         self.state.cli_mut().allowance = None;
         self.status = UiStatus::Streaming;
-        self.state.handoff = None;
         self.state.cli_mut().notice.clear();
         Ok(())
     }
 
-    fn take_unsent(&mut self) -> Option<String> {
-        let session = self.state.session_mut();
-        let last = session.messages().last()?;
-        if last.role != Role::User {
-            return None;
-        }
-        let text = last.user_text()?.to_owned();
-        session.truncate_messages(session.messages().len() - 1);
-        if let Some(meta) = &mut session.meta.external {
-            meta.status = ExternalStatus::Cancelled;
-            meta.prompt_digest = None;
-        }
+    fn retract_prompt(&mut self, pending: PendingPrompt) -> Result<()> {
         self.state.cli_mut().mcp_signatures = None;
-        Some(text)
+        let session = Arc::make_mut(&mut self.state.session);
+        pending.restore_turn(session);
+        session.retract_external_prompt(&self.state.claim)?;
+        Ok(())
     }
 
     fn restore_unsent(&mut self) -> Result<()> {
-        if self.state.cli().tools.is_empty()
-            && let Some(text) = self.take_unsent()
-        {
-            self.chats[0].messages_panel.discard_unsent_prompt();
-            let writers = Self::recovered_writers(&text);
-            self.recover_queue(Some((text, writers)));
-            self.state.cli_mut().notice = UNSENT.into();
-            self.save()?;
+        let messages = self.state.session.messages();
+        let Some((last, previous)) = messages.split_last() else {
+            return Ok(());
+        };
+        if !self.state.cli().tools.is_empty() || last.role != Role::User {
+            return Ok(());
         }
-        Ok(())
+        let Some(text) = last.user_text().map(str::to_owned) else {
+            return Ok(());
+        };
+        let status = match previous.last() {
+            None => ExternalStatus::Idle,
+            Some(message) if message.role == Role::Assistant => ExternalStatus::Completed,
+            _ => ExternalStatus::Cancelled,
+        };
+        let pending = self.state.cli_mut().pending.take();
+        let notice = if pending.is_none()
+            && self
+                .state
+                .session
+                .meta
+                .external
+                .as_ref()
+                .is_some_and(|meta| meta.prompt_digest.is_some())
+        {
+            UNSENT_CONTEXT
+        } else {
+            UNSENT
+        };
+        let mut pending = pending.unwrap_or(PendingPrompt {
+            status,
+            ..Default::default()
+        });
+        self.chats[0].messages_panel.discard_unsent_prompt();
+        let writers = Self::recovered_writers(&text);
+        self.recover_queue(Some((text, writers)));
+        self.attach_again(&mut pending);
+        self.state.cli_mut().notice = notice.into();
+        self.retract_prompt(pending)
+    }
+
+    fn attach_again(&mut self, pending: &mut PendingPrompt) {
+        self.state.handoff = pending.handoff.take();
+        for result in pending.shell.drain(..) {
+            self.shell.push_result(result);
+        }
     }
 
     fn append_opening_draft(&mut self, draft: &str) {
@@ -2917,7 +2984,7 @@ impl App {
         self.input_box.handle_paste(draft);
     }
 
-    fn save_prompt(&mut self, text: &str, digest: Option<String>) -> Result<()> {
+    fn save_prompt(&mut self, text: &str, digest: Option<String>) -> Result<PendingPrompt> {
         if self
             .state
             .session
@@ -2930,29 +2997,28 @@ impl App {
         let session = self.state.session_mut();
         let previous = session.messages().len();
         let title = session.title.clone();
-        let prior = session.meta.external.as_mut().map(|meta| {
-            (
-                mem::replace(&mut meta.status, ExternalStatus::Interrupted),
-                mem::replace(&mut meta.prompt_digest, digest),
-                meta.last_usage.take(),
-                mem::take(&mut meta.last_tools),
-            )
-        });
+        let meta = session
+            .meta
+            .external
+            .as_mut()
+            .ok_or_else(|| eyre!(DISCONNECTED))?;
+        let prior = PendingPrompt {
+            status: mem::replace(&mut meta.status, ExternalStatus::Interrupted),
+            digest: mem::replace(&mut meta.prompt_digest, digest),
+            usage: meta.last_usage.take(),
+            tools: mem::take(&mut meta.last_tools),
+            ..Default::default()
+        };
         session.push_message(Message::user(text.to_owned()));
         session.update_title_if_default(None);
-        self.save().inspect_err(|_| {
+        if let Err(error) = self.save() {
             let session = self.state.session_mut();
             session.truncate_messages(previous);
             session.set_title(title);
-            if let (Some(meta), Some(prior)) = (&mut session.meta.external, prior) {
-                (
-                    meta.status,
-                    meta.prompt_digest,
-                    meta.last_usage,
-                    meta.last_tools,
-                ) = prior;
-            }
-        })
+            prior.restore_turn(session);
+            return Err(error);
+        }
+        Ok(prior)
     }
 
     fn progress(&mut self, event: Event) {
@@ -2963,7 +3029,20 @@ impl App {
                 self.permission_prompt.close();
             }
         }
+        if matches!(
+            event,
+            Event::Progress(Progress::Text { .. } | Progress::Tool { .. })
+        ) && self.state.cli().notice.starts_with(RETRYING)
+        {
+            self.state.cli_mut().notice.clear();
+        }
         match event {
+            Event::Progress(Progress::Retry {
+                attempt,
+                max_retries,
+            }) if (1..=max_retries).contains(&attempt) => {
+                self.state.cli_mut().notice = format!("{RETRYING} {attempt} of {max_retries}");
+            }
             Event::ProjectTool(event) => self.project_tool(*event),
             Event::ToolPermission {
                 id,
@@ -3132,11 +3211,7 @@ impl App {
                     if self.has_remote_session() {
                         self.state.cli_mut().notice = "Send a message to reconnect.".into();
                     } else {
-                        let hint = self.live()?.info().resume_hint;
-                        self.state.cli_mut().notice = match hint {
-                            Some(hint) => format!("{CANCELLED_NO_RESUME} {}", visible(&hint)),
-                            None => CANCELLED_NO_RESUME.into(),
-                        };
+                        self.state.cli_mut().notice = CANCELLED_NO_RESUME.into();
                     }
                     return Ok(None);
                 }
@@ -3160,6 +3235,7 @@ impl App {
             self.restore_unsent()?;
             return Ok(Some(outcome));
         }
+        self.state.cli_mut().pending = None;
         if !cancelled
             && matches!(
                 outcome.status,
@@ -3438,6 +3514,20 @@ impl App {
                 notice.push_str(&visible(workspace));
             }
         }
+        if !reviewing
+            && !self.has_remote_session()
+            && let Ok(session) = self.live()
+            && session.is_closed()
+        {
+            if !self.cancelled_session() {
+                notice.push_str("   ");
+                notice.push_str(HISTORY_ONLY);
+            }
+            if let Some(hint) = session.info().resume_hint {
+                notice.push(' ');
+                notice.push_str(&visible(&hint));
+            }
+        }
         Some(notice)
     }
 
@@ -3508,6 +3598,7 @@ mod tests {
     use maki_config::project::{self, TrustMode};
     use maki_config::{Effect, ModelPolicy, PermissionRule, PluginsConfig, ToolKey, UiConfig};
     use maki_lua::{ModelRequest, PluginHost, UiAction};
+    use maki_providers::Message;
     use maki_providers::test_support::isolated_home;
     use maki_storage::id::MakiId;
     use maki_storage::sessions::ExternalMeta;
@@ -3761,7 +3852,7 @@ maki.agent.register({
     #[test_case("send"; "only_the_next_prompt_receives_the_context")]
     #[test_case("clear"; "clear_skips_the_exchange")]
     #[test_case("model"; "resolved_model_must_match")]
-    #[test_case("cancelled"; "no_cancelled_exchanges")]
+    #[test_case("cancelled"; "skip_cancelled_turn_and_quote_last_reply")]
     #[test_case("close"; "no_context_from_closed_sessions")]
     #[tokio::test]
     async fn mode_handoff(action: &str) {
@@ -3801,7 +3892,11 @@ maki.agent.register({
         let tab = tabs.focused_app();
         tab.send(NEXT.into()).unwrap();
         let sent = tab.next().await.unwrap().unwrap().text;
-        assert_eq!(sent.contains(REQUEST), action == "send");
+        assert_eq!(
+            sent.contains(REQUEST),
+            matches!(action, "send" | "cancelled")
+        );
+        assert!(!sent.contains("cancelled"));
         assert!(sent.ends_with(NEXT));
         assert_eq!(
             tab.state.session.messages()[0].first_text_content(),
@@ -4381,11 +4476,20 @@ maki.agent.register({
         let tab = tabs.focused_app();
         tab.send(prompt.into()).unwrap();
         assert_eq!(tab.next().await.is_err(), prompt == "disconnect");
+        let restored = reopen_echo(&host, tab, profile).await;
+        tabs.shutdown().await.unwrap();
+        tabs.push_external(restored);
+        (host, _dir, tabs)
+    }
+
+    async fn reopen_echo(host: &PluginHost, tab: &mut App, profile: &str) -> App {
         tab.test_meta().remote_id = Some("saved".into());
         let saved = tab.open_session();
+        let connection = tab.state.cli_mut().connection.take().unwrap();
+        connection.shutdown().await.unwrap();
         let project = Project {
             services: &AppServices::from_host(
-                &host,
+                host,
                 &tab.storage,
                 &UiConfig::default(),
                 100,
@@ -4398,8 +4502,7 @@ maki.agent.register({
             timeouts: Default::default(),
             policy: &ModelPolicy::default(),
         };
-        tabs.shutdown().await.unwrap();
-        let restored = project
+        project
             .open(
                 saved,
                 "echo",
@@ -4408,10 +4511,7 @@ maki.agent.register({
                 Launch::Interactive(None),
             )
             .await
-            .unwrap();
-        let mut tabs = Tabs::default();
-        tabs.push_external(restored);
-        (host, _dir, tabs)
+            .unwrap()
     }
 
     #[tokio::test]
@@ -4420,6 +4520,7 @@ maki.agent.register({
         let tab = tabs.focused_app();
         tab.send("first".into()).unwrap();
         tab.next().await.unwrap();
+        let prior = tab.test_meta().clone();
         tab.send("unsent".into()).unwrap();
         tab.send("queued".into()).unwrap();
         tab.input_box.set_input("draft");
@@ -4430,20 +4531,128 @@ maki.agent.register({
         assert_eq!(tab.state.cli().notice, super::UNSENT);
         let saved = AppSession::load_claimed(&tab.state.claim, &tab.storage).unwrap();
         assert_eq!(saved.messages().len(), 2);
+        assert_eq!(saved.meta.external.as_ref(), Some(&prior));
+        assert!(AppSession::archive_windows(saved.id, &tab.storage).is_empty());
         tabs.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn reconnect_moves_verified_missing_prompt_to_editor() {
+    async fn unsent_prompt_restores_shell_output_and_mode_context_once() {
+        const OUTPUT: &str = "shell result";
+        const CONTEXT: &str = "earlier exchange";
+        let source = editable_echo().replace(r#"text == "unsent""#, r#"text:match("unsent$")"#);
+        let (_host, _dir, mut tabs) = fixture_tabs(&source, &["read", "code"]).await;
+        let plan = tabs.entries[0].app_mut();
+        plan.send(CONTEXT.into()).unwrap();
+        plan.next().await.unwrap();
+        tabs.link_modes(0, 1).unwrap();
+        let tab = tabs.focused_app();
+        tab.shell.push_result(Message::user(OUTPUT.into()));
+        tab.send("unsent".into()).unwrap();
+        tab.next().await.unwrap();
+        assert_eq!(tab.input_box.buffer.value(), "unsent");
+        assert!(tab.pending_handoff().unwrap().contains(CONTEXT));
+        assert!(tab.shell.has_pending());
+        tab.send("retry".into()).unwrap();
+        let prompt = tab.next().await.unwrap().unwrap().text;
+        assert!(prompt.contains(CONTEXT) && prompt.contains(OUTPUT));
+        assert!(prompt.ends_with("retry"));
+        assert!(tab.pending_handoff().is_none() && !tab.shell.has_pending());
+        assert_eq!(tab.state.session.title, "retry");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopening_after_a_retracted_first_prompt_accepts_a_new_prompt() {
+        let (_host, _dir, mut tabs) = reopened_tabs(&editable_echo(), "code", "unsent").await;
+        let tab = tabs.focused_app();
+        assert_eq!(tab.test_meta().status, super::ExternalStatus::Idle);
+        assert!(tab.state.session.messages().is_empty());
+        tab.send("replacement".into()).unwrap();
+        assert_eq!(tab.next().await.unwrap().unwrap().text, "replacement");
+        assert_eq!(tab.state.session.title, "replacement");
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_notice_lasts_until_the_reply_continues() {
+        let (_host, _dir, mut tabs) = echo_tabs().await;
+        let tab = tabs.focused_app();
+        tab.send("done".into()).unwrap();
+        tab.progress(AgentEvent::Progress(Progress::Retry {
+            attempt: 3,
+            max_retries: 10,
+        }));
+        assert!(tab.input_notice().unwrap().contains("attempt 3 of 10"));
+        tab.progress(AgentEvent::Progress(Progress::Text {
+            delta: "done".into(),
+        }));
+        assert!(!tab.input_notice().unwrap().contains(super::RETRYING));
+        tab.next().await.unwrap();
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[test_case("/fast"; "fast")]
+    #[test_case("/thinking"; "thinking")]
+    #[test_case("/compact"; "compact")]
+    #[tokio::test]
+    async fn disconnected_options_explain_how_to_continue(command: &str) {
+        let thinking =
+            r#"maki.api.register_command({ name = "/thinking", handler = function() end })"#;
+        let (_host, _dir, mut tabs) = fixture_tabs(&format!("{ECHO}\n{thinking}"), &["read"]).await;
+        let tab = tabs.focused_app();
+        tab.send("disconnect".into()).unwrap();
+        assert!(tab.next().await.is_err());
+        paste_and_enter(&mut tabs, command);
+        assert_eq!(
+            tabs.focused_app().status_bar.flash_text(),
+            Some(DISCONNECTED)
+        );
+        tabs.shutdown().await.unwrap();
+    }
+
+    fn unsent_echo() -> String {
         let source = editable_echo()
             .replace("maki.agent.register({", "local spec = {")
             .replace("})\n", "}\n")
             .replace("open = function()", "open = function(_, opts)")
             .replace("options = { model", "remote_id = opts.resume_id, unsent = opts.interrupted_prompt ~= nil, options = { model");
-        let source = format!(
+        format!(
             "{source}\nspec.resume_build = spec.open\nspec.resume_interrupted = true\nmaki.agent.register(spec)"
-        );
-        let (_host, _dir, mut tabs) = reopened_tabs(&source, "code", "disconnect").await;
+        )
+    }
+
+    #[tokio::test]
+    async fn reconnect_restores_the_prior_turn_and_unsent_context_in_the_same_tab() {
+        let source =
+            unsent_echo().replace(r#"text == "disconnect""#, r#"text:match("disconnect$")"#);
+        let (host, _dir, mut tabs) = fixture_tabs(&source, &["code"]).await;
+        let tab = tabs.focused_app();
+        tab.send("first".into()).unwrap();
+        tab.next().await.unwrap();
+        tab.test_meta().last_usage = Some(Usage {
+            used: Some(125),
+            ..Default::default()
+        });
+        tab.test_meta().last_tools.push("read".into());
+        tab.shell
+            .push_result(Message::user("attached output".into()));
+        tab.send("disconnect".into()).unwrap();
+        assert!(tab.next().await.is_err());
+        let started = reopen_echo(&host, tab, "code").await;
+        tab.activate(started, true).unwrap();
+        assert_eq!(tab.input_box.buffer.value(), "disconnect");
+        assert!(tab.shell.has_pending());
+        let saved = AppSession::load_claimed(&tab.state.claim, &tab.storage).unwrap();
+        let meta = saved.meta.external.unwrap();
+        assert_eq!(meta.last_tools, ["read"]);
+        assert_eq!(meta.last_usage.unwrap().used, Some(125));
+        tabs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconnect_moves_verified_missing_prompt_to_editor() {
+        let (_host, _dir, mut tabs) = reopened_tabs(&unsent_echo(), "code", "disconnect").await;
         let tab = tabs.focused_app();
         assert!(tab.state.session.messages().is_empty());
         assert!(!tab.chats[0].messages_panel.has_user_message());

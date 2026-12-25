@@ -146,15 +146,17 @@ impl Tabs {
             bail!(MODEL_UNAVAILABLE);
         }
         let original = source.live()?.info();
-        if !original.can_fork
-            || original.remote_id.as_deref().is_none_or(str::is_empty)
-            || !parent
-                .meta
-                .external
-                .as_ref()
-                .is_some_and(|meta| meta.status == ExternalStatus::Completed)
+        if !original.can_fork || original.remote_id.as_deref().is_none_or(str::is_empty) {
+            bail!("This CLI session cannot fork its conversation");
+        }
+        if !parent
+            .meta
+            .external
+            .as_ref()
+            .is_some_and(|meta| meta.status == ExternalStatus::Completed)
         {
-            bail!("Fork requires a completed turn in a supported live session");
+            let command = if question.is_some() { "/btw" } else { "/fork" };
+            bail!("Wait for a complete reply to a new message before using {command}");
         }
         let mut local = OpenSession::fresh(&parent.model, cwd, &project.services.storage);
         if question.is_none() {
@@ -233,6 +235,20 @@ impl App {
         let external = |command| Ok(Some(vec![Action::External(command)]));
         let name = cmd.name.as_str();
         let args = &cmd.args;
+        if matches!(
+            name,
+            "/thinking" | "/fast" | "/fork" | "/btw" | COMPACT_COMMAND
+        ) {
+            if self.can_reconnect() {
+                bail!("Send a message to reconnect before using {name}");
+            }
+            if self.live().is_ok_and(|session| session.is_closed()) {
+                bail!(DISCONNECTED);
+            }
+            if self.is_cli_history() {
+                bail!(HISTORY_ONLY);
+            }
+        }
         if let Some(reason) = self.command_palette.cli_unavailable(name) {
             if args.is_empty() {
                 self.flash(reason.into());
